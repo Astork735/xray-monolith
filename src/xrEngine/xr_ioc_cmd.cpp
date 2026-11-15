@@ -30,16 +30,34 @@ public:
     explicit CCC_VrPerfCapture(LPCSTR name) : IConsole_Command(name) { bEmptyArgsHandled = TRUE; }
     void Execute(LPCSTR args) override
     {
-        if (EQ(args, "start"))
+        if (EQ(args, "start") || EQ(args, "start cull"))
         {
             if (!vr::StereoActive()) { Msg("! [VR perf] start requires an active VR session"); return; }
-            vr::PerfRequestStart();
+            // "cull" also counts what the desktop's occlusion tests would
+            // hide in the eyes; it adds that work, so timings differ a little.
+            vr::PerfRequestStart(EQ(args, "start cull"));
         }
         else if (EQ(args, "stop")) vr::PerfRequestStop();
         else if (!args[0] || EQ(args, "status")) vr::PerfPrintStatus();
+        // A/B switch: 1 bypasses the VR render optimizations (the earlier
+        // copies and passes run), 0 restores them. Never saved.
+        else if (EQ(args, "legacy 0") || EQ(args, "legacy 1"))
+        {
+            vr::PerfSetLegacy(EQ(args, "legacy 1"));
+            vr::PerfPrintStatus();
+        }
+        // Diagnostic: VR light predicates as hints (1) or exact (0, default).
+        else if (EQ(args, "hint 0") || EQ(args, "hint 1"))
+        {
+            vr::PerfSetPredicateHint(EQ(args, "hint 1"));
+            vr::PerfPrintStatus();
+        }
         else InvalidSyntax();
     }
-    void Info(TInfo& info) override { xr_strcpy(info, "start / stop / status (temporary, not saved)"); }
+    void Info(TInfo& info) override
+    {
+        xr_strcpy(info, "start [cull] / stop / status / legacy 0|1 / hint 0|1 (temporary, not saved)");
+    }
     void Save(IWriter*) override {} // captures never resume from user.ltx or a native save
 };
 
@@ -1124,7 +1142,7 @@ void CCC_Register()
 	CMD4(CCC_Float, "vr_scope_zoom", &vr_scope_zoom, 0.2f, 4.0f);
 	CMD4(CCC_Float, "vr_scope_size", &vr_scope_size, 1.0f, 2.0f);
 	CMD4(CCC_Integer, "vr_debug", &vr_debug, 0, 1);
-	CMD4(CCC_Integer, "vr_contact_debug", &vr_contact_debug, 0, 2);
+	CMD4(CCC_Integer, "vr_contact_debug", &vr_contact_debug, 0, 8);
 	CMD4(CCC_Integer, "vr_body", &vr_body, 0, 1);
 	CMD4(CCC_Integer, "vr_snap_turn", &vr_snap_turn, 0, 1);
 	CMD4(CCC_Float, "vr_snap_turn_angle", &vr_snap_turn_angle, 1.0f, 90.0f);

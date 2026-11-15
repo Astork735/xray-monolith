@@ -110,6 +110,9 @@ protected:
 	Fmatrix script_ui_matrix;
 
 public:
+	// VR: whether a script screen (custom_ui_func) is made, for the log.
+	bool VrHasScriptUI() const { return script_ui != nullptr; }
+	LPCSTR VrScriptUIFunct() const { return script_ui_funct; }
 
 	struct
 	{

@@ -167,6 +167,44 @@ bool CODEGeom::collide_fluids() const
 	return !m_flags.test(SBoneShape::sfNoFogCollider);
 }
 
+bool CODEGeom::get_ContactShape(SBoneShape& shape, Fmatrix& form, Fmatrix* local) const
+{
+    if (!m_geom_transform) return false;
+    const dGeomID g=geometry_bt();
+    if (!g || m_flags.test(SBoneShape::sfNoPhysics)) return false;
+    shape.Reset();
+    const int kind=dGeomGetClass(g);
+    if (kind==dBoxClass)
+    {
+        dVector3 size; dGeomBoxGetLengths(g,size);
+        shape.type=SBoneShape::stBox;
+        shape.box.identity();
+        shape.box.m_halfsize.set(size[0]*0.5f,size[1]*0.5f,size[2]*0.5f);
+    }
+    else if (kind==dSphereClass)
+    {
+        shape.type=SBoneShape::stSphere;
+        shape.sphere.R=dGeomSphereGetRadius(g);
+    }
+    else if (kind==dCylinderClassUser)
+    {
+        dReal radius,height; dGeomCylinderGetParams(g,&radius,&height);
+        shape.type=SBoneShape::stCylinder;
+        shape.cylinder.m_center.set(0,0,0);
+        shape.cylinder.m_direction.set(0,1,0); // X-Ray cylinders use local Y
+        shape.cylinder.m_radius=radius; shape.cylinder.m_height=height;
+    }
+    else return false;
+    if (local)
+    {
+        local->identity();
+        if (is_transformed_bt())
+            PHDynamicData::DMXPStoFMX(dGeomGetRotation(g),dGeomGetPosition(g),*local);
+    }
+    get_xform(form);
+    return true;
+}
+
 void CODEGeom::get_Box(Fmatrix& form, Fvector& sz) const
 {
 	get_xform(form);

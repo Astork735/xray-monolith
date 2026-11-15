@@ -8,7 +8,8 @@
 // choice is unit tested.
 namespace vr
 {
-enum class SupportAction { None, Rack, TakeMagazine, ReleaseAction, CloseDustCover, SelectLauncher };
+enum class SupportAction { None, Rack, TakeMagazine, ReleaseAction, CloseDustCover, SelectLauncher, ToggleLaser, SwitchSight,
+    ZoomScope };
 
 struct SupportCandidate
 {

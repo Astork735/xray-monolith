@@ -2,20 +2,25 @@
 
 #include "VrPistolState.h"
 #include "VrReloadRules.h"
-#include "VrFingerContact.h"
+#include "VrHandFit.h"
 #include "VrWeaponMechanics.h"
 #include "VrActionPath.h"
 #include "VrPickupPolicy.h"
 #include "VrSupportAction.h"
 #include "VrWeaponPose.h"
+#include "VrFireModeFeedback.h"
+#include "../xrEngine/Vr/vr_scope_optics.h"
 class IKinematicsAnimated;
 class VrClipSampler;
+class CPostprocessAnimator;
+struct SPPInfo;
 #include <memory>
 #include <optional>
 #include "weaponammo.h"
 
 class CWeapon;
 class CActor;
+namespace collide { struct rq_result; }
 
 // Where the arm puts the wrist of a free hand on a controller: this far
 // behind the grip centre, toward the forearm (player_hud_legs.cpp). A hold
@@ -51,11 +56,15 @@ struct VrHandPose
 // magazine as a body and as a surface, and its way into the well.
 struct VrWeaponContact
 {
-    vr::ContactField receiver, cycle, magazine_surface;
+    // The magazine as triangles, for a hand holding it (VrHandFit.h). The
+    // weapon's body has none: its hands come from the first-person
+    // animation and the arm IK. The fields are for the magazine's way in.
+    vr::TriMesh magazine_mesh;
+    // Told apart from an earlier build at the same address.
+    unsigned version=0;
     // A charging handle that moves apart from the cycling part (its own
     // surface, not part of the receiver's). Both are placed where they are
-    // drawn: their bones' poses against these bind poses (MagazineScene).
-    vr::ContactField handle;
+    // drawn: their bones' poses against these bind poses (MagazineScene users).
     u16 cycle_bone=u16(-1), handle_bone=u16(-1);
     Fmatrix cycle_bind=Fidentity, handle_bind=Fidentity;
     vr::MagazineBody magazine;
@@ -160,15 +169,17 @@ public:
     // the weapon for the weapon hand or a supporting hand, the held magazine
     // for a hand holding one. With the weapon's world transform, the bore
     // height the thumb stays below (model space), what is held (for the
-    // grip cache) and what kind of hold it is.
-    bool GripField(int side, vr::ContactScene& scene, Fmatrix& world, float& ceiling,
-        const void*& object, vr::GripKind& kind);
+    // grip cache, with its geometry's version) and what kind of hold it is.
+    bool GripField(int side, vr::HandScene& scene, Fmatrix& world, float& ceiling,
+        const void*& object, unsigned& version, vr::GripKind& kind);
     bool HolsterPointFor(CActor& actor, Fvector& point, float& range) const;
     // Grip frame the support hand should follow instead of its controller.
     bool SupportHandOverride(Fmatrix& grip) const;
     // Hands are symmetric: the weapon is held by whichever hand drew it and
     // the other hand supports. Role 1 is the weapon hand, role 0 support.
     int WeaponHand() const { return m_hand; }
+    // Resolve an inventory/key draw before another handler claims its hand.
+    void ResolveDrawHand(CActor& actor);
     // claim: the weapon is on its way into that hand (a draw or a wield). A
     // weapon stowed by that hand keeps the side but is not drawn into it.
     void SetWeaponHand(int hand, bool claim=true) { m_hand=hand ? 1 : 0; m_carried=false; m_hand_claimed=claim; }
@@ -187,6 +198,8 @@ public:
     u8 PouchAmmo() const;
     bool SwapPouchAmmo();
     bool PouchAmmoShown(shared_str& section) const;
+    void ShowFireMode();
+    bool FireModeShown(LPCSTR& text) const;
     // Samples the first-person grips ahead of the draw; true if it did work.
     bool Prepare();
 
@@ -246,6 +259,10 @@ public:
     };
     // What a pull of the support trigger works this frame (vr::ChooseSupportAction).
     vr::SupportAction ChooseSupport(CActor& actor, const Handling& h);
+    // An integrated laser or light its script switches (GAMMA's Laser
+    // Settings: laser_status, toggle_laser), at the rear of its beam mesh.
+    bool LaserPoint(Fvector& local) const;
+    void ToggleLaser();
     // The support trigger on the slide or charging handle takes it.
     void StartRack(const Handling& h);
     // The support grip on the fore-end or round the weapon hand steadies it.
@@ -256,6 +273,10 @@ public:
     void WorkMagazine(Handling& h);
     // Bolt catch, handle slap, dust cover, launcher, and the A button.
     void WorkActionControls(CActor& actor, const Handling& h);
+    // A variable scope's power ring: taken by a pull of the support trigger
+    // at it (ZoomScope), turned while the trigger is held.
+    void StartZoomRing(const Handling& h);
+    void TurnZoomRing(const Handling& h);
     // A held magazine into the well, or let go of it.
     void InsertMagazine(CActor& actor, Handling& h);
     bool HolsterGrabDistance(CActor& actor, const Fvector& hand, float& distance) const;
@@ -295,6 +316,9 @@ public:
     bool UsesMagazineButton() const
     { return Mode() && (m_profile.detachable || m_basic_magazine || m_profile.break_action); }
     bool FillingMagazine() const { return m_filling; }
+    // The support hand holds a magazine out of the weapon (taken out, or
+    // from the pouch): let go at the pouch or backpack its rounds are stored.
+    bool HoldsMagazine() const { return Mode() && m_mechanism.held>=0; }
     bool DeferShellDrop() const
     { return Mode() && ((m_profile.chamber && m_profile.cycle_travel>0) ||
         m_profile.break_action || (m_profile.tube && m_profile.pump_bone.size())); }
@@ -406,6 +430,9 @@ private:
         // Break-action (hinged barrels) loaded one shell at a time.
         bool break_action=false;
         shared_str hinge_bone, shell_bones[2];
+        // Parts bound elsewhere that the reload swings open rigidly with the
+        // barrels (a Gunslinger TOZ-34's sawn-off barrel inside the long one).
+        shared_str hinge_parts[2];
         shared_str loose_round_visual; // complete cartridge when the HUD has only a clip or spent case
         float hinge_angle=0.f;
         Fvector hinge_point{};
@@ -489,6 +516,8 @@ private:
     mutable Fvector m_slide{};
     bool m_supported=false, m_holstered=false, m_filling=false;
     int m_holster_shoulder=-1;
+    // The shoulder the hand let go at (PutAwayShoulder), for the put-away.
+    int m_release_shoulder=-1;
     // Recoil still to return (radians up and aside, metres back), as of
     // m_recoil_time; it decays as it is read.
     mutable float m_recoil_pitch=0.f, m_recoil_yaw=0.f, m_recoil_back=0.f;
@@ -546,8 +575,11 @@ private:
     mutable bool m_reserve_result=false;
     mutable unsigned m_preview_result=0;
     u32 m_pouch_swap_time=0;
+    vr::FireModeFeedback m_fire_mode_feedback;
     bool m_restore_empty_chamber=false;
     float m_cycle_visual_slide=0.f;
+    // vr_contact_debug: when a shot's motion was last logged.
+    u32 m_shot_noted=0;
     bool m_trigger=false, m_grip[2]{}, m_button=false, m_secondary=false;
     bool m_mag_trigger=false;
     bool m_racking=false, m_racked=false, m_inserting=false;
@@ -562,11 +594,8 @@ private:
     vr::MagazineGuide m_guide;
     // Seats the held magazine: fills it, puts it in, click and haptics.
     void SeatMagazine(const Fvector& sound_at);
-    std::shared_ptr<const VrWeaponContact> m_contact, m_world_contact;
+    std::shared_ptr<const VrWeaponContact> m_contact;
     std::shared_ptr<struct VrContactJob> m_contact_job;
-    const IRenderVisual* m_world_contact_visual=nullptr;
-    // The weapon's surfaces a magazine meets (receiver and cycling part).
-    void MagazineScene(vr::ContactScene& scene) const;
     // The held magazine's pose in the world: on the well's path while the
     // well has it, else where the hand holds it (`world` if neither).
     Fmatrix SolvedMagazine(const Fmatrix& world) const;
@@ -624,6 +653,10 @@ private:
     // The held magazine came from the world: it seats with what it holds,
     // and is filled from the pouch only once it has been in the pouch.
     bool m_mag_from_world=false;
+    // The held magazine came out of the pouch this time (Draw): only such a
+    // one is filled from reserve as it seats. One taken out of the weapon,
+    // caught dropping or picked up holds what it holds.
+    bool m_mag_from_pouch=false;
     // A magazine taken out by hand stays exactly where the hand closed on
     // it: its pose relative to the hand's grip at that moment.
     Fmatrix m_mag_in_hand=Fidentity;
@@ -685,6 +718,17 @@ private:
         // Sight glass meshes, their kind, and ordinary lens-textured meshes.
         xr_vector<Fbox> glass, lens_meshes;
         bool glass_dot=false, glass_soft=false;
+        // Per glass mesh: 1 a red dot, 2 a soft (scope) lens, 4 a reflex
+        // reticle projected at infinity (3DSS parallax reflex sights), 8 one
+        // of their _3db shaders (vr::ReflexSpan), 16 its texture an atlas of
+        // marks (vr::ReflexAtlas), 32 its outline a rectangle (a screen;
+        // vr::OutlineRectangular), else a disc or ellipse.
+        xr_vector<u8> glass_kind;
+        // Per glass mesh: its texture when it is a reticle (a 3D scope's
+        // eyepiece, reticle_shaders; or a reflex reticle, kind 4).
+        xr_vector<shared_str> glass_reticle;
+        // Laser beam meshes (laser_shaders): the unit sits at their rear.
+        xr_vector<Fbox> laser;
         // Scope mesh and shaders, for finding the eyepiece and for the log.
         xr_vector<Fvector> optic_cloud;
         shared_str mesh_shaders;
@@ -791,15 +835,108 @@ private:
         int type=SightIron;
         Fvector eye{}, dir{0.f,0.f,1.f}, window{};
         float rear=0.f, front=0.f, radius=0.012f, magnification=1.f, lens_fov=20.f;
+        // Which glass group it is (one sight of several), and on a sight
+        // with a dot and a magnifying lens on one line: 1 magnified, 2 the
+        // dot alone (the magnifier aside).
+        int group=0, mode=0;
+        // A scope's optics from a 3D shader scope (MeasureScopeOptics): its
+        // eyepiece's reticle texture and 3DSS settings. Without one, the
+        // flat-screen scope texture is its reticle (RequestScopeView).
+        shared_str reticle;
+        float reticle_size=1.f;
+        // The window's half width and height: the lens is drawn to them, a
+        // rectangle when one side is 25% longer (a digital sight's screen).
+        float half[2]{0.012f,0.012f};
+        bool rect=false;
+        // A reflex sight's own reticle (3DSS parallax reflex sights: an
+        // EOTech's ring and dot) and the angle its texture spans
+        // (vr::ReflexSpan); none: the plain dot.
+        shared_str reflex;
+        float reflex_span=0.f;
+        bool reflex_atlas=false;
+        // A scope that is a magnifier behind a red dot (a 3DSS eyepiece with
+        // the blank texture): the dot's reticle (reflex) is seen through it.
+        bool magnifier=false;
+        int reticle_type=0;
+        float lens_color[3]{1.f,1.f,1.f};
+        vr::ScopeImage image=vr::ScopeImage::Normal;
+        // A variable scope (the desktop's wheel zoom): its lowest power (0:
+        // fixed; magnification is the highest), its ring's steps (the
+        // desktop's wheel steps) and whether its reticle is in the first
+        // focal plane (3DSS s3ds_ffp: it grows with the power; else it
+        // keeps its size on the lens).
+        float zoom_low=0.f;
+        int zoom_steps=0;
+        bool ffp=false;
+        // The HUD section's attach_scale: 3DSS projects its reticle by it.
+        float attach_scale=1.f;
     };
+    // Every sight of the weapon (a G36's scope and the dot over it; a
+    // magnifier and its dot as two); m_sight is the one in use
+    // (ChooseSight): the line the eye is on, and the mode chosen there.
+    xr_vector<SightInfo> m_sight_options;
+    xr_vector<size_t> m_sight_glass_shown;
+    bool m_sight_dual=false, m_sight_magnified=true;
+    int m_sight_group=0;
+    void MeasureSightOption(const xr_vector<size_t>& shown, const xr_vector<size_t>& chosen, int mode);
+    // A variable scope's power ring, turned by the support hand (its
+    // trigger held at the ring, the hand twisted about the scope): where it
+    // is (0 lowest .. 1 highest power; -1 not set for this sight), the sight
+    // it is for, and while it turns, the hand's direction it follows (in the
+    // weapon's frame), which of the hand's axes that is, and its detent.
+    mutable float m_zoom_t=-1.f;
+    mutable shared_str m_zoom_for;
+    mutable float m_zoom_low_for=0.f;
+    bool m_zoom_turning=false;
+    Fvector m_zoom_from{};
+    int m_zoom_axis=0, m_zoom_detent=0;
+    // Where the hand took the ring (weapon frame, on the tube) and the
+    // ring's place then: the hand is drawn there, carried round the scope as
+    // far as the ring has turned (SupportHandOverride).
+    Fvector m_zoom_hand_local{};
+    float m_zoom_hand_t=0.f;
+    // The scope's power now (its ring's, else its one power).
+    float ScopePower() const;
+    // Sets the ring from the weapon's own zoom on a new sight.
+    void SyncZoomRing() const;
+    // Metres from a hand (weapon frame) to the ring: the scope's surface from
+    // its eyepiece 10 cm forward; FLT_MAX without a ring.
+    float ZoomRingDistance(const Fvector& local) const;
+    void ChooseSight();
+    bool SightSwitchPoint(Fvector& local, float* reach=nullptr) const;
+    void SwitchSightMode();
+    // GAMMA's magnifier switch (magnifier_switch.script): the weapon section
+    // with the magnifier flipped the other way, or empty (checked once per
+    // section).
+    shared_str MagnifierSection() const;
+    // When the support trigger last flipped GAMMA's magnifier (one at a time).
+    u32 m_magnifier_flipped=0;
+    mutable shared_str m_magnifier_checked, m_magnifier_target;
     SightInfo m_sight;
-    // Measured for this scope state (RefreshAuthoredHands); the glass comes
-    // from MeasureOptics, the fallback line from the hands.
+    // Measured for this scope state and the parts the game shows
+    // (RefreshAuthoredHands); the glass comes from MeasureOptics, the
+    // fallback line from the hands.
     bool m_sight_measured=false, m_sight_scope=false;
+    u64 m_sight_shown=0;
     void MeasureSight();
+    // Which bones the game's HUD model shows (a hash), for a weapon with
+    // sight glass; and that glass less the meshes the game hides.
+    u64 HudBonesShown() const;
+    xr_vector<size_t> ShownGlass() const;
     bool EyeOnSight(const Fvector& eye, Fmatrix& world, Fvector& direction, Fvector& window,
         Fvector& offset, float& behind) const;
     mutable u32 m_scope_refused_time=0;
+    // A 3D shader scope's reticle and 3DSS settings for this sight's glass.
+    void MeasureScopeOptics(const xr_vector<size_t>& shown, const xr_vector<size_t>& chosen);
+    // A flat-screen scope's night-vision effector (scope_nightvision), run
+    // privately for the scope's view (the game starts it only when zoomed,
+    // and over the whole screen); its section, and the last optics logged.
+    mutable CPostprocessAnimator* m_scope_post=nullptr;
+    mutable shared_str m_scope_post_section, m_scope_optics_logged;
+    // That effector's post-process for the scope's view, and the camera's
+    // own (put back after it); false when the scope has none.
+    bool ScopePostProcess(SPPInfo& post, SPPInfo& eyes) const;
+    void ReleaseScopePost() const;
     void MeasureOptics(IKinematics& model);
     Fvector GripLocal() const;
     // Where the support hand steers and is drawn on the fore-end: the
@@ -887,7 +1024,11 @@ private:
     // with the part that blocks them (at most once a second).
     bool RuleAllows(const vr::GateList& gates, LPCSTR what);
     // The support hand on a part or the belt: true while it holds one.
-    bool UpdateParts(const Fmatrix& world, bool left_valid, const Fmatrix& left, bool grip, bool grip_edge);
+    // rack_distance: the hand's distance to the slide or charging handle,
+    // when it may rack it now (FLT_MAX otherwise): a part farther from the
+    // hand than that is not taken, so the pull goes to the handle.
+    bool UpdateParts(const Fmatrix& world, bool left_valid, const Fmatrix& left, bool grip, bool grip_edge,
+        float rack_distance=FLT_MAX);
     // Turns or slides each part's bones by its value, and swings a carried
     // belt end toward the hand; true when anything moved.
     bool PoseParts(IKinematics& model, xr_vector<Fmatrix>& poses) const;
@@ -987,9 +1128,20 @@ private:
     // Its slot holster (VrSlotHolster): the point and how far from it the
     // hand draws or puts the weapon back. False out of the weapon slots.
     bool SlotHolster(CActor& actor, Fvector& point, float& range) const;
+    // f(id) for each round of a belt's loose end when the belt is rounds
+    // each hung from the box rather than a chain (nothing for a chain).
+    template<class F> void ForListedBelt(IKinematics& model, F f) const;
+    // The shots feed the belt now (PoseBeltFeed): laid on the tray, or in a
+    // box with no tray to lay it on, the box in.
+    bool BeltFeeds() const;
+    // The shoulder the weapon hand would put this long gun over now (1
+    // right, 0 left), -1 for none (a hip holster, no tracked hand).
+    int PutAwayShoulder(CActor& actor) const;
     bool ValidateModel(IKinematics& model);
+    // round_count: the rounds this model shows (a belt shortens to them);
+    // ~0u when unknown.
     void Pose(IKinematics& model, xr_vector<Fmatrix>& poses, bool magazine_only, bool rounds,
-        PoseCache* storage=nullptr);
+        PoseCache* storage=nullptr, unsigned round_count=~0u);
     // Poses the weapon's model once per frame (and when the seated magazine changes).
     void EnsurePosed(IKinematics& model);
 
@@ -1073,6 +1225,22 @@ void VrDeriveDump(LPCSTR filter);
 // fingers) took this long; finger solves also report whether the grip cache
 // served them. Logged as averages and maxima every 120 frames.
 void VrContactTiming(int what, float microseconds, bool cached=false);
+// A loose item a hand carries (VrItemContact.cpp): its surfaces as triangles in
+// its model space (VrHandFit.h), placed where that hand holds it now (`hand`:
+// the controller's grip pose in the world, giving `item_world`), and what is
+// held, for the fit's cache. False while its surface is still being built.
+bool VrCarriedItemScene(CActor& actor, int side, const Fmatrix& hand, vr::HandScene& scene, Fmatrix& item_world,
+    const void*& object, unsigned& version);
+bool VrHeldItemContactPose(CActor& actor,int side,CPhysicsShellHolder& item,Fmatrix& world);
+// Where a free hand's palm is drawn for a controller grip pose: a point on
+// the palm's bone line and the way the palm faces, out of the hand
+// (player_hud_legs.cpp). VR_PALM_RADIUS: the palm's thickness there.
+void VrPalmFrame(int side, const Fmatrix& grip, Fvector& point, Fvector& normal);
+// A hand holding a loose item the other hand took first (VrPickup.cpp): it
+// is drawn where it holds that item (`hand`, its grip pose in the world),
+// as a support hand is drawn on a weapon. False otherwise.
+bool VrTwoHandedHold(CActor& actor, int side, Fmatrix& hand);
+constexpr float VR_PALM_RADIUS=0.012f;
 // Throws the bolt a hand holds from the pouch: a bolt leaves the inventory
 // at the hand with this velocity (see VrMissileUpdate).
 void VrThrowHandBolt(CActor& actor, CInventoryItem& slot_bolt, const Fmatrix& hand, const Fvector& velocity, int side);
@@ -1080,6 +1248,10 @@ void VrThrowHandBolt(CActor& actor, CInventoryItem& slot_bolt, const Fmatrix& ha
 // updated: their own update copies the physics pose, a step behind, so a
 // held item trailed the hand while walking. Once per frame, before drawing.
 void VrSnapHeldItems(CActor& actor);
+// Restore loose-item character collisions before fallback or actor teardown.
+void ReleaseVrPickup(CActor& actor);
+void ForgetVrPickupObject(CActor& actor, CObject* object);
+void ReleaseVrPickupShell(CPhysicsShellHolder& object);
 // Physical hands (see UpdateVrWeapons); released with the actor.
 void ReleaseVrHandBodies(CActor& actor);
 // Magazines left in the world exist for this session only: never saved,
@@ -1134,10 +1306,48 @@ Fvector VrPouchPoint(CActor& actor);
 Fvector VrShoulderPoint(CActor& actor, bool right);
 // Over either shoulder: what a hand brings there goes into the backpack.
 bool VrAtBackpack(CActor& actor, const Fvector& point);
+// Where letting go of what a hand carries puts it away. The pouch takes
+// ammunition (boxes, a magazine's rounds) and is there with or without a
+// weapon in the hand or ammunition left in it; the backpack, over either
+// shoulder, takes anything. A ring marks the place while the hand is there
+// (VrHandStoreRing), and only then does letting go store it: elsewhere it
+// falls. `centre`: where the ring is drawn.
+enum VrStore { VrStoreNone, VrStorePouch, VrStoreBackpack, VrStoreHolster };
+// How far from the pouch letting go stores ammunition: its ring's radius,
+// the same ring as taking from it (vr_pouch_reach). A wider 15 cm ring for
+// putting back showed a second, bigger circle.
+constexpr float vr_pouch_store_reach=vr_pouch_reach;
+VrStore VrStoreTarget(CActor& actor, const Fvector& hand, bool ammunition, Fvector* centre=nullptr);
+// The ring for what this hand carries (a loose item, a floor magazine, the
+// weapon's magazine), lit where letting go puts it away: a weapon's free
+// holster, the pouch or the backpack (VrPickup.cpp). False when it would
+// fall. kind: which place (the pouch's ring is the pouch's own yellow one).
+bool VrHandStoreRing(CActor& actor, int side, Fvector& centre, float& radius, VrStore* kind=nullptr);
+// The Item Name Range (vr_label_range; 2 m while names are hidden): the one
+// reach of both the floating item names and the pointer that pulls items.
+float VrItemReach();
+// An item at `position` is within that reach of the head (vr::ItemInReach):
+// it is named, and a pointer may take it.
+bool VrItemInReach(CActor& actor, const Fvector& position);
+// A loose world item a hand may take (VrPickup.cpp); names mark only these.
+bool VrTakeable(CPhysicsShellHolder* object);
+// The eyes see the hand: within 2 m, nothing of the static world between.
+bool VrHandReachable(CActor& actor, const Fvector& hand);
+// The desktop pick along a hand's pointer, through foliage and grates, from
+// a hand the eyes see (VrHandReachable). range: how far along the ray (the
+// use range; items look further, vr::ItemRayRange). One pick per hand per
+// frame serves every caller (the use target, a grab, the item names, the
+// hand rays), cut to the range each asks (VrHandBodies.cpp).
+bool VrPointerPick(CActor& actor, int side, collide::rq_result& hit, float range=vr::pointer_range);
 // How far a hand is from a holster (or the backpack) as it reaches it: a
 // shoulder's is reached over and behind it, so distance ahead of its point
 // counts twice; a hip's is a sphere. Compare with the holster's range.
 float VrHolsterDistance(CActor& actor, const Fvector& holster, const Fvector& hand);
+// The holster a hand at `hand` puts a slot weapon into (VrSlotHolster), a
+// long gun over either shoulder: the one the hand is nearer, whichever hand
+// it is. shoulder: 1 right, 0 left, -1 not a shoulder.
+bool VrSlotHolsterNear(CActor& actor, CWeapon& weapon, u16 slot, bool right, const Fvector& hand,
+    Fvector& point, float& range, int& shoulder);
 // A point a hand put through a wall (a muzzle, a carried or thrown item) is
 // brought back to the head's side of the static world, `margin` metres
 // short of it. False when nothing was in the way. Used only with physical
@@ -1151,3 +1361,6 @@ void RenderVrPouch(CActor& actor);
 // through its own hide (interrupting a shot's animation cleanly).
 void VrReleaseHeldWeapon(CActor& actor, CWeapon& weapon, int holster=-1, bool settled=true);
 void PrepareVrWeaponSave(CActor& actor);
+
+// Join snapshot workers before actor/level teardown releases engine services.
+void WaitVrContactJobs();

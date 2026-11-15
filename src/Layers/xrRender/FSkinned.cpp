@@ -1530,6 +1530,53 @@ IC void TEnumBoneVertices(vertex_buffer_type vertices, u16* indices, CBoneData::
 	}
 }
 
+// How much a bone moves a vertex. A face is filed under every bone its
+// vertices name (AppendFace), with no weight at all too: some models name a
+// second bone at weight 0 (a GAMMA AK-12's launcher mount, grip and sight
+// list its magazine), and that bone's vertices then took in parts it never
+// moves.
+IC float BoneWeight(const vertBoned1W& v, u16 bone) { return v.matrix == bone ? 1.f : 0.f; }
+IC float BoneWeight(const vertBoned2W& v, u16 bone)
+{
+	return (v.matrix0 == bone ? 1.f - v.w : 0.f) + (v.matrix1 == bone ? v.w : 0.f);
+}
+IC float BoneWeight(const vertBoned3W& v, u16 bone)
+{
+	const float w[3] = {v.w[0], v.w[1], 1.f - v.w[0] - v.w[1]};
+	float sum = 0.f;
+	for (int i = 0; i < 3; ++i) if (v.m[i] == bone) sum += w[i];
+	return sum;
+}
+IC float BoneWeight(const vertBoned4W& v, u16 bone)
+{
+	const float w[4] = {v.w[0], v.w[1], v.w[2], 1.f - v.w[0] - v.w[1] - v.w[2]};
+	float sum = 0.f;
+	for (int i = 0; i < 4; ++i) if (v.m[i] == bone) sum += w[i];
+	return sum;
+}
+
+// The vertices of the faces a bone moves: a face with no vertex weighted to
+// it is left out (it is filed under the bone for picking and wallmarks).
+template <typename vertex_buffer_type>
+IC void TEnumWeightedBoneVertices(vertex_buffer_type vertices, u16* indices, CBoneData::FacesVec& faces,
+                          SEnumVerticesCallback& C, u16 bone_id)
+{
+	for (CBoneData::FacesVecIt it = faces.begin(); it != faces.end(); it++)
+	{
+		u32 idx = (*it) * 3;
+		if (BoneWeight(vertices[indices[idx]], bone_id) < 0.01f &&
+			BoneWeight(vertices[indices[idx + 1]], bone_id) < 0.01f &&
+			BoneWeight(vertices[indices[idx + 2]], bone_id) < 0.01f)
+			continue;
+		for (u32 k = 0; k < 3; k++)
+		{
+			Fvector P;
+			vertices[indices[idx + k]].get_pos(P);
+			C(P);
+		}
+	}
+}
+
 void CSkeletonX_ext::_EnumBoneVertices(SEnumVerticesCallback& C, Fvisual* V, u16 bone_id, u32 iBase, u32 iCount) const
 {
 	VERIFY(Parent && (ChildIDX!=u16(-1)));
@@ -1552,15 +1599,15 @@ void CSkeletonX_ext::_EnumBoneVertices(SEnumVerticesCallback& C, Fvisual* V, u16
 	case RM_SKINNING_SOFT:
 #endif	//	USE_DX10
 		if (*Vertices1W)
-			TEnumBoneVertices(Vertices1W, indices + iBase, *faces, C);
+			TEnumWeightedBoneVertices(Vertices1W, indices + iBase, *faces, C, bone_id);
 		else if (*Vertices2W)
-			TEnumBoneVertices(Vertices2W, indices + iBase, *faces, C);
+			TEnumWeightedBoneVertices(Vertices2W, indices + iBase, *faces, C, bone_id);
 		else if (*Vertices3W)
-			TEnumBoneVertices(Vertices3W, indices + iBase, *faces, C);
+			TEnumWeightedBoneVertices(Vertices3W, indices + iBase, *faces, C, bone_id);
 		else
 		{
 			VERIFY(!!(*Vertices4W));
-			TEnumBoneVertices(Vertices4W, indices + iBase, *faces, C);
+			TEnumWeightedBoneVertices(Vertices4W, indices + iBase, *faces, C, bone_id);
 		}
 #if !defined(USE_DX10) && !defined(USE_DX11)
 		break;

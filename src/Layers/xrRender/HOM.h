@@ -56,6 +56,14 @@ public:
 	BOOL visible(sPoly& P);
 	BOOL visible(Fbox2& B, float depth); // viewport-space (0..1)
 
+	// VR culling capture (vr_perf_capture start cull): the eyes skip the
+	// occlusion raster; in such a capture it is drawn per eye only to count
+	// what it would hide. Everything is still drawn.
+	void vr_dry_count(Fbox& box);
+private:
+	bool vr_dry = false;
+public:
+
 	CHOM();
 	~CHOM();
 

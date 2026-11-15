@@ -1978,8 +1978,13 @@ void CActor::UpdateUseTarget()
 {
 	collide::rq_result RQ = UseRQ();
 
+	// In VR a loose item the pointer names is within the item reach
+	// (VrItemInReach, the Item Name Range), which may be beyond the 2 m use
+	// range along the ray: it is the target as far as the pointer takes it.
+	const bool vr_item = g_vr_owns_present && smart_cast<CInventoryItem*>(RQ.O) && !RQ.O->H_Parent() &&
+		VrItemInReach(*this, RQ.O->Position());
 
-	if (!input_external_handler_installed() && RQ.O && RQ.O->getVisible() && RQ.range < 2.0f)
+	if (!input_external_handler_installed() && RQ.O && RQ.O->getVisible() && (RQ.range < 2.0f || vr_item))
 	{
 		m_pObjectWeLookingAt = smart_cast<CGameObject*>(RQ.O);
 

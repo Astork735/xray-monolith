@@ -49,6 +49,10 @@ public:
     const vr::GraphicsConfig& Graphics() const { return m_graphics; }
     unsigned Width() const { return m_eyes[0].width; }
     unsigned Height() const { return m_eyes[0].height; }
+    // Acquires, waits and clears this frame's UI image, once per frame. Called
+    // when drawing starts, after the simulation: the wait lasts until the GPU
+    // has finished the previous frame, so the simulation overlaps it.
+    bool AcquireUi();
     ID3D11RenderTargetView* UiTarget() const;
     ID3D11Texture2D* MirrorTexture() const;
     ID3D11Device* D3DDevice() const { return m_device; }

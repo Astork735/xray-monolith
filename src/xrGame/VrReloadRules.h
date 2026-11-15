@@ -4,6 +4,13 @@
 
 namespace vr
 {
+// Observe trigger history outside the pouch too: entering its reach with a
+// trigger already held must never count as taking a fresh magazine.
+inline bool PouchGrabPressed(bool trigger, bool previous_trigger)
+{
+    return trigger && !previous_trigger;
+}
+
 // The order a weapon's reload must follow, as conditions on its parts rather
 // than a fixed script, so any mechanically valid order works and a wrong one
 // is refused with a reason: a belt-fed machine gun takes its box only with

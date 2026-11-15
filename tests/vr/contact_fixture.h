@@ -3,7 +3,7 @@
 // a pistol with a hollow grip whose bottom is closed (as game meshes often
 // are), a trigger guard, and a box magazine; plus rifle-sized meshes for
 // build timing. Dimensions are in metres, weapon space +y up, +z forward.
-#include "../../src/xrGame/VrFingerContact.h"
+#include "../../src/xrGame/VrHandFit.h"
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -175,34 +175,31 @@ inline std::vector<Tri> Rifle(int density)
     return out;
 }
 
-// A planar finger: joints curl about +x, the chain starts along +z.
-struct Finger
+// A finger of three joints from `base` along +z, closing toward -y. `turn`
+// turns its joints' own frames (their axes are not the wrist's), which must
+// not change how it bends.
+inline void AddFinger(HandRig& rig, int d, const V3& base, const float* length, float radius,
+    const V3& turn=V3(0,0,0), const V3* opposition=nullptr, const V3& toward=V3(0,-1,0))
 {
-    V3 base{0,0,0};
-    float length[3]={0.040f,0.025f,0.020f};
-    float radius=0.008f;
-    void Joints(const float* curl, V3* out) const
+    Frame joints[3];
+    V3 at=base;
+    for (int j=0;j<3;++j)
     {
-        out[0]=base;
-        float phi=0.f;
-        for (int j=0;j<3;++j)
-        {
-            phi+=curl[j];
-            out[j+1]=out[j]+V3(0,-std::sin(phi),std::cos(phi))*length[j];
-        }
+        RotateFrame(joints[j],turn*float(j+1),V3(0,0,0));
+        joints[j].c=at;
+        at=at+V3(0,0,length[j]);
     }
-};
-// Solves one finger's three joints against `scene`, knuckle outward.
-inline void SolveFinger(const ContactScene& scene, const Finger& f, float* curl, const float* warm, bool has_warm)
+    const float radii[3]={radius,radius,radius};
+    rig.SetDigit(d,joints,3,at,toward,radii,opposition);
+}
+// The joints and the tip of a posed digit.
+inline int Points(const HandRig& rig, int d, const Frame& wrist, const float* curl, float opposition, V3* out)
 {
-    static const float limit[3]={1.6f,1.7f,1.2f};
-    for (int j=0;j<3;++j) curl[j]=0.f;
-    FitChain(curl,3,limit,warm,has_warm,[&](int j, const float* c)
-    {
-        V3 p[4]; f.Joints(c,p);
-        float clear=1e9f;
-        for (int k=j;k<3;++k) clear=std::min(clear,CapsuleClearance(scene,p[k],p[k+1],f.radius));
-        return clear;
-    });
+    Frame frames[HandRig::kJoints];
+    rig.Pose(d,wrist,curl,opposition,frames);
+    const int count=rig.digit[d].count;
+    for (int j=0;j<count;++j) out[j]=frames[j].c;
+    out[count]=rig.Tip(d,count-1,frames[count-1]);
+    return count+1;
 }
 }

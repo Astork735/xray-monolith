@@ -58,7 +58,7 @@ class PerformanceReportTests(unittest.TestCase):
 
     def test_unknown_version_rejected(self):
         with self.assertRaises(ValueError):
-            report.read_captures(dump([row()], version=5))
+            report.read_captures(dump([row()], version=6))
 
     def test_version_1_mirror_parses_without_residual(self):
         # Version 1 had one "mirror" stage, nested and top level at once.
@@ -130,11 +130,27 @@ class PerformanceReportTests(unittest.TestCase):
         self.assertAlmostEqual(report.distribution([3, 1])["p99_ms"], 2.98)
         self.assertEqual(report.distribution([5])["max_ms"], 5)
 
+    def test_version_5_counts_shares_and_legacy_groups(self):
+        counts = dict(legacy=0, cull=1, lights_point=4, lights_spot=2, lights_shadowed=3, lights_volumetric=1,
+                      hom_tested=100, hom_hidden=25, light_issued=10, light_tested=8, light_hidden=2,
+                      shadowed_hidden=1)
+        rows = report.read_captures(dump([row(1, **counts), row(2, **dict(counts, legacy=1, cull=0))],
+                                         version=5))[0]
+        result = report.summarize(rows)
+        self.assertEqual(result["groups"]["optimized"]["frames"], 1)
+        self.assertEqual(result["groups"]["legacy"]["frames"], 1)
+        group = result["groups"]["all_rendered"]["counts"]
+        self.assertEqual(group["lights_shadowed"]["max_ms"], 3)
+        # Shares come from culling frames only, summed over the capture.
+        self.assertAlmostEqual(group["hom_hidden_share"], .25)
+        self.assertAlmostEqual(group["light_hidden_share"], .25)
+        self.assertAlmostEqual(group["shadowed_hidden_share"], .125)
+
     @unittest.skipUnless(CAPTURE_LOG, "VR_PERF_CAPTURE_LOG not set (CTest sets it)")
     def test_collector_dump_end_to_end(self):
         path = Path(CAPTURE_LOG)
         text = path.read_text(encoding="utf-8")
-        self.assertIn(",version,4", text)
+        self.assertIn(",version,5", text)
         captures = report.read_captures(text.splitlines())
         self.assertEqual(len(captures), 1)
         self.assertEqual(report.stages_of(captures[0][0]), list(report.STAGES))

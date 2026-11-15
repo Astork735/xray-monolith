@@ -1200,6 +1200,9 @@ void CRender::add_Static(dxRender_Visual* pVisual, u32 planes)
 	if (VIS == fcvNone)
 		return;
 
+	// VR culling capture: leaf visuals only, so a hierarchy is not counted
+	// with its children.
+	if (phase == PHASE_NORMAL && pVisual->Type != MT_HIERRARHY) HOM.vr_dry_count(vis.box);
 	if (!HOM.visible(vis))
 		return;
 

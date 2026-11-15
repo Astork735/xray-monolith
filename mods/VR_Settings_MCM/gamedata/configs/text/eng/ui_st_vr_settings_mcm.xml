@@ -52,7 +52,7 @@
 	<string id="ui_mcm_vr_message_text_size"><text>PDA Message Text Size</text></string>
 	<string id="ui_mcm_vr_message_text_size_desc"><text>Size of PDA message text on the HUD, times its usual size (1 = as on a monitor). Longer messages wrap onto more lines. New messages are laid out at the new size; ones already shown keep their line breaks until they fade.</text></string>
 	<string id="ui_mcm_vr_body_tracking"><text>Body Tracking (Quest via Virtual Desktop)</text></string>
-	<string id="ui_mcm_vr_body_tracking_desc"><text>Meta body tracking bends your arms at your real elbows, moves your shoulders and turns your torso and body places with your real chest. Your hands still follow the controllers. Needs Virtual Desktop's own OpenXR runtime (VDXR) with Forward tracking data to PC on, and Body tracking on in the Quest's Movement tracking settings. A Quest 3 reads your upper body with its cameras; a Quest 2 estimates it from the headset and controllers.</text></string>
+	<string id="ui_mcm_vr_body_tracking_desc"><text>Requires Show Body to be enabled. Turning Show Body off suspends body tracking even when this option is enabled; your preference is kept for when you turn the body back on. Meta body tracking bends your arms at your real elbows, moves your shoulders and turns your torso and body places with your real chest. Your hands still follow the controllers. Needs Virtual Desktop's own OpenXR runtime (VDXR) with Forward tracking data to PC on, and Body tracking on in the Quest's Movement tracking settings. A Quest 3 reads your upper body with its cameras; a Quest 2 estimates it from the headset and controllers.</text></string>
 	<string id="ui_mcm_vr_body_tracking_min_confidence"><text>Body Tracking Confidence</text></string>
 	<string id="ui_mcm_vr_body_tracking_min_confidence_desc"><text>How sure the headset must be of your body before it is used. Raise it if your arms twitch; lower it if body tracking rarely takes over.</text></string>
 	<string id="ui_mcm_vr_seated_reach"><text>Seated Floor Reach</text></string>
@@ -66,7 +66,7 @@
 	<string id="ui_mcm_vr_hands"><text>Show Hands</text></string>
 	<string id="ui_mcm_vr_hands_desc"><text>Show your tracked hands.</text></string>
 	<string id="ui_mcm_vr_body"><text>Show Body</text></string>
-	<string id="ui_mcm_vr_body_desc"><text>Show your torso and legs, placed from the headset and hands: they follow the game's walking and crouching, and your real crouching and leaning.</text></string>
+	<string id="ui_mcm_vr_body_desc"><text>Show your torso and legs, placed from the headset and hands: they follow the game's walking and crouching, and your real crouching and leaning. Turning this off also suspends Body Tracking without changing that option's saved preference.</text></string>
 	<string id="ui_mcm_vr_hand_rays"><text>Pointer Rays</text></string>
 	<string id="ui_mcm_vr_hand_rays_desc"><text>Show the pointing rays used to aim at items and usable objects.</text></string>
 	<string id="ui_mcm_vr_animated_grip"><text>Grip From Weapon Animations</text></string>
@@ -82,7 +82,7 @@
 	<string id="ui_mcm_vr_npc_label_range"><text>NPC Name Range</text></string>
 	<string id="ui_mcm_vr_npc_label_range_desc"><text>A character you look at shows their name and faction above them within this many metres. 0 never shows it.</text></string>
 	<string id="ui_mcm_vr_label_range"><text>Item Name Range</text></string>
-	<string id="ui_mcm_vr_label_range_desc"><text>Names of items you can pick up show within this many metres of you, measured across the floor. 0 hides them.</text></string>
+	<string id="ui_mcm_vr_label_range_desc"><text>Names of items you can pick up show within this many metres of you, measured across the floor, and the hand pointer pulls items from exactly as far: a named item can be pulled. 0 hides the names (the pointer then reaches 2 m).</text></string>
 	<string id="ui_mcm_vr_controller_smoothing"><text>Controller Smoothing</text></string>
 	<string id="ui_mcm_vr_cursor_smoothing"><text>Menu Cursor Smoothing</text></string>
 	<string id="ui_mcm_vr_cursor_smoothing_desc"><text>Steadies the menu and inventory cursor against controller jitter. Slow, small movements are smoothed; quick sweeps follow the hand almost at once. 0 is off; higher is steadier (10 is about a tenth of a second at rest). Hands and weapons are not affected.</text></string>

@@ -294,12 +294,15 @@ bool CUIScrollView::OnMouseAction(float x, float y, EUIMessages mouse_action)
 		res = true;
 		break;
 	case WINDOW_LBUTTON_DOWN:
-		m_pad_drag_active = true;
+		// A laser-pointer trigger selects; hand jitter must not drag the
+		// whole list. Scrollbars already handled their own drags above.
+		m_pad_drag_active = !GetUICursor().VrPressed();
 		break;
 	case WINDOW_LBUTTON_UP:
 		m_pad_drag_active = false;
 		break;
 	case WINDOW_MOUSE_MOVE:
+		if (GetUICursor().VrPressed()) { m_pad_drag_active = false; break; }
 		if (GetUICursor().PrimaryHeld())
 		{
 			if (!m_pad_drag_active)

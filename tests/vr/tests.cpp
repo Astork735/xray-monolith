@@ -1,5 +1,7 @@
 #include "support.h"
 #include "../../src/xrEngine/Vr/vr_system.h"
+#include "../../src/xrEngine/Vr/vr_performance.h"
+#include "../../src/xrEngine/Vr/vr_version.h"
 #include "../../src/xrEngine/Vr/vr_input.h"
 #include "../../src/xrEngine/Vr/vr_tracking.h"
 #include "../../src/xrEngine/Vr/vr_config.h"
@@ -62,7 +64,7 @@ PFN_xrDestroyBodyTrackerFB xrDestroyBodyTrackerFB_p = nullptr;
 PFN_xrLocateBodyJointsFB xrLocateBodyJointsFB_p = nullptr;
 PFN_xrRequestBodyTrackingFidelityMETA xrRequestBodyTrackingFidelityMETA_p = nullptr;
 PFN_xrGetVisibilityMaskKHR xrGetVisibilityMaskKHR_p = nullptr;
-int vr_body_tracking=1;
+int vr_body=1,vr_body_tracking=1;
 float vr_body_tracking_min_confidence=0.5f;
 TestDevice Device;
 bool g_vr_owns_present = false;
@@ -598,6 +600,19 @@ static void MenuPointerPolicy()
     REQUIRE(wheel.Step(0.f,0.016f)==0 && wheel.Step(-1.f,0.016f)==-1);
     for (int i=0;i<60;++i) full-=wheel.Step(-1.f,1.f/60.f);
     REQUIRE(half>=5 && half<=7 && full>=11 && full<=13);
+    // Selecting a menu item cannot also scroll, including a stick bumped
+    // while squeezing the trigger. Release must not replay the held axis.
+    vr::UiScrollRepeat select_wheel;
+    REQUIRE(select_wheel.Step(0.f,0.016f)==0);
+    REQUIRE(select_wheel.Step(0.8f,0.016f,true)==0);
+    for (int i=0;i<30;++i) REQUIRE(select_wheel.Step(0.8f,0.016f,true)==0);
+    REQUIRE(select_wheel.Step(0.8f,0.016f,false)==0);
+    REQUIRE(select_wheel.Step(0.8f,0.016f,false)==0);
+    REQUIRE(select_wheel.Step(0.f,0.016f,false)==0);
+    REQUIRE(select_wheel.Step(0.8f,0.016f,false)==1);
+    REQUIRE(select_wheel.Step(0.f,0.016f,true)==0);
+    REQUIRE(select_wheel.Step(0.f,0.016f,false)==0);
+    REQUIRE(select_wheel.Step(-0.8f,0.016f,false)==-1);
     // The HUD grown k times keeps each element's anchor on screen: corners,
     // edges and the centre.
     const auto shown=[](float p, float k, float screen){ return 0.5f*screen+(p-0.5f*screen)*k; };
@@ -671,6 +686,18 @@ static void GameplayPolicies()
     float x=0.1f,y=0.1f;vr::FilterStick(x,y,0.2f);REQUIRE(x==0&&y==0);
     x=1;y=1;vr::FilterStick(x,y,0.2f);REQUIRE(Close(std::sqrt(x*x+y*y),1));
     x=0.6f;y=0;vr::FilterStick(x,y,0.2f);REQUIRE(Close(x,0.5f));
+    for (uint32_t start:{0u,1000u,1001u,0xfffffff0u})
+    {
+        vr::StanceState stance;
+        REQUIRE(stance.Step(true,0,0,start)==0 && !stance.armed);
+        REQUIRE(stance.Step(true,0,0,start+149)==0 && !stance.armed);
+        REQUIRE(stance.Step(true,0,0,start+150)==0 && stance.armed);
+        REQUIRE(stance.Step(true,0,1,start+151)==1);
+        REQUIRE(stance.Step(true,0,-1,start+152)==0);
+        stance.Step(true,0,0,start+153);
+        stance.Step(false,0,0,start+400);
+        REQUIRE(stance.Step(true,0,1,start+401)==0);
+    }
     vr::TurnState turning;
     REQUIRE(turning.Step(1,0.1f,true,false,30,90)==0); // no turn on reactivation while held
     turning.Step(0,0.1f,true,false,30,90);
@@ -1062,52 +1089,61 @@ static void SightOptics()
     const float partial=vr::ExitPupilFade(0.06f,0.02f);
     REQUIRE(partial>0.f && partial<1.f);
 }
+// A frame that starts drawing: the UI image is acquired then (AcquireUi),
+// after the simulation, as BeginStereoFrame does in the game.
+static bool DrawingFrame()
+{
+    auto& system=CVrSystem::Get();
+    if (!system.PrepareFrame()) return false;
+    system.AcquireUi();
+    return true;
+}
 static void MenuAnchoring()
 {
     auto& system=CVrSystem::Get();
     runtime.head_x=0;runtime.head_y=1.6f;runtime.head_yaw=0;
     REQUIRE(system.Initialize(runtime.device,1920,1080,DXGI_FORMAT_R8G8B8A8_UNORM));
-    REQUIRE(system.PrepareFrame());system.SubmitFrame();
+    REQUIRE(DrawingFrame());system.SubmitFrame();
     const auto head_space=runtime.quad_space;
     runtime.queued_state=XR_SESSION_STATE_VISIBLE;system.PollEvents();
     system.SetMenuActive(true);
     runtime.head_x=0.8f;runtime.head_y=0.4f; // resting HMD must not anchor the menu
-    REQUIRE(system.PrepareFrame());system.SubmitFrame();REQUIRE(runtime.layers==0);
+    REQUIRE(DrawingFrame());system.SubmitFrame();REQUIRE(runtime.layers==0);
     runtime.queued_state=XR_SESSION_STATE_FOCUSED;system.PollEvents();
     runtime.head_x=0;runtime.head_y=1.6f;
-    REQUIRE(system.PrepareFrame());float u,v;REQUIRE(system.UiAim(1,u,v)&&Close(u,0.5f));
+    REQUIRE(DrawingFrame());float u,v;REQUIRE(system.UiAim(1,u,v)&&Close(u,0.5f));
     system.SubmitFrame();const auto menu_space=runtime.quad_space;const auto anchor=runtime.quad_pose;
     REQUIRE(menu_space!=head_space&&Close(anchor.position.y,1.6f)&&Close(anchor.position.z,-1.5f));
     runtime.head_x=0.3f;runtime.head_y=1.8f;
-    REQUIRE(system.PrepareFrame());system.SetMenuActive(true);
+    REQUIRE(DrawingFrame());system.SetMenuActive(true);
     REQUIRE(system.UiAim(1,u,v)&&Close(u,0.7f));system.SubmitFrame();
     REQUIRE(runtime.quad_space==menu_space&&Close(runtime.quad_pose.position.x,anchor.position.x));
     REQUIRE(Close(runtime.quad_pose.position.y,anchor.position.y)&&Close(runtime.quad_pose.position.z,anchor.position.z));
     runtime.head_yaw=1.57079632679f;
-    REQUIRE(system.PrepareFrame());REQUIRE(!system.UiAim(1,u,v));system.SubmitFrame();
+    REQUIRE(DrawingFrame());REQUIRE(!system.UiAim(1,u,v));system.SubmitFrame();
     REQUIRE(Close(runtime.quad_pose.orientation.w,1)&&Close(runtime.quad_pose.position.z,-1.5f));
     // The in-game HUD has its own distance and size (vr_hud_distance,
     // vr_hud_scale); the cursor ray and the quad agree on them.
     system.SetMenuActive(false);
     vr_hud_distance=0.7f; vr_hud_scale=0.8f;
-    REQUIRE(system.PrepareFrame());REQUIRE(system.UiAim(1,u,v)&&Close(u,0.5f)&&Close(v,0.5f));system.SubmitFrame();
+    REQUIRE(DrawingFrame());REQUIRE(system.UiAim(1,u,v)&&Close(u,0.5f)&&Close(v,0.5f));system.SubmitFrame();
     REQUIRE(runtime.quad_space==head_space&&Close(runtime.quad_pose.position.z,-0.7f)&&Close(runtime.quad_width,1.2f));
     vr_hud_distance=1.f; vr_hud_scale=1.f;
     system.SetMenuActive(true);
-    REQUIRE(system.PrepareFrame());system.SubmitFrame();
+    REQUIRE(DrawingFrame());system.SubmitFrame();
     REQUIRE(Close(runtime.quad_pose.position.x,-1.2f)&&Close(runtime.quad_pose.position.z,0));
     REQUIRE(Close(runtime.quad_pose.orientation.y,std::sin(runtime.head_yaw*0.5f)));
     system.Recenter();system.SetMenuActive(true); // do not capture a stale pre-recenter sample
     runtime.head_x=-0.4f;runtime.head_y=1.7f;runtime.head_yaw=0;
-    REQUIRE(system.PrepareFrame());REQUIRE(system.UiAim(1,u,v)&&Close(u,0.5f));system.SubmitFrame();
+    REQUIRE(DrawingFrame());REQUIRE(system.UiAim(1,u,v)&&Close(u,0.5f));system.SubmitFrame();
     REQUIRE(Close(runtime.quad_pose.position.x,-0.4f)&&Close(runtime.quad_pose.position.y,1.7f));
     REQUIRE(Close(runtime.quad_pose.orientation.w,1)&&Close(runtime.quad_pose.position.z,-1.5f));
     system.SetMenuActive(false,true);
-    REQUIRE(system.PrepareFrame());system.SubmitFrame();
+    REQUIRE(DrawingFrame());system.SubmitFrame();
     const auto inventory_anchor=runtime.quad_pose;
     REQUIRE(runtime.quad_space==menu_space&&Close(runtime.quad_width,1.92f));
     runtime.head_x=-0.1f;
-    REQUIRE(system.PrepareFrame());system.SubmitFrame();
+    REQUIRE(DrawingFrame());system.SubmitFrame();
     REQUIRE(Close(runtime.quad_pose.position.x,inventory_anchor.position.x));
     system.Shutdown();runtime.head_x=0;runtime.head_y=1.6f;runtime.head_yaw=0;
 }
@@ -1359,6 +1395,35 @@ static void BodyTracking()
 {
     auto& system=CVrSystem::Get();
     XrPosef joint;
+    // Body visibility gates tracking without rewriting its saved preference.
+    // No tracker or capability retries while hidden; floor reach stays live.
+    runtime.body=true;vr_body=0;vr_body_tracking=1;
+    const int hidden_queries=runtime.system_queries;
+    REQUIRE(!vr::BodyTrackingEnabled());
+    REQUIRE(system.Initialize(runtime.device,1920,1080,DXGI_FORMAT_R8G8B8A8_UNORM));
+    REQUIRE(system.PrepareFrame()&&runtime.trackers==0&&!system.BodyTrackingTracked());
+    REQUIRE(runtime.system_queries==hidden_queries&&vr_body_tracking==1);
+    float hidden_floor=0.f;
+    REQUIRE(system.RealFloorInBody(hidden_floor));
+    REQUIRE(!system.BodyJoint(XR_BODY_JOINT_CHEST_FB,joint));
+    system.SubmitFrame();
+    vr_body=1;
+    REQUIRE(vr::BodyTrackingEnabled());
+    REQUIRE(system.PrepareFrame()&&runtime.trackers==1&&system.BodyTrackingTracked());
+    system.SubmitFrame();
+    vr_body=0;
+    REQUIRE(system.PrepareFrame()&&runtime.trackers==0&&!system.BodyTrackingTracked());
+    REQUIRE(vr_body_tracking==1&&system.RealFloorInBody(hidden_floor));
+    system.SubmitFrame();
+    vr_body_tracking=0;vr_body=1;
+    REQUIRE(!vr::BodyTrackingEnabled());
+    REQUIRE(system.PrepareFrame()&&runtime.trackers==0);system.SubmitFrame();
+    vr_body=0;
+    REQUIRE(!vr::BodyTrackingEnabled());
+    REQUIRE(system.PrepareFrame()&&runtime.trackers==0);system.SubmitFrame();
+    vr_body=1;vr_body_tracking=1;
+    REQUIRE(system.PrepareFrame()&&runtime.trackers==1&&system.BodyTrackingTracked());
+    system.SubmitFrame();Clean();
     // Not offered.
     runtime.body=false;
     REQUIRE(system.Initialize(runtime.device,1920,1080,DXGI_FORMAT_R8G8B8A8_UNORM));
@@ -1446,9 +1511,27 @@ static void BodyTracking()
     REQUIRE(system.PrepareFrame()&&runtime.trackers==1);system.SubmitFrame();Clean();
     runtime.body=runtime.fidelity=false;
 }
+// Semantic Versioning 2.0.0: MAJOR.MINOR.PATCH[-PRERELEASE]+YYYYMMDD.HHMM,
+// the build part from this executable's link time.
+static void Version()
+{
+    char core[64], full[96];
+    vr::VersionCore(core,sizeof(core));
+    vr::VersionString(full,sizeof(full));
+    char expected[64];
+    std::snprintf(expected,sizeof(expected),"%d.%d.%d",VR_VERSION_MAJOR,VR_VERSION_MINOR,VR_VERSION_PATCH);
+    REQUIRE(!std::strncmp(core,expected,std::strlen(expected)));
+    REQUIRE(VR_VERSION_PRERELEASE[0] ? core[std::strlen(expected)]=='-' : !core[std::strlen(expected)]);
+    const size_t length=std::strlen(core);
+    REQUIRE(!std::strncmp(full,core,length) && full[length]=='+');
+    const char* build=full+length+1;
+    REQUIRE(std::strlen(build)==13 && build[8]=='.');
+    for (int i=0;i<13;++i) REQUIRE(i==8 || (build[i]>='0' && build[i]<='9'));
+    REQUIRE(!std::strncmp(build,"20",2)); // a link time, not a hash (/Brepro)
+}
 int main()
 {
-    Math();GameplayPolicies();HandRendering();PistolRendering();LooseRoundRendering();ReloadMagazineRegression();PoseCaching();SightOptics();MenuPointerPolicy();PhysicsProbeAndFrameWork();Connect();
+    Version();Math();GameplayPolicies();HandRendering();PistolRendering();LooseRoundRendering();ReloadMagazineRegression();PoseCaching();SightOptics();MenuPointerPolicy();PhysicsProbeAndFrameWork();Connect();
     ID3D11DeviceContext* context=nullptr;D3D_FEATURE_LEVEL level;
     REQUIRE(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&runtime.device,&level,&context)));
     IDXGIDevice*dxgi=nullptr;IDXGIAdapter*adapter=nullptr;DXGI_ADAPTER_DESC desc{};
@@ -1459,7 +1542,12 @@ int main()
     runtime.headset=false;REQUIRE(!system.Prepare());Clean();runtime.headset=true;
     REQUIRE(system.Initialize(runtime.device,1920,1080,DXGI_FORMAT_R8G8B8A8_UNORM));
     const int initial_syncs=runtime.syncs; // startup may pump a running frame
+    // The UI image is not waited for before the simulation (PrepareFrame),
+    // only when drawing starts (AcquireUi), once per frame.
+    const int before_prepare=runtime.acquires;
     REQUIRE(system.PrepareFrame());REQUIRE(!system.PrepareFrame());
+    REQUIRE(runtime.acquires==before_prepare&&!system.UiTarget());
+    REQUIRE(system.AcquireUi()&&system.AcquireUi()&&runtime.acquires==before_prepare+1);
     float pointer_u,pointer_v;
     REQUIRE(system.UiAim(1,pointer_u,pointer_v)&&Close(pointer_u,0.5f)&&Close(pointer_v,0.5f));
     CheckColorView(system.UiTarget());
@@ -1468,7 +1556,11 @@ int main()
     REQUIRE(runtime.syncs==initial_syncs+1);system.SubmitFrame();system.SubmitFrame();REQUIRE(runtime.projection_layers==1&&runtime.layers==2);
     // Acquisition owns the clear, including a frame submitted without a normal
     // render Begin (startup/device failure): the previous image must not leak.
-    REQUIRE(system.PrepareFrame());CheckColorView(system.UiTarget(),true);system.SubmitFrame();
+    REQUIRE(system.PrepareFrame()&&system.AcquireUi());CheckColorView(system.UiTarget(),true);system.SubmitFrame();
+    // A frame that never starts drawing submits no UI layer and holds no image.
+    REQUIRE(system.PrepareFrame());system.SubmitFrame();REQUIRE(runtime.layers==0);
+    // vr_perf_capture legacy 1: waited for before the simulation, as before.
+    vr::PerfSetLegacy(true);REQUIRE(system.PrepareFrame()&&system.UiTarget());system.SubmitFrame();vr::PerfSetLegacy(false);
     runtime.render=false;const int acquired=runtime.acquires;
     REQUIRE(system.PrepareFrame());system.RenderScene(Eye,nullptr);system.SubmitFrame();REQUIRE(runtime.acquires==acquired&&runtime.layers==0);
     runtime.render=true;runtime.tracking=false;REQUIRE(system.PrepareFrame());system.RenderScene(Eye,nullptr);system.SubmitFrame();REQUIRE(runtime.projection_layers==0);
@@ -1488,7 +1580,7 @@ int main()
     system.Recenter();REQUIRE(system.PrepareFrame());REQUIRE(system.HeadPose(position,direction,up)&&Close(position.x,0));system.SubmitFrame();
     REQUIRE(system.PrepareFrame());system.RenderScene(FailedEye,nullptr);system.SubmitFrame();REQUIRE(runtime.projection_layers==0);
     runtime.active=true;runtime.wait_image=XR_TIMEOUT_EXPIRED;const int released=runtime.releases;
-    REQUIRE(system.PrepareFrame());REQUIRE(system.NeedsRecovery());system.SubmitFrame();REQUIRE(runtime.releases==released);Clean();
+    REQUIRE(system.PrepareFrame()&&!system.AcquireUi());REQUIRE(system.NeedsRecovery());system.SubmitFrame();REQUIRE(runtime.releases==released);Clean();
     runtime.wait_image=XR_SUCCESS;runtime.fail_chain=2;
     REQUIRE(!system.Initialize(runtime.device,1920,1080,DXGI_FORMAT_R8G8B8A8_UNORM));Clean();runtime.fail_chain=0;
     runtime.fail_action=3;REQUIRE(!system.Initialize(runtime.device,1920,1080,DXGI_FORMAT_R8G8B8A8_UNORM));Clean();runtime.fail_action=0;

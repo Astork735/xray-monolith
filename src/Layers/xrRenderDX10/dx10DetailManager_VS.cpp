@@ -269,7 +269,19 @@ void CDetailManager::hw_Render_dump(const Fvector4& consts, const Fvector4& wave
 					                          &pVData, 0, 0);
 					c_storage = (Fvector4*)pVData;
 				}
-				VERIFY(c_storage);
+				if (!c_storage)
+				{
+					// A detail shader without the "array" constant (e.g. a modpack's hardware-instanced
+					// deffer_grass.vs written for a different engine) cannot be fed by this path.
+					static bool s_warned = false;
+					if (!s_warned)
+					{
+						s_warned = true;
+						Msg("! [DETAILS] shader '%s' has no 'array' constant (incompatible detail vertex shader); skipping its grass",
+						    Object.shader->E[lod_id]->passes[iPass]->vs->cName.c_str());
+					}
+					continue;
+				}
 
 				u32 dwBatch = 0;
 

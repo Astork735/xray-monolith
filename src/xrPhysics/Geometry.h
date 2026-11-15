@@ -52,6 +52,7 @@ public:
 #endif
 	virtual void get_Box(Fmatrix& form, Fvector& sz) const;
 	virtual bool collide_fluids() const;
+    virtual bool get_ContactShape(SBoneShape& shape, Fmatrix& form, Fmatrix* local=nullptr) const override;
 	void set_static_ref_form(const Fmatrix& form); //for built
 	virtual void get_max_area_dir_bt(Fvector& dir) =0;
 	virtual float radius() =0;

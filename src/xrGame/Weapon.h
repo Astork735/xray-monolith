@@ -1,7 +1,7 @@
 ﻿#pragma once
 
 #include "../xrphysics/PhysicsShell.h"
-namespace vr { struct ContactScene; enum class GripKind; }
+namespace vr { struct HandScene; enum class GripKind; }
 #include "weaponammo.h"
 #include "PHShellCreator.h"
 
@@ -147,8 +147,8 @@ public:
     bool VrPlayShellSound();
     // The surfaces a hand (0 left, 1 right) closes on: see
     // CVrWeaponInteraction::GripField.
-    bool VrGripField(int side, vr::ContactScene& scene, Fmatrix& world, float& ceiling,
-        const void*& object, vr::GripKind& kind);
+    bool VrGripField(int side, vr::HandScene& scene, Fmatrix& world, float& ceiling,
+        const void*& object, unsigned& version, vr::GripKind& kind);
     bool VrHolsterPoint(CActor& actor, Fvector& point, float& range);
     // Letting go at the holster now puts it back (its ring shows only then).
     bool VrHolsterArmed() const;
@@ -162,6 +162,8 @@ public:
     // CVrWeaponInteraction::SwapPouchAmmo).
     bool VrSwapPouchAmmo();
     bool VrPouchAmmoShown(shared_str& section) const;
+    void VrShowFireMode();
+    bool VrFireModeShown(LPCSTR& text) const;
     bool VrCollisionBoxes(Fmatrix& world, const xr_vector<Fobb>*& boxes);
     bool VrPhysicalReload() const;
     bool VrAuthoredBones(int side, struct VrHandBones& bones) const;

@@ -216,6 +216,70 @@ static void UndumpedCaptureStatus()
     lines.clear(); vr::PerfPrintStatus();
     REQUIRE(lines[0].find("idle/ready") != std::string::npos);
 }
+// Version 5 counts: eyes only, culling counts only in a culling capture,
+// light occlusion results read later without waiting, the legacy flag kept.
+static void CountsCullingAndLegacy()
+{
+    Reset();
+    ID3D11Device* device = nullptr;
+    ID3D11DeviceContext* context = nullptr;
+    CreateWarp(device, context);
+    vr::PerfAttach(device, context);
+    vr::PerfSetLegacy(true);
+    vr::PerfRequestStart(); vr::PerfBeginFrame(1); Scene();
+    {
+        vr::PerfViewScope eye(0);
+        vr::PerfAddLights(3, 2, 1);
+        vr::PerfAddVolumetricLight();
+        REQUIRE(!vr::PerfCullActive()); // a plain capture never counts culling
+        vr::PerfAddHom(true);
+        REQUIRE(vr::PerfLightQueryBegin(true) < 0);
+    }
+    { vr::PerfViewScope scope(2); vr::PerfAddLights(100, 100, 100); vr::PerfAddVolumetricLight(); }
+    vr::PerfEndFrame();
+    {
+        const auto& row = Samples(1)[0];
+        REQUIRE(row.legacy && !row.cull);
+        REQUIRE(row.lights_point == 3 && row.lights_spot == 2 && row.lights_shadowed == 1 && row.lights_volumetric == 1);
+        REQUIRE(row.hom_tested == 0 && row.light_issued == 0);
+    }
+    vr::PerfRequestStop(); vr::PerfEndFrame();
+    vr::PerfSetLegacy(false);
+
+    vr::PerfRequestStart(true); vr::PerfBeginFrame(2); Scene();
+    REQUIRE(!vr::PerfCullActive()); // no eye yet
+    {
+        vr::PerfViewScope eye(1);
+        REQUIRE(vr::PerfCullActive());
+        vr::PerfAddHom(true); vr::PerfAddHom(false);
+        // Nothing drawn inside: no fragments, so a hidden shadowed light.
+        const int query = vr::PerfLightQueryBegin(true);
+        REQUIRE(query >= 0);
+        vr::PerfLightQueryEnd(query);
+    }
+    { vr::PerfViewScope scope(2); REQUIRE(!vr::PerfCullActive()); vr::PerfAddHom(true); }
+    vr::PerfEndFrame();
+    FinishGpu(device, context);
+    vr::PerfBeginFrame(3); // polls the light query into frame 2
+    vr::PerfEndFrame();
+    {
+        const auto& row = Samples(2)[0];
+        REQUIRE(!row.legacy && row.cull);
+        REQUIRE(row.hom_tested == 2 && row.hom_hidden == 1);
+        REQUIRE(row.light_issued == 1 && row.light_tested == 1 && row.light_hidden == 1 && row.shadowed_hidden == 1);
+    }
+    vr::PerfRequestStop(); vr::PerfEndFrame();
+    bool header = false;
+    for (const auto& line : lines)
+        if (line.find("columns,") != std::string::npos)
+            header = line.find(",legacy,cull,") != std::string::npos &&
+                line.find(",shadowed_hidden,") != std::string::npos &&
+                line.find(",gpu_hom_dry_run_ms") != std::string::npos;
+    REQUIRE(header);
+    for (const auto& line : lines) REQUIRE(line.size() < 2048);
+    vr::PerfResetForTests();
+    context->Release(); device->Release();
+}
 static void GpuLifecycleAndDump()
 {
     Reset();
@@ -275,7 +339,8 @@ int main()
     UndumpedCaptureStatus();
     SectionsAndWideMask();
     GpuOverflowKeepsPartial();
+    CountsCullingAndLegacy();
     GpuLifecycleAndDump(); // last: writes the log the report test parses
     puts("PASS: bounded capture, missing-GPU semantics, stop boundaries, worker isolation, stale tokens, "
-        "partial overflow, undumped status and WARP detach");
+        "partial overflow, undumped status, eye counts, culling queries, legacy flag and WARP detach");
 }

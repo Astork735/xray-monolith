@@ -135,7 +135,7 @@ u16 FindTrigger(IKinematics& model)
     for (u16 id=0;trigger==BI_NONE && id<model.LL_BoneCount();++id)
     {
         LPCSTR name=model.LL_BoneName_dbg(id);
-        if (name && (strstr(name,"trigger") || strstr(name,"spust")) && !strstr(name,"_gl")) trigger=id;
+        if (name && NameHasAny(name,VrNames().trigger_bones) && !strstr(name,"_gl")) trigger=id;
     }
     return trigger;
 }

@@ -160,6 +160,22 @@ public:
 	CHOM HOM;
 	R_occlusion HWOCC;
 
+	// VR light predication: each eye tests each light's volume against its
+	// own depth (vr_light_predicate, with the light tests after the G-buffer)
+	// into a D3D11 occlusion predicate. The light's shadow map, lighting and
+	// light shafts are then drawn under it (vr_predicate), so the GPU skips
+	// them when no pixel of the volume is visible. Exact, and nothing waits:
+	// the CPU never reads the result. vr_perf_capture legacy 1 turns it off.
+	void vr_light_predicate(light* L);
+	void vr_predicate(light* L);
+	void vr_predicates_release();
+	ID3D11Predicate* vr_predicate_on = nullptr;
+	u32 vr_predicate_view = 0;
+	bool vr_predicate_hint = false; // the pools' kind (vr_perf_capture hint)
+	// One pool per view slot (CRenderTarget::vr_view_slot), reused next frame.
+	xr_vector<ID3D11Predicate*> vr_predicates[4];
+	u32 vr_predicates_used[4] = {};
+
 	// Global vertex-buffer container
 	xr_vector<FSlideWindowItem> SWIs;
 	xr_vector<ref_shader> Shaders;
@@ -488,3 +504,14 @@ private:
 };
 
 extern CRender RImplementation;
+
+// VR: keeps one operation out of the current light's predication: a clear or
+// the stencil marker reset that later lights rely on.
+struct VrUnpredicated
+{
+	ID3D11Predicate* predicate;
+	VrUnpredicated();
+	~VrUnpredicated();
+	VrUnpredicated(const VrUnpredicated&) = delete;
+	VrUnpredicated& operator=(const VrUnpredicated&) = delete;
+};

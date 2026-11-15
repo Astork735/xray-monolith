@@ -15,6 +15,7 @@
 #include "ui\UIBtnHint.h"
 #include "UICursor.h"
 #include "../xrEngine/Vr/vr_gameplay.h"
+#include "../xrEngine/Vr/vr_version.h"
 #include "gamespy/CdkeyDecode/cdkeydecode.h"
 #include "string_table.h"
 #include "../xrCore/os_clipboard.h"
@@ -355,7 +356,9 @@ bool CMainMenu::VrPointer(float u, float v, int button)
     // Either stick's up/down scrolls the list under the cursor (the
     // settings), as the mouse wheel.
     const u32 now = Device.dwTimeContinual;
-    const int steps = m_vr_scroll.Step(valid ? vr::UiScrollAxis(true) : 0.f, float(now - m_vr_scroll_time)*0.001f);
+    const bool selecting=button!=0 || m_vr_pressed_receiver==target;
+    const int steps = m_vr_scroll.Step(valid ? vr::UiScrollAxis(true) : 0.f,
+        float(now - m_vr_scroll_time)*0.001f,selecting);
     m_vr_scroll_time = now;
     for (int step = 0; step < _abs(steps) && TopInputReceiver() == target; ++step)
         target->OnMouseAction(position.x, position.y, steps > 0 ? WINDOW_MOUSE_WHEEL_UP : WINDOW_MOUSE_WHEEL_DOWN);
@@ -488,6 +491,30 @@ extern void draw_wnds_rects();
 extern bool use_reshade;
 extern void render_reshade_effects();
 
+// Anomaly XR's version (vr_version.h) in the main menu's bottom right corner,
+// queued for the RenderFont that follows.
+static void DrawVrVersion()
+{
+	CGameFont* font = UI().Font().pFontLetterica16Russian ? UI().Font().pFontLetterica16Russian :
+		UI().Font().pFontLetterica18Russian;
+	if (!font) return;
+	static string128 text = "";
+	if (!text[0])
+	{
+		char version[96];
+		vr::VersionString(version, sizeof(version));
+		xr_sprintf(text, "%s %s", VR_PRODUCT_NAME, version);
+	}
+	Fvector2 point;
+	UI().ClientToScreenScaled(point, UI_BASE_WIDTH - 8.f, UI_BASE_HEIGHT - 8.f);
+	font->SetAligment(CGameFont::alRight);
+	font->SetColor(color_argb(190, 190, 190, 190));
+	font->Out(point.x, point.y - font->CurrentHeight_(), "%s", text);
+	// The font's defaults again, for text queued after this.
+	font->SetAligment(CGameFont::alLeft);
+	font->SetColor(0xFFFFFFFF);
+}
+
 void CMainMenu::OnRender()
 {
 	if (m_Flags.test(flGameSaveScreenshot))
@@ -516,6 +543,7 @@ void CMainMenu::OnRender()
 			modal->Draw();
 	}
 
+	DrawVrVersion();
 	UI().RenderFont();
 	draw_wnds_rects();
 }
@@ -536,6 +564,7 @@ void CMainMenu::OnRenderPPUI_main()
 	{
 		DoRenderDialogs(ModalOverStartDialog());
 		VrKeyboardDraw(*this);
+		DrawVrVersion();
 		UI().RenderFont();
 	}
 

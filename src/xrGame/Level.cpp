@@ -1386,7 +1386,8 @@ bool CLevel::VrUiPointer(float u, float v, int button, int right, bool transfer)
     const u32 now=Device.dwTimeContinual;
     const float dt=float(now-m_vr_ui_scroll_time)*0.001f;
     m_vr_ui_scroll_time=now;
-    const int steps=m_vr_ui_scroll.Step(valid ? vr::UiScrollAxis(target->StopAnyMove()) : 0.f,dt);
+    const bool selecting=button!=0 || right!=0 || m_vr_ui_pressed_receiver==target;
+    const int steps=m_vr_ui_scroll.Step(valid ? vr::UiScrollAxis(target->StopAnyMove()) : 0.f,dt,selecting);
     for (int step=0;step<_abs(steps);++step)
     {
         const bool handled=target->OnMouseAction(position.x,position.y,steps>0 ? WINDOW_MOUSE_WHEEL_UP : WINDOW_MOUSE_WHEEL_DOWN);
@@ -1500,23 +1501,23 @@ const xr_vector<u16>& CLevel::VrNearbyItems()
     Fvector head;
     if (!actor || !actor->g_Alive() || actor->Holder() || !vr::HeadPosition(head))
         return m_vr_nearby_items;
-    // Within the set range of the head across the floor, at any height
-    // from the feet to above the head.
-    const float range=vr::LabelRange();
-    if (range<=0.f) return m_vr_nearby_items;
-    xr_vector<ISpatial*> found;
+    // Within the item reach of the head (VrItemInReach: the Item Name
+    // Range across the floor, from the feet to above the head), which is
+    // also how far the pointer takes items from.
+    if (vr::LabelRange()<=0.f) return m_vr_nearby_items;
+    const float range=VrItemReach();
+    static xr_vector<ISpatial*> found;
+    found.clear();
     g_SpatialSpace->q_sphere(found,0,STYPE_COLLIDEABLE,head,_sqrt(range*range+4.f));
-    xr_vector<std::pair<float,u16>> ranked;
+    static xr_vector<std::pair<float,u16>> ranked;
+    ranked.clear();
     for (ISpatial* spatial:found)
     {
         CObject* object=spatial->dcast_CObject();
-        auto* item=object ? smart_cast<CInventoryItem*>(object) : nullptr;
-        if (!item || object->H_Parent() || !object->getVisible() || object->getDestroy() ||
-            !object->Visual() || !item->CanTake()) continue;
-        Fvector across; across.sub(object->Position(),head);
-        if (across.y<-2.f || across.y>0.5f) continue;
-        across.y=0.f;
-        if (across.square_magnitude()>range*range) continue;
+        // Named only what a hand could take (VrTakeable, as the pointer
+        // asks): an item with no active physics was named and not taken.
+        if (!VrTakeable(object ? smart_cast<CPhysicsShellHolder*>(object) : nullptr) ||
+            !VrItemInReach(*actor,object->Position())) continue;
         ranked.emplace_back(object->Position().distance_to_sqr(head),object->ID());
     }
     std::sort(ranked.begin(),ranked.end());
@@ -1584,9 +1585,12 @@ u16 VrGazeCharacter(CActor& actor, u16 current)
     Fmatrix head;
     const float range=vr::NpcLabelRange();
     if (range<=0.f || !vr::HeadTransform(head)) return u16(-1);
-    xr_vector<ISpatial*> found;
+    // Kept between frames (game thread only): searched every frame.
+    static xr_vector<ISpatial*> found;
+    found.clear();
     g_SpatialSpace->q_sphere(found,0,STYPE_COLLIDEABLE,head.c,range);
-    xr_vector<std::pair<float,CObject*>> ranked;
+    static xr_vector<std::pair<float,CObject*>> ranked;
+    ranked.clear();
     for (ISpatial* spatial:found)
     {
         CObject* object=spatial->dcast_CObject();
@@ -1711,37 +1715,69 @@ void CLevel::OnRenderVrExtras()
     if (auto* actor=smart_cast<CActor*>(CurrentControlEntity()); actor && actor->g_Alive())
     {
         auto* active=smart_cast<CWeapon*>(actor->inventory().ActiveItem());
-        // The pouch is there only while a weapon is in the hand. Its ring
-        // shows for a free support hand, or one carrying ammunition to it.
+        // Taking from the pouch: its ring shows for a free support hand
+        // while a weapon with ammunition to draw is in the hand.
         auto* pouch_weapon=active;
         const int support=active ? 1-active->VrWeaponHand() : 1-vr::DominantHand();
         const Fvector pouch=VrPouchPoint(*actor);
         Fmatrix hand;
-        const u16 carried=actor->m_vr_pickup.grabbed_id[support];
-        const bool ammo=carried!=u16(-1) && smart_cast<CWeaponAmmo*>(Objects.net_Find(carried));
-        if (pouch_weapon && vr::HandTransform(support,false,hand) && hand.c.distance_to(pouch)<=vr_pouch_reach &&
-            (ammo || (pouch_weapon->VrPouchHasAmmo() && !VrHandHoldsItem(*actor,support))))
+        // Putting away: where letting go of what a hand carries stores it
+        // (a free holster, the pouch, the backpack). Lit exactly when it
+        // will be stored; unlit, it falls. One ring per place: the pouch's
+        // is its own yellow, whether a hand takes from it or puts back.
+        bool storing[2]{};
+        for (int side=0;side<2;++side)
+        {
+            Fvector centre;
+            float radius=0.f;
+            VrStore kind=VrStoreNone;
+            storing[side]=VrHandStoreRing(*actor,side,centre,radius,&kind);
+            if (storing[side]) ring(centre,radius,kind==VrStorePouch ? 0xFFFFD870 : 0xFF7CFF8E);
+        }
+        // Taking from it: a support hand carrying nothing (a magazine it
+        // holds lit the take ring as well as the one putting it back).
+        if (pouch_weapon && !storing[support] && vr::HandTransform(support,false,hand) &&
+            hand.c.distance_to(pouch)<=vr_pouch_reach && pouch_weapon->VrPouchHasAmmo() &&
+            !VrHandHoldsItem(*actor,support) && !VrFloorMagazineHand(support) &&
+            !(pouch_weapon->VrInteraction() && pouch_weapon->VrInteraction()->HoldsMagazine()))
             ring(pouch,vr_pouch_reach,0xFFFFD870);
-        // Just after the support hand changed the pouch's rounds: their
-        // short name over it, into this eye as the item labels are.
+        // Brief world-anchored feedback, projected separately for each eye.
+        const auto label=[](const Fvector& point,LPCSTR text)
+        {
+            Fvector4 clip;
+            Device.mFullTransform.transform(clip,point);
+            CGameFont* font=UI().Font().pFontArial14;
+            if (!(font && clip.w>0.05f && _abs(clip.x)<=1.f && _abs(clip.y)<=1.f)) return;
+            font->SetAligment(CGameFont::alCenter);
+            font->SetColor(0xFFFFD870);
+            font->Out((clip.x+1.f)*0.5f*float(Device.dwWidth),(1.f-clip.y)*0.5f*float(Device.dwHeight),"%s",text);
+            font->OnRender();
+            vr_world_overlay();
+        };
+        LPCSTR fire_mode=nullptr;
+        Fvector trigger;
+        if (active && active->VrFireModeShown(fire_mode))
+        {
+            bool anchored=active->VrTriggerPoint(trigger);
+            // Unknown modded trigger geometry: keep feedback by the holding
+            // hand rather than silently losing the selected-mode message.
+            Fmatrix mode_hand;
+            if (!anchored && vr::HandTransform(active->VrWeaponHand(),false,mode_hand))
+            { trigger=mode_hand.c; anchored=true; }
+            if (anchored)
+            {
+                trigger.y+=0.06f;
+                label(trigger,fire_mode);
+            }
+        }
+        // Just after changing pouch ammunition: its short name above it.
         shared_str rounds;
         if (pouch_weapon && pouch_weapon->VrPouchAmmoShown(rounds) && pSettings->section_exist(rounds))
         {
             Fvector above=pouch; above.y+=0.10f;
-            Fvector4 clip;
-            Device.mFullTransform.transform(clip,above);
-            CGameFont* font=UI().Font().pFontArial14;
-            if (font && clip.w>0.05f && _abs(clip.x)<=1.f && _abs(clip.y)<=1.f)
-            {
-                LPCSTR name=READ_IF_EXISTS(pSettings,r_string,rounds,"inv_name_short",
-                    READ_IF_EXISTS(pSettings,r_string,rounds,"inv_name",rounds.c_str()));
-                font->SetAligment(CGameFont::alCenter);
-                font->SetColor(0xFFFFD870);
-                font->Out((clip.x+1.f)*0.5f*float(Device.dwWidth),(1.f-clip.y)*0.5f*float(Device.dwHeight),
-                    "%s",CStringTable().translate(name).c_str());
-                font->OnRender();
-                vr_world_overlay();
-            }
+            LPCSTR name=READ_IF_EXISTS(pSettings,r_string,rounds,"inv_name_short",
+                READ_IF_EXISTS(pSettings,r_string,rounds,"inv_name",rounds.c_str()));
+            label(above,CStringTable().translate(name).c_str());
         }
         for (u16 slot:{INV_SLOT_2,INV_SLOT_3})
         {
@@ -1800,43 +1836,51 @@ void CLevel::OnRenderVrExtras()
     if (!vr::HandRaysVisible()) return;
     CObject* actor = CurrentControlEntity();
     auto* holder = smart_cast<CActor*>(actor);
-    for (int hand = 0; hand < 2; ++hand)
+    // Picked once a frame and drawn into each eye: both eyes asked the same
+    // two ray picks per hand.
+    struct HandRay { bool shown = false, found = false, pickup = false; Fvector from{}, end{}, mark{}; u32 color = 0; };
+    static HandRay rays[2];
+    static u32 rays_frame = u32(-1);
+    if (rays_frame != Device.dwFrame)
     {
-        if (vr::HandHiddenForFrame(hand) || (holder && VrHandHolding(*holder, hand))) continue;
-        Fmatrix aim;
-        if (!vr::HandTransform(hand, true, aim)) continue;
-        collide::rq_result hit;
-        const bool found = ObjectSpace.RayPick(aim.c, aim.k, 2.f, collide::rqtBoth, hit, actor) != FALSE;
-        // Require body-to-hand line of sight too, so a controller cannot point
-        // through a wall after physically reaching through it.
-        Fmatrix body;
-        if (!VrBodyCamera(body)) continue;
-        Fvector to_hand; to_hand.sub(aim.c, body.c);
-        const float hand_distance = to_hand.magnitude();
-        collide::rq_result obstruction;
-        if (hand_distance > vr::MaxHeadOffset() + 1.f) continue;
-        if (hand_distance > EPS_S)
+        rays_frame = Device.dwFrame;
+        for (int hand = 0; hand < 2; ++hand)
         {
-            to_hand.div(hand_distance);
-            if (ObjectSpace.RayPick(body.c, to_hand, hand_distance, collide::rqtBoth, obstruction, actor)) continue;
+            HandRay& r = rays[hand];
+            r = HandRay{};
+            if (!holder || vr::HandHiddenForFrame(hand) || VrHandHolding(*holder, hand)) continue;
+            Fmatrix aim, grip;
+            if (!vr::HandTransform(hand, true, aim) || !vr::HandTransform(hand, false, grip)) continue;
+            // The pointer the hand grabs and uses with (VrPointerPick: its one
+            // pick this frame), from a hand the eyes see, so a controller
+            // reaching through a wall shows no ray, as it takes nothing.
+            if (!VrHandReachable(*holder, grip.c)) continue;
+            // As far as the pointer takes items (vr::ItemRayRange); anything
+            // else is pointed at within the 2 m use range.
+            collide::rq_result hit;
+            bool found = VrPointerPick(*holder, hand, hit, vr::ItemRayRange(VrItemReach()));
+            CGameObject* object = found ? smart_cast<CGameObject*>(hit.O) : nullptr;
+            auto* shell_holder = object ? object->cast_physics_shell_holder() : nullptr;
+            // Green exactly where the pointer takes it and its name shows.
+            const bool pickup = shell_holder && holder && VrTakeable(shell_holder) && VrItemInReach(*holder, object->Position());
+            if (found && !pickup && hit.range > vr::pointer_range) { found = false; object = nullptr; }
+            const bool usable = object && object->getVisible() && object->tip_text();
+            r.shown = true; r.found = found; r.pickup = pickup && object;
+            r.from = aim.c;
+            r.end.mad(aim.c, aim.k, found ? hit.range : vr::pointer_range);
+            if (r.pickup) r.mark = object->Position();
+            r.color = pickup ? 0xff40e878 : usable ? 0xff7190a8 : 0xff304b60;
         }
-        Fvector end; end.mad(aim.c, aim.k, found ? hit.range : 2.f);
-        CGameObject* object = found ? smart_cast<CGameObject*>(hit.O) : nullptr;
-        const auto* item = object ? object->cast_inventory_item() : nullptr;
-        auto* holder = object ? object->cast_physics_shell_holder() : nullptr;
-        const bool pickup = item && holder && holder->PPhysicsShell() &&
-            holder->PPhysicsShell()->isActive() && object->getVisible() &&
-            !object->getDestroy() && !object->H_Parent() && item->CanTake() &&
-            hit.range<=2.f;
-        const bool usable = object && object->getVisible() && object->tip_text();
-        const u32 color = pickup ? 0xff40e878 : usable ? 0xff7190a8 : 0xff304b60;
-        const vr::OverlayDraw draw;
-        draw.DrawLine(aim.c, end, color);
-        if (found) draw.DrawCross(end, pickup ? 0.065f : 0.015f, color);
+    }
+    const vr::OverlayDraw draw;
+    for (const HandRay& r : rays)
+    {
+        if (!r.shown) continue;
+        draw.DrawLine(r.from, r.end, r.color);
+        if (r.found) draw.DrawCross(r.end, r.pickup ? 0.065f : 0.015f, r.color);
         // Mark the pointed-at object's centre as well as the ray impact so
         // the target remains clear on uneven or partly obscured meshes.
-        if (pickup && object)
-            draw.DrawCross(object->Position(),0.11f,0xff60ff98);
+        if (r.pickup) draw.DrawCross(r.mark, 0.11f, 0xff60ff98);
     }
 }
 

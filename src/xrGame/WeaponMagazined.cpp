@@ -781,9 +781,30 @@ void CWeaponMagazined::state_Fire(float dt)
 
 		VERIFY(!m_magazine.empty());
 
+		// VR: waiting on the action between shots (below). The shot is due,
+		// so the timer is spent; it must not end the queue as a spent timer
+		// with no shot fired does (an AN-94's 1800 rpm pair, GAMMA's
+		// cycle_down: every mode fired one round).
+		bool vr_cycle_wait = false;
 		while (!m_magazine.empty() && fShotTimeCounter < 0 && (IsWorking() || m_bFireSingleShot) && (m_iQueueSize < 0 ||
 			m_iShotNum < m_iQueueSize))
 		{
+			// VR: every shot of a queue, not only the first (FireStart), needs
+			// the action able to fire. A hand holding the action back, or
+			// opening a break, pump or manual action, stops the queue before
+			// the cartridge is spent. Between shots the action still
+			// cycling from the last one is waited on (as WeaponPM does): the
+			// cycle is shorter than the shot interval, so the rate stands.
+			if (!VrCanFire())
+			{
+				if (m_iShotNum > 0 && VrCycling())
+				{
+					vr_cycle_wait = true;
+					break;
+				}
+				StopShooting();
+				return;
+			}
 			m_bFireSingleShot = false;
 
 			//Alundaio: Use fModeShotTime instead of fOneShotTime if current fire mode is 2-shot burst
@@ -821,6 +842,8 @@ void CWeaponMagazined::state_Fire(float dt)
 			m_bStopedAfterQueueFired = true;
 
 		UpdateSounds();
+		if (vr_cycle_wait)
+			return;
 	}
 
 	if (fShotTimeCounter < 0)
@@ -1008,6 +1031,8 @@ void CWeaponMagazined::UpdateFireMode()
 {
 	m_iCurFireMode = (m_iCurFireMode + (m_nextFireMode ? 1 : -1) + m_aFireModes.size()) % m_aFireModes.size();
 	SetQueueSize(GetCurrentFireMode());
+	// Notify after the actual selector update, including deferred animations.
+	VrShowFireMode();
 }
 
 void CWeaponMagazined::switch2_Idle()

@@ -172,7 +172,15 @@ void UpdateVrHandBodies(CActor& actor, const bool tracked[2], const Fmatrix hand
     const xr_vector<Fobb>* boxes=nullptr;
     const bool wanted=vr::PhysicalWeapon() && weapon && weapon->VrCollisionBoxes(world,boxes) &&
         boxes && !boxes->empty();
-    if (state.weapon_body && (!wanted || state.weapon_body_id!=weapon->ID()))
+    // The shape it was built from: the same weapon may change from its
+    // generic box to its measured boxes (measured after it was drawn), and
+    // the body kept the first shape.
+    static const xr_vector<Fobb>* built_boxes=nullptr;
+    static size_t built_count=0;
+    static Fvector built_half{};
+    const bool reshaped=wanted && (boxes!=built_boxes || boxes->size()!=built_count ||
+        !(*boxes)[0].m_halfsize.similar(built_half,0.001f));
+    if (state.weapon_body && (!wanted || state.weapon_body_id!=weapon->ID() || reshaped))
     {
         destroy_physics_shell(state.weapon_body);
         state.weapon_body=nullptr;
@@ -185,6 +193,7 @@ void UpdateVrHandBodies(CActor& actor, const bool tracked[2], const Fmatrix hand
         for (const Fobb& box:*boxes) element->add_Box(box);
         state.weapon_body=CreateFollower(world,element,10.f,VrWeaponContact);
         state.weapon_body_id=weapon->ID();
+        built_boxes=boxes; built_count=boxes->size(); built_half=(*boxes)[0].m_halfsize;
         Msg("* [VR] %s: weapon collision, %u box(es), first %.2f x %.2f x %.2f m",
             weapon->cNameSect().c_str(),unsigned(boxes->size()),(*boxes)[0].m_halfsize.x*2.f,
             (*boxes)[0].m_halfsize.y*2.f,(*boxes)[0].m_halfsize.z*2.f);
@@ -201,20 +210,39 @@ void UpdateVrHandBodies(CActor& actor, const bool tracked[2], const Fmatrix hand
 
 // What a hand's pointer ray rests on within use range, provided the hand is
 // not reaching through a wall from the head.
-bool VrPointerPick(CActor& actor, int side, collide::rq_result& hit)
+bool VrPointerPick(CActor& actor, int side, collide::rq_result& hit, float range)
 {
-    Fmatrix hand, aim;
-    if (!vr::HandTransform(side,false,hand) || !vr::HandTransform(side,true,aim)) return false;
-    if (!VrHandReachable(actor,hand.c)) return false;
-    // As the desktop pick that scripts read (level.get_target_obj): through
-    // glass, grates and foliage to the first object, so the use and the
-    // scripts acting on it agree on the target.
-    SPickParam pick;
-    pick.InitPick();
-    pick.defs.start=aim.c; pick.defs.dir=aim.k; pick.defs.range=2.f;
-    HUD().DoPick(pick);
-    hit=pick.result;
-    return hit.O!=nullptr;
+    if (side<0 || side>1) return false;
+    // Asked by the use target, the item names, a grab and the hand rays,
+    // each its own pick before: one per hand per frame now, as long as the
+    // longest asked (the item ray). The pick stops at the first object or
+    // opaque surface, nearest first, so a shorter range is the same pick cut
+    // short.
+    struct Cached { u32 frame=u32(-1); float range=0.f; bool found=false; collide::rq_result hit; };
+    static Cached cached[2];
+    Cached& c=cached[side];
+    if (c.frame!=Device.dwFrame || c.range<range)
+    {
+        c.frame=Device.dwFrame;
+        c.range=std::max(range,vr::ItemRayRange(VrItemReach()));
+        c.found=false;
+        Fmatrix hand, aim;
+        if (vr::HandTransform(side,false,hand) && vr::HandTransform(side,true,aim) && VrHandReachable(actor,hand.c))
+        {
+            // As the desktop pick that scripts read (level.get_target_obj):
+            // through glass, grates and foliage to the first object, so the
+            // use and the scripts acting on it agree on the target.
+            SPickParam pick;
+            pick.InitPick();
+            pick.defs.start=aim.c; pick.defs.dir=aim.k; pick.defs.range=c.range;
+            HUD().DoPick(pick);
+            c.hit=pick.result;
+            c.found=c.hit.O!=nullptr;
+        }
+    }
+    if (!c.found || c.hit.range>range) return false;
+    hit=c.hit;
+    return true;
 }
 
 // Hand-over-hand climbing: a free hand closing on a ladder holds it, and

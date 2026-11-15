@@ -20,6 +20,7 @@
 #include "script_export_space.h"
 
 #include "player_hud_legs.h"
+#include "VrHeldCollision.h"
 
 #ifdef STATIONARYMGUN_NEW
 #include "WeaponStatMgun.h"
@@ -482,7 +483,21 @@ public:
     struct VrPickupState
     {
         u16 grabbed_id[2]{u16(-1),u16(-1)};
+        vr::HeldCollisionRegistry<CObject,CPhysicsShell> held_collisions;
         Fmatrix grab_offset[2];
+        // Where a carried item settles in the hand once laid onto the palm
+        // (PlaceCarriedItem), where it eased from and since when, and whether
+        // it has been placed (its surface may still be being measured). Not
+        // saved.
+        Fmatrix grab_target[2];
+        Fvector grab_from[2]{};
+        u32 grab_settle_start[2]{};
+        bool grab_placed[2]{};
+        // When each hand took what it holds (the first of two hands holding
+        // one item carries it), and whether it was pulled in by the pointer
+        // (centred in the palm) rather than taken where the hand was on it.
+        u32 grab_time[2]{};
+        bool grab_pointed[2]{};
         Fvector previous_grab_position[2]{};
         bool pickup_armed[2]{};
         bool use_trigger_down[2]{};

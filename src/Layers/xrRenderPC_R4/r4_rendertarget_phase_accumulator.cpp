@@ -37,6 +37,7 @@ void CRenderTarget::phase_accumulator()
 		}
 		//		u32		clr4clear					= color_rgba(0,0,0,0);	// 0x00
 		//CHK_DX	(HW.pDevice->Clear			( 0L, NULL, D3DCLEAR_TARGET, clr4clear, 1.0f, 0L));
+		VrUnpredicated unpredicated; // first use clears it for every light after
 		FLOAT ColorRGBA[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 		HW.pContext->ClearRenderTargetView(rt_Accumulator->pRT, ColorRGBA);
 
@@ -71,6 +72,8 @@ void CRenderTarget::phase_vol_accumulator()
 		{
 			m_bHasActiveVolumetric = true;
 
+			// Later lights add to it (VR light predication).
+			VrUnpredicated unpredicated;
 			FLOAT ColorRGBA[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 			HW.pContext->ClearRenderTargetView(rt_Generic_2->pRT, ColorRGBA);
 		}
@@ -103,6 +106,7 @@ void CRenderTarget::phase_vol_accumulator()
 				u_setrt(rt_Generic_2, NULL, NULL, RImplementation.Target->rt_MSAADepth->pZRT);
 			//u32		clr4clearVol				= color_rgba(0,0,0,0);	// 0x00
 			//CHK_DX	(HW.pDevice->Clear			( 0L, NULL, D3DCLEAR_TARGET, clr4clearVol, 1.0f, 0L));
+			VrUnpredicated unpredicated;
 			FLOAT ColorRGBA[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 			HW.pContext->ClearRenderTargetView(rt_Generic_2->pRT, ColorRGBA);
 		}

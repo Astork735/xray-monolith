@@ -1,10 +1,10 @@
-// Timing of the geometry-aware contact path against the previous finger
-// fitting (the 5 mm point cloud scan from player_hud_legs.cpp). Run the
-// Release build; results are medians and 99th percentiles in microseconds.
+// Timing of the geometry-aware contact path: fields, magazine insertion and
+// the triangle finger solver. Run the Release build; results are in
+// microseconds (mean, median, 95th and 99th percentiles).
 #include "contact_fixture.h"
+#include "hand_bind_fixture.h"
 #include <chrono>
 #include <random>
-#include <unordered_set>
 
 using namespace vr;
 using namespace fixture;
@@ -21,62 +21,13 @@ template<class F> static void Measure(const char* name, int runs, int repeat, F 
         us.push_back(std::chrono::duration<double,std::micro>(Clock::now()-t0).count()/repeat);
     }
     std::sort(us.begin(),us.end());
-    std::printf("  %-44s median %9.3f us   p99 %9.3f us\n",name,us[us.size()/2],us[size_t(us.size()*0.99)]);
+    double mean=0.0;
+    for (double v:us) mean+=v;
+    mean/=double(us.size());
+    std::printf("  %-44s mean %9.3f us   median %9.3f us   p95 %9.3f us   p99 %9.3f us\n",name,mean,
+        us[us.size()/2],us[size_t(us.size()*0.95)],us[size_t(us.size()*0.99)]);
 }
 static volatile float g_sink;
-
-// The previous approach, kept verbatim in spirit: a 5 mm voxel cloud of the
-// mesh (capped at 6000 points), the points within 12 cm of the palm, and per
-// joint up to ten curl steps whose two segment samples are tested against
-// every contact point at 9 mm.
-struct CloudBaseline
-{
-    std::vector<V3> cloud, contact;
-    explicit CloudBaseline(const std::vector<Tri>& tris)
-    {
-        std::unordered_set<uint64_t> seen;
-        for (const Tri& t:tris) for (const V3* p:{&t.a,&t.b,&t.c})
-        {
-            const auto cell=[](float v) { return uint64_t(int64_t(std::floor(v*200.f))+(1<<20))&0x1FFFFF; };
-            if (seen.insert(cell(p->x)|(cell(p->y)<<21)|(cell(p->z)<<42)).second) cloud.push_back(*p);
-        }
-        if (cloud.size()>6000)
-        {
-            const size_t stride=cloud.size()/6000+1; size_t kept=0;
-            for (size_t i=0;i<cloud.size();i+=stride) cloud[kept++]=cloud[i];
-            cloud.resize(kept);
-        }
-    }
-    void Hand(const V3& palm, const Finger* fingers, int count)
-    {
-        contact.clear();
-        for (const V3& p:cloud) if (Dot(p-palm,p-palm)<0.12f*0.12f) contact.push_back(p);
-        static const float limit[3]={1.6f,1.7f,1.2f};
-        for (int f=0;f<count;++f)
-        {
-            float curl[3]={0,0,0};
-            for (int j=0;j<3;++j)
-            {
-                for (int k=j+1;k<3;++k) curl[k]=0.f;
-                for (int step=1;step<=10;++step)
-                {
-                    curl[j]=limit[j]*0.1f*step;
-                    V3 p[4]; fingers[f].Joints(curl,p);
-                    const V3 samples[2]={Lerp(p[j],p[j+1],0.5f),p[j+1]};
-                    bool hit=false;
-                    for (const V3& s:samples)
-                    {
-                        for (size_t i=0;!hit && i<contact.size();++i)
-                            hit=Dot(s-contact[i],s-contact[i])<0.009f*0.009f;
-                        if (hit) break;
-                    }
-                    if (hit) { curl[j]=limit[j]*0.1f*(step-1); break; }
-                }
-            }
-            g_sink=curl[0]+curl[1]+curl[2];
-        }
-    }
-};
 
 int main()
 {
@@ -127,34 +78,74 @@ int main()
         });
     }
 
-    // --- Fingers ----------------------------------------------------------
-    // Five fingers wrapping the rifle's grip from beside it.
-    Finger fingers[5];
-    for (int f=0;f<5;++f)
+    // --- Fingers (VrHandFit.h) ---------------------------------------------
+    // Geometry is built first and timed apart: a grab never waits for it.
+    for (int density:{6,12,20})
     {
-        fingers[f].base=V3(-0.03f+0.012f*f,-0.03f,-0.135f);
-        fingers[f].length[0]=f==0 ? 0.035f : 0.040f;
+        const std::vector<Tri> mesh=Rifle(density);
+        TriMesh built;
+        const auto t0=Clock::now();
+        built.Build(mesh);
+        const double ms=std::chrono::duration<double,std::milli>(Clock::now()-t0).count();
+        std::printf("  rifle triangle mesh: %6zu tris  %7.2f ms  %7.1f KB\n",mesh.size(),ms,built.Bytes()/1024.0);
     }
-    ContactScene grip; grip.Add(&rifle_field,Frame());
-    float curls[5][3], warm[5][3];
-    for (int f=0;f<5;++f) SolveFinger(grip,fingers[f],warm[f],nullptr,false);
-    Measure("fingers: one hand, cold",200,200,[&]
-    { for (int f=0;f<5;++f) SolveFinger(grip,fingers[f],curls[f],nullptr,false); });
-    Measure("fingers: one hand, warm start",200,200,[&]
-    { for (int f=0;f<5;++f) SolveFinger(grip,fingers[f],curls[f],warm[f],true); });
-    GripCache cache;
-    Frame hand; hand.c=V3(0,-0.03f,-0.12f);
-    cache.Store(hand,&rifle_field,1.f);
-    Measure("fingers: one hand, cached (still grip)",200,1000,[&]
-    { g_sink=float(cache.Check(hand,&rifle_field,1.f)); });
-    const V3 palm[3]={V3(0,-0.04f,-0.11f),V3(0,-0.06f,-0.11f),V3(0,-0.08f,-0.11f)};
-    const float radius[3]={0.02f,0.02f,0.02f};
-    Measure("palm push-out (3 spheres)",200,1000,[&]
-    { g_sink=PalmPushOut(grip,palm,radius,3).x; });
-
-    CloudBaseline baseline(rifle);
-    std::printf("  baseline cloud: %zu points\n",baseline.cloud.size());
-    Measure("BASELINE fingers: one hand, point cloud",50,20,[&]
-    { baseline.Hand(V3(0,-0.06f,-0.1f),fingers,5); });
+    // Five fingers round the rifle's grip, from beside it; the densest
+    // rifle is the worst case near the hand.
+    for (int density:{12,20})
+    {
+        TriMesh mesh; mesh.Build(Rifle(density));
+        HandScene grip; grip.Add(&mesh,Frame());
+        HandRig hand;
+        const float lengths[3]={0.040f,0.025f,0.020f};
+        for (int d=0;d<5;++d)
+        {
+            const float l0[3]={d==0 ? 0.035f : lengths[0],lengths[1],lengths[2]};
+            AddFinger(hand,d,V3(-0.035f,-0.03f-0.012f*d,-0.14f),l0,0.008f,V3(0,0,0),nullptr,V3(1,0,0));
+        }
+        DigitGoal goal;
+        goal.rest[0]=0.9f; goal.rest[1]=1.1f; goal.rest[2]=0.7f;
+        float curls[5][4]={}, warm[5][4]={}, opposition=0.f;
+        for (int d=0;d<5;++d) FitDigit(grip,hand,d,Frame(),goal,warm[d],opposition);
+        std::printf("  density %d (%zu tris):\n",density,mesh.Count());
+        Measure("    fingers: one hand, cold",300,20,[&]
+        { for (int d=0;d<5;++d) FitDigit(grip,hand,d,Frame(),goal,curls[d],opposition); });
+        Measure("    fingers: one finger, cold",300,50,[&]
+        { FitDigit(grip,hand,2,Frame(),goal,curls[2],opposition); });
+        CurlState state;
+        const Frame still;
+        state.Store(still,&mesh,1,grip,1.f,0.f);
+        Measure("    fingers: still grip (reused)",300,1000,[&]
+        { g_sink=float(state.Check(still,&mesh,1,grip,1.f,0.f)); });
+        const V3 palm[3]={V3(-0.03f,-0.04f,-0.11f),V3(-0.03f,-0.06f,-0.11f),V3(-0.03f,-0.08f,-0.11f)};
+        const float radius[3]={0.02f,0.02f,0.02f};
+        Measure("    palm fit (3 spheres)",300,200,[&]
+        { g_sink=PalmFit(grip,palm,radius,3).x; });
+        V3 shift;
+        Measure("    palm placement (a grab)",100,5,[&]
+        { g_sink=float(PalmPlacement(grip,V3(-0.06f,-0.06f,-0.095f),V3(1,0,0),shift)); });
+    }
+    {
+        HandRig hand; V3 palm,forward,index_side; StockHand(1,hand,palm,forward,index_side);
+        const float shape[2][4]={{0.25f,0.4f,0.28f,0.f},{0.55f,0.8f,0.56f,0.f}};
+        V3 pad[2]; Frame joints[4];
+        for (int d=0;d<2;++d)
+        {
+            hand.Pose(d,Frame(),shape[d],d ? 0.f : 0.3f,joints);
+            pad[d]=joints[2].Apply(hand.digit[d].joint[2].tip*0.8f);
+        }
+        const V3 centre=(pad[0]+pad[1])*0.5f;
+        std::vector<Tri> triangles; AddCylinder(triangles,centre,0.006f,0.025f,24,2);
+        TriMesh bolt; bolt.Build(triangles); HandScene scene; scene.Add(&bolt,Frame());
+        V3 shift; PinchPlacement(scene,centre,pad[0],pad[1],shift);
+        DigitGoal goal[2];
+        for (int d=0;d<2;++d)
+        {
+            goal[d].rest[0]=d ? 0.9f : 0.1f; goal[d].rest[1]=d ? 1.1f : 0.4f; goal[d].rest[2]=d ? 0.7f : 1.1f;
+            goal[d].opposition=d ? 0.f : 0.55f;
+        }
+        float curls[4],opposition;
+        Measure("stock hand: bolt pinch, two digits cold",100,10,[&]
+        { for (int d=0;d<2;++d) FitDigit(scene,hand,d,Frame(),goal[d],curls,opposition); });
+    }
     return 0;
 }

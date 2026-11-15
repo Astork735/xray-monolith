@@ -16,7 +16,8 @@ inline bool MagazineBoneName(const char* name)
             if (!*at || std::tolower(static_cast<unsigned char>(*at)) != *term) return false;
         return true;
     };
-    if (starts(name,"mag") && (name[3] == 0 || name[3] == '_')) return true;
+    // "mag", "mag_1", and a capacity after it: GAMMA's SIG 550 "mag30".
+    if (starts(name,"mag") && (name[3] == 0 || name[3] == '_' || (name[3] >= '0' && name[3] <= '9'))) return true;
     for (const char* at=name; *at; ++at)
         if (starts(at,"magaz") || starts(at,"wpn_mag")) return true;
     return false;

@@ -49,11 +49,13 @@ static bool FloorMagazinePointed(CActor& actor, int side, VrFloorMagazine*& take
     Fmatrix hand, aim;
     if (!vr::HandTransform(side,false,hand) || !vr::HandTransform(side,true,aim)) return false;
     if (!VrHandReachable(actor,hand.c)) return false;
-    float best=2.f;
+    // As far as the pointer takes items (VrItemInReach), as items are.
+    float best=vr::ItemRayRange(VrItemReach());
     for (auto& magazine:g_floor_magazines)
     {
         if (magazine.hand>=0 || !magazine.shell) continue;
         Fmatrix world; magazine.shell->GetGlobalTransformDynamic(&world);
+        if (!VrItemInReach(actor,world.c)) continue;
         Fmatrix inverse; inverse.invert(world);
         Fvector start, dir;
         inverse.transform_tiny(start,aim.c);
@@ -114,10 +116,10 @@ void UpdateVrFloorMagazines(CActor& actor, bool controls_valid, const bool track
                 magazine.shell->set_LinearVel(pickup.hand_velocity[h]);
                 continue;
             }
-            if (VrAtBackpack(actor,hands[h].c) ||
-                Near(hands[h].c,VrPouchPoint(actor),vr_pouch_reach))
+            // Where its ring is lit (VrHandStoreRing): the pouch or the backpack.
+            if (VrStoreTarget(actor,hands[h].c,true)!=VrStoreNone)
             {
-                Msg("* [VR weapon] floor magazine put in the backpack (%u rounds)",unsigned(magazine.cartridges.size()));
+                Msg("* [VR weapon] floor magazine put away (%u rounds)",unsigned(magazine.cartridges.size()));
                 ReturnRoundsToActor(actor,magazine.cartridges);
                 RetireFloorMagazine(magazine);
                 g_floor_magazines.erase(carried);
@@ -132,18 +134,29 @@ void UpdateVrFloorMagazines(CActor& actor, bool controls_valid, const bool track
         if (!armed[h]) continue;
         armed[h]=false;
         if (!may_grab[h] || pickup.grabbed_id[h]!=u16(-1)) continue;
+        if (!VrHandReachable(actor,hands[h].c)) continue;
         // The one the hand is on: within 12 cm of its box, as for items.
         VrFloorMagazine* taken=nullptr;
         Fmatrix taken_world;
         float best=0.12f;
         for (auto& magazine:g_floor_magazines)
         {
-            if (magazine.hand>=0) continue;
+            if (magazine.hand>=0 || !magazine.shell) continue;
             Fmatrix world; magazine.shell->GetGlobalTransformDynamic(&world);
             const Fvector local=Local(world,hands[h].c);
             Fbox box; box.min.sub(magazine.box_center,magazine.box_half); box.max.add(magazine.box_center,magazine.box_half);
             const float distance=BoxDistance(local,box);
-            if (distance<best) { best=distance; taken=&magazine; taken_world=world; }
+            if (distance>=best) continue;
+            Fvector nearest=local;
+            for (int axis=0; axis<3; ++axis)
+                clamp(nearest[axis],box.min[axis],box.max[axis]);
+            world.transform_tiny(nearest);
+            Fvector ray; ray.sub(nearest,hands[h].c);
+            const float length=ray.magnitude();
+            collide::rq_result wall;
+            if (length>EPS_S && Level().ObjectSpace.RayPick(hands[h].c,ray.div(length),length,
+                collide::rqtStatic,wall,&actor)) continue;
+            best=distance; taken=&magazine; taken_world=world;
         }
         // Otherwise the one this hand points at, as the pointer pulls an item
         // (VrPointerPick cannot see these: they are props, not objects).

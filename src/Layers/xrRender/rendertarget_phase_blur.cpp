@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "../../xrEngine/Vr/vr_performance.h"
 
 
 IC bool SortLights(light* i, light* j)
@@ -416,6 +417,11 @@ void CRenderTarget::phase_ssfx_volumetric_blur()
 	RCache.set_Geometry(g_combine);
 	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
 
+	// VR: rt_Generic_2 takes the combined result by exchanging the two
+	// targets rather than by a full-size 64-bit copy. rt_ssfx_accum then
+	// holds the earlier rt_Generic_2, which nothing reads (its other user,
+	// SSFX TAA, writes it first and is off in VR).
+	if (g_vr_rendering_eye && !vr::PerfLegacy() && vr_exchange(rt_ssfx_accum, rt_Generic_2)) return;
 	HW.pContext->CopyResource(rt_Generic_2->pTexture->surface_get(), rt_ssfx_accum->pTexture->surface_get());
 };
 

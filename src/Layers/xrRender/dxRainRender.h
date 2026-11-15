@@ -24,6 +24,9 @@ private:
 	IRender_DetailModel* DM_Drop;
 	ref_geom hGeom_Drops;
 	ref_shader SH_Splash;
+
+	// VR: the engine frame whose drops and splashes have moved already.
+	u32 vr_moved_frame = u32(-1);
 };
 
 #endif	//	RainRender_included

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "VrFingerContact.h"
+#include "VrHandFit.h"
 #include "VrBodyPose.h"
 
 class CActor;
@@ -24,6 +24,9 @@ public:
     // World pose of the tracked right hand and finger2 bones from this or the
     // previous frame, for attaching an unprofiled weapon as NPCs hold it.
     bool    vr_weapon_hand(int side, Fmatrix& hand, Fmatrix& finger) const;
+    bool    vr_grip_points(int side, const Fmatrix& grip, Fvector& palm, Fvector& normal,
+        Fvector& thumb, Fvector& index, Fvector* radial=nullptr, Fvector* seat=nullptr,
+        vr::HandFootprint* footprint=nullptr) const;
     // The visible VR body's pelvis in the world, facing as its torso does
     // (i right, j up, k forward); false without a solved body (vr_body off).
     bool    vr_body_anchor(Fmatrix& frame) const;
@@ -67,9 +70,20 @@ private:
     xr_vector<Fmatrix>      m_vr_bone_poses;
     xr_vector<u16>          m_vr_arm_order[2];  // below the wrist, parents first
     Fvector                 m_vr_hand_basis[2][3];
-    // Per hand and finger (thumb, index, others): the hinge axis in hand
-    // space, fixed so a deeply curled joint cannot flip its bend direction.
-    Fvector                 m_vr_curl_axis[2][3]{};
+    // The fingers as hinge chains measured from the bind pose (VrHandFit.h),
+    // each joint bending about its own axis, and the bones of each chain.
+    vr::HandRig             m_vr_rig[2];
+    // The same fingers turned back about their own hinges to an extended
+    // reference (HandRig::Extend): every fit and free hand poses on it, at
+    // curls measured from it. m_vr_rig (as bound) is kept only for the
+    // animation's own fingers, whose bones are in the bind's frames.
+    vr::HandRig             m_vr_anatomy_rig[2];
+    // The curls that reproduce the bind pose on the extended reference;
+    // shapes tuned against the bind pose are given relative to them.
+    float                   m_vr_bind_curl[2][vr::HandRig::kDigits][vr::HandRig::kJoints]{};
+    vr::Frame               m_vr_contact_bones[2][vr::HandRig::kDigits][vr::HandRig::kJoints];
+    bool                    m_vr_contact_bones_valid[2]{};
+    u16                     m_vr_digit_bones[2][vr::HandRig::kDigits][vr::HandRig::kJoints]{};
     u16                     m_vr_finger2[2]{u16(-1),u16(-1)};
     u16                     m_vr_index[2]{u16(-1),u16(-1)};
     // Arms are solved once per tracked body placement (vr::BodyEpoch).
@@ -79,9 +93,9 @@ private:
     Fvector                 m_vr_knuckle_local[2]{};
     xr_vector<u8>           m_vr_upper_arm;     // 1 left, 2 right upper arm
     // Finger segment thickness (capsule radius, measured from the mesh) and
-    // the contact curls last solved on a held object (VrFingerContact.h).
+    // each hand's fit on what it holds (VrHandFit.h).
     float                   m_vr_finger_radius[2]{0.008f,0.008f};
-    vr::GripCache           m_vr_grip_cache[2];
+    vr::CurlState           m_vr_curls[2];
     Fmatrix                 m_vr_weapon_hand[2], m_vr_weapon_finger[2];
     u32                     m_vr_weapon_hand_frame[2]{};
     bool                    m_vr_hand_basis_valid[2]{};

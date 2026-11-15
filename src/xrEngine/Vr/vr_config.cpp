@@ -5,6 +5,7 @@
 #include "vr_config.h"
 #include "vr_gameplay.h"
 #include "vr_policy.h"
+#include "vr_version.h"
 
 #include <string.h>
 #include <ctype.h>
@@ -22,7 +23,7 @@ int   vr_mechanical_fire_rate = 1;
 int   vr_physical_hands    = 0;
 int   vr_physical_weapon   = 0;
 int   vr_contact_debug     = 0;
-int   vr_body              = 0;
+int   vr_body              = 1;
 float vr_scope_zoom        = 0.6f;
 float vr_scope_size        = 1.0f;
 int   vr_debug             = 0;
@@ -43,7 +44,7 @@ int vr_wrist_display = 1, vr_hide_hud = 0, vr_left_handed = 0;
 float vr_throw_scale = 1.75f;
 float vr_recoil = 1.f;
 float vr_controller_smoothing = 0.f;
-float vr_label_range = 1.f;
+float vr_label_range = 2.f; // also how far the pointer pulls items (VrItemReach)
 float vr_npc_label_range = 15.f;
 float vr_cursor_smoothing = 6.f;
 int vr_shared_shadows = 1;
@@ -53,7 +54,7 @@ float vr_torso_deadband = 50.f;
 // Off by default (2026-11-09): with Virtual Desktop the copy and the runtime's
 // depth handling cost GPU time and late frames with no visible gain.
 int vr_depth_layer = 0;
-float vr_ui_distance = 1.0f;
+float vr_ui_distance = 0.75f;
 float vr_hud_distance = 1.0f;
 float vr_hud_scale = 1.0f;
 float vr_message_text_size = 2.f;
@@ -132,6 +133,10 @@ namespace vr
 // ---------------------------------------------------------------------------
 void vr_resolve_launch_mode(const char* lpCmdLine)
 {
+	// Which build a log came from.
+	char version[96];
+	vr::VersionString(version, sizeof(version));
+	Msg("* [VR] %s %s", VR_PRODUCT_NAME, version);
 	const bool no_vr = vr::LaunchOverride(lpCmdLine) == 0;
 	const bool want_vr = vr::LaunchOverride(lpCmdLine) == 2;
 

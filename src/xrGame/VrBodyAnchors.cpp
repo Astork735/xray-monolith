@@ -90,6 +90,22 @@ bool VrSlotHolster(CActor& actor, CWeapon& weapon, u16 slot, bool right, Fvector
     range=HolsterRange(hip);
     return true;
 }
+bool VrSlotHolsterNear(CActor& actor, CWeapon& weapon, u16 slot, bool right, const Fvector& hand,
+    Fvector& point, float& range, int& shoulder)
+{
+    shoulder=-1;
+    if (!VrSlotHolster(actor,weapon,slot,right,point,range)) return false;
+    // On the hip: that holster only.
+    if (range<HolsterRange(false)) return true;
+    // Over a shoulder: either, the one the hand is nearer. Only the holding
+    // hand's side was a holster: a left hand could not reach over the right
+    // shoulder to put a rifle away there.
+    const Fvector at_right=VrShoulderPoint(actor,true), at_left=VrShoulderPoint(actor,false);
+    const bool near_right=VrHolsterDistance(actor,at_right,hand)<=VrHolsterDistance(actor,at_left,hand);
+    point=near_right ? at_right : at_left;
+    shoulder=near_right ? 1 : 0;
+    return true;
+}
 
 Fmatrix VrTorsoFrame(CActor& actor)
 {
@@ -159,15 +175,36 @@ float VrHolsterDistance(CActor& actor, const Fvector& holster, const Fvector& ha
 }
 bool VrAtBackpack(CActor& actor, const Fvector& point)
 {
-    return VrHolsterDistance(actor,VrShoulderPoint(actor,true),point)<=0.29f ||
-        VrHolsterDistance(actor,VrShoulderPoint(actor,false),point)<=0.29f;
+    return VrStoreTarget(actor,point,false)==VrStoreBackpack;
+}
+VrStore VrStoreTarget(CActor& actor, const Fvector& hand, bool ammunition, Fvector* centre)
+{
+    // The pouch first: it is the nearer, more particular place.
+    if (ammunition)
+    {
+        const Fvector pouch=VrPouchPoint(actor);
+        if (pouch.distance_to(hand)<=vr_pouch_store_reach)
+        {
+            if (centre) *centre=pouch;
+            return VrStorePouch;
+        }
+    }
+    for (bool right:{true,false})
+    {
+        const Fvector shoulder=VrShoulderPoint(actor,right);
+        if (VrHolsterDistance(actor,shoulder,hand)<=0.29f)
+        {
+            if (centre) *centre=shoulder;
+            return VrStoreBackpack;
+        }
+    }
+    return VrStoreNone;
 }
 
 Fvector VrPouchPoint(CActor& actor)
 {
-    // On the free hand's hip. The rig mirrors with the weapon hand: the
-    // weapon's holster is on the other side (VrSlotHolster), so they never
-    // share a hip. Without a weapon, the handedness setting's off-hand hip.
+    // Fixed above the left thigh, beside the central PDA. Both weapon-hand
+    // arrangements use the same station; the pistol holster keeps its rule.
     auto* weapon=smart_cast<CWeapon*>(actor.inventory().ActiveItem());
     const int support=weapon ? 1-weapon->VrWeaponHand() : 1-vr::DominantHand();
     return VrHipPoint(actor,support==1,true);
@@ -179,8 +216,8 @@ Fvector VrHipPoint(CActor& actor, bool right, bool pouch)
     Fmatrix pelvis;
     if (vr::BodyVisible() && actor.m_legs_controller.vr_body_anchor(pelvis))
     {
-        // The pouch is forward on its hip, where it can be seen: the layout's
-        // place for it, mirrored to whichever hip it is on.
+        // The pouch rests on the lower belt contour with no added forward
+        // translation. Its model and interaction share this point.
         vr::BodyPlace place;
         if (pouch && vr::BodySlotOnBody(vr::BodyPouch,right,place))
             return VrOnBodyPlace(actor,pelvis,place.angle,place.height);
@@ -203,6 +240,11 @@ Fvector VrHipPoint(CActor& actor, bool right, bool pouch)
     {
         origin=actor.Position();
         local.set(right ? vr::HipWidth() : -vr::HipWidth(),1.67f-vr::HipHeight(),-0.03f);
+    }
+    if (pouch)
+    {
+        const vr::V3 at=vr::BodySlotLocal(vr::BodyPouch,vr::HipHeight(),vr::HipWidth(),right);
+        local.x=at.x; local.y+=at.y+vr::HipHeight(); local.z=at.z;
     }
     body.transform_dir(local);
     origin.add(local);

@@ -1,8 +1,26 @@
 #pragma once
 #include <cstddef>
+#include <algorithm>
 
 namespace vr
 {
+// A depleted native box can still be in m_all after being queued for drop.
+// Never return rounds to an owner the inventory is about to reject.
+template <class Box> bool TopUpAmmoBox(Box* box)
+{
+    if (!box || box->IsInvalid() || !box->m_boxCurr || box->m_boxCurr >= box->m_boxSize) return false;
+    ++box->m_boxCurr;
+    return true;
+}
+
+// Native shell loaders append. Keep an occupied chamber at back() while
+// inserting newly loaded tube rounds below it; counts/types remain untouched.
+template<class Rounds> void PreserveChamberAfterAppend(Rounds& live, size_t before, bool chambered)
+{
+    if (chambered && before && live.size()>before)
+        std::rotate(live.begin()+before-1,live.begin()+before,live.end());
+}
+
 // The save format and the desktop game hold a weapon as an ordinary
 // magazine: at most its capacity, one ammo type. VR also has a chambered
 // round on top of a full magazine, magazines out of the gun and mixed types.

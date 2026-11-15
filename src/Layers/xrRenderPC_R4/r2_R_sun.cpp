@@ -1130,14 +1130,13 @@ void CRender::render_sun_cascade(u32 cascade_ind)
 
 	// VR (vr_shared_shadows): the first eye fits the cascade to one camera
 	// taking in both eyes and keeps its shadow map; the second eye puts that
-	// map back and only accumulates. Anything not kept this frame (the first
+	// map in and only accumulates. Anything not kept this frame (the first
 	// eye skipped, translucent shadows) is rendered as usual.
 	const bool vr_shared = g_vr_rendering_eye && !o.Tshadows && cascade_ind < 3;
 	const bool vr_record = vr_shared && g_vr_shadow_share == 1;
 	if (vr_shared && g_vr_shadow_share == 2 && Target->vr_sun_frame[cascade_ind] == Device.dwFrame &&
-		Target->vr_sun_maps[cascade_ind])
+		Target->vr_sun_put(cascade_ind, true))
 	{
-		HW.pContext->CopyResource(Target->rt_smap_depth->pSurface, Target->vr_sun_maps[cascade_ind]);
 		fuckingsun->X.D.combine = Target->vr_sun_combine[cascade_ind];
 		s32 limit = RImplementation.o.smapsize - 1;
 		fuckingsun->X.D.minX = 0;
@@ -1146,6 +1145,7 @@ void CRender::render_sun_cascade(u32 cascade_ind)
 		fuckingsun->X.D.maxY = limit;
 		fuckingsun->X.D.transluent = FALSE;
 		accumulate_sun_cascade(cascade_ind);
+		Target->vr_sun_put(cascade_ind, false);
 		return;
 	}
 	// The camera the cascade is fitted to.
@@ -1433,25 +1433,15 @@ void CRender::render_sun_cascade(u32 cascade_ind)
 		r_pmask(true, false);
 	}
 
-	// VR: keep this cascade's map for the second eye.
-	if (vr_record)
-	{
-		ID3DTexture2D*& map = Target->vr_sun_maps[cascade_ind];
-		if (!map)
-		{
-			D3D_TEXTURE2D_DESC desc;
-			Target->rt_smap_depth->pSurface->GetDesc(&desc);
-			if (FAILED(HW.pDevice->CreateTexture2D(&desc, NULL, &map))) map = NULL;
-		}
-		if (map)
-		{
-			HW.pContext->CopyResource(map, Target->rt_smap_depth->pSurface);
-			Target->vr_sun_combine[cascade_ind] = fuckingsun->X.D.combine;
-			Target->vr_sun_frame[cascade_ind] = Device.dwFrame;
-		}
-	}
-
 	accumulate_sun_cascade(cascade_ind);
+
+	// VR: keep this cascade's map for the second eye (after accumulating:
+	// keeping takes it out of rt_smap_depth).
+	if (vr_record && Target->vr_sun_keep(cascade_ind))
+	{
+		Target->vr_sun_combine[cascade_ind] = fuckingsun->X.D.combine;
+		Target->vr_sun_frame[cascade_ind] = Device.dwFrame;
+	}
 }
 
 void CRender::accumulate_sun_cascade(u32 cascade_ind)

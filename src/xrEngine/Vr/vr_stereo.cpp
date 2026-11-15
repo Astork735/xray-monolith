@@ -11,10 +11,12 @@
 #include "vr_config.h"
 #include "vr_input.h"
 #include "vr_overlay_draw.h"
+#include "vr_debug_lines.h"
 #include "../render.h"
 #include "../igame_persistent.h"
 #include "../xr_ioconsole.h"
 #include "../IGame_Level.h"
+#include "../CameraManager.h"
 #include "../../Include/xrRender/UIRender.h"
 #include <commctrl.h>
 #include <tlhelp32.h>
@@ -23,6 +25,7 @@
 
 namespace
 {
+    vr::DebugLines<Fvector> debug_lines;
     bool disabled_for_run = false;
     bool recovering = false;
     bool simulation_frame_attempted = false;
@@ -36,7 +39,7 @@ namespace
     Fvector body_epoch_head{0,0,0};
     bool gameplay_input_active=false;
     vr::TurnState turn_state;
-    bool stance_armed=false;
+    vr::StanceState stance_state;
     vr::UiClickState menu_click;
     vr::UiConfirmState loading_confirm;
     vr::UiConsumedControls loading_consumed;
@@ -218,7 +221,9 @@ namespace
         float x=0.f, y=0.f;
         if (on) VrInput::Get().Thumbstick(TurnStick(),x,y);
         // Timed with the continual clock: menus pause the game's.
-        const int steps=imgui_scroll.Step(on ? y : 0.f,float(Device.dwTimeContinual-imgui_scroll_time)*0.001f);
+        const bool selecting=on && (sample.down || sample.right_down || left!=0 || right!=0);
+        const int steps=imgui_scroll.Step(on ? y : 0.f,
+            float(Device.dwTimeContinual-imgui_scroll_time)*0.001f,selecting);
         imgui_scroll_time=Device.dwTimeContinual;
         if (steps) io.AddMouseWheelEvent(0.f,float(steps));
     }
@@ -296,8 +301,15 @@ namespace
     unsigned LoadingButtons(int hand)
     {
         auto& input=VrInput::Get();
+        // The grip with hysteresis: a hand resting near the threshold
+        // flickered across it and its "new press" continued a loading
+        // prompt at once.
+        static bool grip_down[2]{};
+        const float grip=input.Grip(hand);
+        bool& down=grip_down[hand&1];
+        down=down ? grip>0.45f : grip>0.65f;
         return ((input.Select(hand) || input.Trigger(hand)>0.55f) ? 1u : 0u) |
-            (input.Grip(hand)>0.65f ? 2u : 0u) | (input.Button(hand) ? 4u : 0u);
+            (down ? 2u : 0u) | (input.Button(hand) ? 4u : 0u);
     }
     bool LoadingControlBlocked(int hand,unsigned control)
     {
@@ -349,9 +361,13 @@ namespace
         }
     };
     Fmatrix scope_camera = Fidentity;
+    // The scope's own reticle and image (vr::ScopeOptics), and the reticle
+    // texture's name kept here (the game's pointer is only valid in the call).
+    vr::ScopeOptics scope_optics;
     shared_str scope_reticle;
-    float scope_reticle_rect[4] = {};
-    bool scope_reticle_part = false;
+    // A flat-screen scope's post-process, for the scope's view only.
+    SPPInfo scope_post, scope_post_eyes;
+    bool scope_post_set = false;
     float scope_fov = 0.f, scope_lens = 0.f;
     u32 scope_request_frame = 0, scope_ready_frame = 0;
     // The eyes' vertical field of view (degrees), for the scope view's size.
@@ -381,6 +397,26 @@ namespace
         Device.m_pRender->SetCacheXform(Device.mView, Device.mProject);
         Device.m_pRender->SetCacheXform_prev(Device.mView_prev, Device.mProject_prev);
     }
+    // The renderer's post-process parameters, as CCameraManager::ApplyDevice
+    // sets them each frame.
+    void ApplyPostProcess(SPPInfo pp)
+    {
+        IRender_Target* target = ::Render->getTarget();
+        if (!target) return;
+        target->set_duality_h(pp.duality.h);
+        target->set_duality_v(pp.duality.v);
+        target->set_blur(pp.blur);
+        target->set_gray(pp.gray);
+        target->set_noise(pp.noise.intensity);
+        target->set_noise_scale(clampr(pp.noise.grain, EPS_L, 1000.f));
+        target->set_noise_fps(pp.noise.fps);
+        target->set_color_base(pp.color_base);
+        target->set_color_gray(pp.color_gray);
+        target->set_color_add(pp.color_add);
+        target->set_cm_imfluence(pp.cm_influence);
+        target->set_cm_interpolate(pp.cm_interpolate);
+        target->set_cm_textures(pp.cm_tex1, pp.cm_tex2);
+    }
     void RenderScopeView()
     {
         if (scope_fov <= 0.f || Device.dwFrame - scope_request_frame > 1 || (Device.dwFrame & 1)) return;
@@ -403,15 +439,26 @@ namespace
         g_vr_eye_index = -1;
         g_vr_rendering_eye = true;
         g_vr_eye_rendered = false;
+        // A flat-screen night-vision scope's effector tints and grains the
+        // scope's view only; the eyes keep the camera's own post-process.
+        const bool post = scope_post_set;
+        if (post) ApplyPostProcess(scope_post);
         ::Render->Calculate();
         ::Render->Render();
+        if (post) ApplyPostProcess(scope_post_eyes);
         g_vr_rendering_eye = false;
-        static bool reported = false, rendered = false;
+        // A thermal scope turns the view's heat and depth into its image,
+        // before the eyes' frame overwrites them.
+        const vr::ScopeImage image = scope_optics.image;
+        bool thermal = false;
+        if (g_vr_eye_rendered && (image == vr::ScopeImage::Thermal || image == vr::ScopeImage::ThermalColor))
+            thermal = vr_scope_thermal(int(image));
+        static bool reported = false, rendered = false, reported_thermal = false;
         static unsigned reported_width = 0;
-        if (!reported || rendered != g_vr_eye_rendered || reported_width != width)
-            Msg("%s [VR] scope view %ux%u, %.1f degrees: %s", g_vr_eye_rendered ? "*" : "!", width, height,
-                scope_fov, g_vr_eye_rendered ? "rendered" : "the renderer skipped it");
-        reported = true; rendered = g_vr_eye_rendered; reported_width = width;
+        if (!reported || rendered != g_vr_eye_rendered || reported_width != width || reported_thermal != thermal)
+            Msg("%s [VR] scope view %ux%u, %.1f degrees: %s%s", g_vr_eye_rendered ? "*" : "!", width, height,
+                scope_fov, g_vr_eye_rendered ? "rendered" : "the renderer skipped it", thermal ? ", thermal" : "");
+        reported = true; rendered = g_vr_eye_rendered; reported_width = width; reported_thermal = thermal;
         if (g_vr_eye_rendered) scope_ready_frame = Device.dwFrame;
     }
     void UpdateVignette()
@@ -461,6 +508,13 @@ namespace
         {
             vr_world_overlay();
             g_pGameLevel->OnRenderVrExtras();
+        }
+        if (g_vr_eye_rendered && vr_contact_debug>0)
+        {
+            vr_world_overlay();
+            const vr::OverlayDraw draw;
+            debug_lines.Render(Device.dwFrame,[&](const vr::DebugLines<Fvector>::Line& line)
+            { draw.DrawLine(line.a,line.b,line.color); });
         }
         if (vr_debug)
         {
@@ -745,7 +799,9 @@ namespace vr
     {
         auto& system = CVrSystem::Get();
         if (!system.IsRendering() && (simulation_frame_attempted || !system.PrepareFrame())) return;
-        // PrepareFrame already cleared the acquired, waited UI image.
+        // The UI image is acquired, waited and cleared here, when drawing
+        // starts, so the simulation before it overlaps the GPU's previous frame.
+        system.AcquireUi();
         if (system.UiTarget()) BindUi();
     }
     void SubmitPendingStereoFrame()
@@ -941,31 +997,14 @@ namespace vr
         comfort_motion_time = Device.dwTimeGlobal;
         return true;
     }
-    void SuspendGameplayInput() { turn_state.Reset(); stance_armed=false; comfort_motion=0.f; }
-    u32 stance_centred_since=0;
+    void SuspendGameplayInput() { turn_state.Reset(); stance_state.Reset(); comfort_motion=0.f; }
     int StanceStep()
     {
         auto& input=VrInput::Get();
-        // The stick's up/down belongs to an open window (the PDA map zoom,
-        // scrolling) while the pointer is on it.
-        if (!GameplayActive() || ui_pointer_owns_buttons || !input.HandActive(TurnStick()))
-        { stance_armed=false; stance_centred_since=0; return 0; }
+        const bool active=GameplayActive() && !ui_pointer_owns_buttons && input.HandActive(TurnStick());
         float x=0, y=0;
-        input.Thumbstick(TurnStick(),x,y);
-        // One step per push; the stick must rest at the centre for 150 ms
-        // first, so its spring back past the centre after a push down is not
-        // taken for a push up. A mostly sideways push is a turn, not a
-        // stance change.
-        if (_abs(y)<0.35f)
-        {
-            if (!stance_centred_since) stance_centred_since=Device.dwTimeGlobal|1;
-            if (Device.dwTimeGlobal-stance_centred_since>=150) stance_armed=true;
-            return 0;
-        }
-        stance_centred_since=0;
-        if (!stance_armed || _abs(y)<0.75f || _abs(y)<1.5f*_abs(x)) return 0;
-        stance_armed=false;
-        return y>0 ? 1 : -1;
+        if (active) input.Thumbstick(TurnStick(),x,y);
+        return stance_state.Step(active,x,y,Device.dwTimeGlobal);
     }
     // Each hand's grip and aim poses smoothed in tracking space (so walking
     // and turning do not lag), once a frame: vr_controller_smoothing is the
@@ -1159,11 +1198,23 @@ namespace vr
     // runtime does not locate is only left out.
     void UpdateBodyTracking()
     {
+        if (!vr::BodyTrackingEnabled())
+        {
+            // Explicitly disabling either setting drops all tracked-body
+            // influence, including measured size. Do this before the frame
+            // cache check so a console toggle cannot expose stale joints.
+            const u32 debug_time=body_state.debug_time;
+            body_state=BodyTrackingState{};
+            body_state.frame=Device.dwFrame;
+            body_state.debug_time=debug_time;
+            LogBodyJoints();
+            return;
+        }
         if (body_state.frame == Device.dwFrame) return;
         const float dt = body_state.frame == u32(-1) ? 0.f : clampr(Device.fTimeDelta, 0.f, 0.1f);
         body_state.frame = Device.dwFrame;
         auto& system = CVrSystem::Get();
-        const bool tracked = vr_body_tracking && GameplayActive() && system.BodyTrackingTracked();
+        const bool tracked = GameplayActive() && system.BodyTrackingTracked();
         // The headset's estimate of elbows and shoulders shakes more than
         // the controllers do: at least 50 ms of smoothing.
         const float tau = _max(vr_controller_smoothing * 0.01f, 0.05f);
@@ -1287,22 +1338,32 @@ namespace vr
     bool MechanicalFireRate() { return vr_mechanical_fire_rate != 0; }
     int PhysicalHands() { return vr_physical_hands; }
     int ContactDebug() { return vr_contact_debug; }
+    void QueueDebugLine(const Fvector& a,const Fvector& b,u32 color)
+    {
+        if (vr_contact_debug>0) debug_lines.Submit(Device.dwFrame,a,b,color);
+    }
     bool BodyVisible() { return vr_body != 0; }
     bool PhysicalWeapon() { return vr_physical_weapon != 0; }
-    void SetScopeView(const Fmatrix& camera, float fov, float lens, LPCSTR reticle, const float* reticle_rect)
+    void SetScopeView(const Fmatrix& camera, float fov, float lens, const ScopeOptics* optics, const SPPInfo* post,
+        const SPPInfo* eyes_post)
     {
         scope_camera = camera; scope_fov = fov; scope_lens = lens; scope_request_frame = Device.dwFrame;
-        // The lens shows the plain duplex crosshair, as at HEAD (28/10), when
-        // scopes last worked well: the scope's own reticle overlay, added
-        // after, broke them and is set aside for now.
-        (void)reticle; (void)reticle_rect;
-        scope_reticle = "";
-        scope_reticle_part = false;
-        for (float& value : scope_reticle_rect) value = 0.f;
+        // The scope's own reticle and image. The overlay that broke scopes on
+        // 28/10 loaded a UI texture id as a file (an opaque missing-texture
+        // image over the view); the game now resolves the file and its part
+        // (CWeapon::VrScopeReticle), and the lens treats an opaque reticle
+        // texture by its brightness, so it can no longer cover the view.
+        scope_optics = optics ? *optics : ScopeOptics();
+        scope_reticle = scope_optics.reticle && *scope_optics.reticle ? scope_optics.reticle : "";
+        scope_optics.reticle = nullptr;
+        if (!scope_reticle.size()) scope_optics.source = ReticleSource::None;
+        scope_post_set = post && eyes_post;
+        if (scope_post_set) { scope_post = *post; scope_post_eyes = *eyes_post; }
     }
     float ScopeZoomScale() { return vr_scope_zoom; }
     float ScopeLensScale() { return vr_scope_size; }
-    static void DrawLensQuad(const Fvector& centre, const Fvector& right, const Fvector& up, const float* params)
+    static void DrawLensQuad(const Fvector& centre, const Fvector& right, const Fvector& up, const float* params,
+        const float* geometry = nullptr)
     {
         const Fvector corners[4] = {
             Fvector().add(centre, Fvector().sub(up, right)),
@@ -1311,23 +1372,54 @@ namespace vr
             Fvector().add(centre, Fvector().sub(right, up))};
         float clip[16];
         for (int i = 0; i < 4; ++i) ClipPosition(Device.mFullTransform, corners[i], clip + i * 4);
-        vr_scope_lens(clip, params);
+        vr_scope_lens(clip, params, geometry);
         vr_world_overlay();
     }
     bool DrawScopeLens(const Fvector& centre, const Fvector& right, const Fvector& up,
-        float brightness, float offset_x, float offset_y)
+        float brightness, float offset_x, float offset_y, bool rect)
     {
-        if (Device.dwFrame - scope_ready_frame > 4 || Device.dwFrame - scope_request_frame > 1) return false;
-        const float params[5] = {brightness, offset_x, offset_y, 0.f, 0.f};
+        // No current view: dark glass (brightness 0), never see-through.
+        const bool live = Device.dwFrame - scope_ready_frame <= 4 && Device.dwFrame - scope_request_frame <= 1;
+        // Depth tested, 6 mm toward the eye: seen past the weapon's side,
+        // its housing hides it (dark glass showed through as a disc), and seen
+        // at an angle the eyepiece's rim covers its edge (a live image drew
+        // over the frame).
+        const float params[5] = {live ? brightness : 0.f, 0.f, 0.f, 1.f, 0.f};
+        Fvector at = centre;
+        {
+            Fvector toward; toward.sub(Device.vCameraPosition, centre);
+            if (toward.magnitude() > 0.01f) at.mad(toward.normalize(), 0.006f);
+        }
+        const ScopeOptics& o = scope_optics;
+        // This eye in the lens' frame (x right, y up, z along the scope):
+        // the optical picture is drawn by each ray from it (vr_scope_lens).
+        const float half_width = right.magnitude(), half_height = up.magnitude();
+        float geometry[12] = {0.f, 0.f, -o.eye_relief, o.eye_relief, half_width, half_height, 1.f, 1.f,
+            o.pupil[0], o.pupil[1], 0.f, 0.f};
+        if (half_width > 1e-5f && half_height > 1e-5f)
+        {
+            const Fvector axis_x = Fvector().div(right, half_width), axis_y = Fvector().div(up, half_height);
+            const Fvector axis_z = Fvector().crossproduct(axis_x, axis_y);
+            Fvector eye; eye.sub(Device.vCameraPosition, centre);
+            geometry[0] = eye.dotproduct(axis_x); geometry[1] = eye.dotproduct(axis_y); geometry[2] = eye.dotproduct(axis_z);
+            geometry[6] = o.field_tan > 0.f ? o.field_tan :
+                ScopeFieldTan(half_width, half_height, o.screen, o.eye_relief);
+            geometry[7] = o.screen ? 1.f : 0.f;
+        }
+        const float optics[12] = {float(int(o.source)), o.reticle_crop, float(o.reticle_type), float(int(o.image)),
+            o.lens_color[0], o.lens_color[1], o.lens_color[2], fmodf(Device.fTimeGlobal, 100.f),
+            o.lens_shape[0], o.lens_shape[1], rect ? 1.f : 0.f,
+            o.source == ReticleSource::Reflex && o.atlas ? 1.f : 0.f};
         vr_scope_reticle(scope_reticle.size() ? scope_reticle.c_str() : nullptr,
-            scope_reticle_part ? scope_reticle_rect : nullptr);
-        DrawLensQuad(centre, right, up, params);
-        return true;
+            o.source == ReticleSource::Flat && o.part ? o.rect : nullptr, optics);
+        DrawLensQuad(at, right, up, params, geometry);
+        return live;
     }
     void DrawReflexDot(const Fvector& centre, const Fvector& right, const Fvector& up, float alpha,
-        bool depth)
+        bool depth, LPCSTR texture, const float* window, bool atlas)
     {
         const float params[5] = {alpha, 0.f, 0.f, depth ? 1.f : 0.f, 1.f};
+        vr_reflex_reticle(texture, window, atlas);
         DrawLensQuad(centre, right, up, params);
     }
     float UiScrollAxis(bool move_stick_too)
@@ -1382,7 +1474,7 @@ namespace vr
     void Recenter() { ++gameplay_input_epoch; torso_valid = false; CVrSystem::Get().Recenter(); }
     void CalibrateHeight() { CVrSystem::Get().RecalibrateHeight(); Msg("* [VR] eye height taken from the head now"); }
     void RequestQuickSave() { if (GameplayActive()) quick_save_pending = true; }
-    void ForgetGameplayBody(const void* owner) { CVrSystem::Get().ForgetBody(owner); torso_valid = false; }
+    void ForgetGameplayBody(const void* owner) { CVrSystem::Get().ForgetBody(owner); torso_valid = false; debug_lines.Clear(); }
 
 }
 #else
@@ -1425,11 +1517,12 @@ namespace vr
     bool MechanicalFireRate() { return false; }
     int PhysicalHands() { return 0; }
     int ContactDebug() { return 0; }
+    void QueueDebugLine(const Fvector&,const Fvector&,u32) {}
     bool BodyVisible() { return false; }
     bool PhysicalWeapon() { return false; }
-    void SetScopeView(const Fmatrix&, float, float, LPCSTR, const float*) {}
-    bool DrawScopeLens(const Fvector&, const Fvector&, const Fvector&, float, float, float) { return false; }
-    void DrawReflexDot(const Fvector&, const Fvector&, const Fvector&, float, bool) {}
+    void SetScopeView(const Fmatrix&, float, float, const ScopeOptics*, const SPPInfo*, const SPPInfo*) {}
+    bool DrawScopeLens(const Fvector&, const Fvector&, const Fvector&, float, float, float, bool) { return false; }
+    void DrawReflexDot(const Fvector&, const Fvector&, const Fvector&, float, bool, LPCSTR, const float*, bool) {}
     float ScopeZoomScale() { return 1.f; }
     float ScopeLensScale() { return 1.f; }
     float UiScrollAxis(bool) { return 0.f; }

@@ -8,9 +8,11 @@ import statistics
 import sys
 
 
-# Current (version 4) stage order. Each capture's own header decides its
-# stages, so version 1 logs (one "mirror" stage) and version 2 logs (no
-# post/light parts) and version 3 logs (no volumetric/indirect) still parse.
+# Current (version 5) stage order. Each capture's own header decides its
+# stages, so version 1 logs (one "mirror" stage), version 2 logs (no
+# post/light parts), version 3 logs (no volumetric/indirect) and version 4
+# logs (no volumetric blur, wetness map, post-process or occlusion raster)
+# still parse.
 STAGES = (
     "wait_frame", "begin_frame", "tracking", "input", "ui_wait", "simulation",
     "frame_work", "visibility", "geometry", "query_wait", "sun", "local_lights",
@@ -20,7 +22,25 @@ STAGES = (
     "post_ao", "post_sky", "post_combine", "post_water", "post_forward", "post_bloom",
     "post_scatter", "post_blur", "post_grade", "post_aa", "post_final",
     "light_shadow", "light_accum", "light_volumetric", "light_indirect",
+    # Version 5: SSFX volumetric blur/combine, the rain wetness map, the
+    # post-process pass (out of post_final), and the CPU cost of the
+    # occlusion raster in a culling capture.
+    "volumetric_blur", "rain_wet", "post_pp", "hom_dry_run",
 )
+# Version 5 per-frame counts, both eyes together. The culling ones are only
+# filled in a "vr_perf_capture start cull" capture.
+COUNTERS = (
+    "lights_point", "lights_spot", "lights_shadowed", "lights_volumetric",
+    "hom_tested", "hom_hidden", "light_issued", "light_tested", "light_hidden", "shadowed_hidden",
+)
+# Shares of the culling counts: what the desktop's occlusion tests would
+# hide in the eyes (numerator, denominator).
+SHARES = {
+    "hom_hidden_share": ("hom_hidden", "hom_tested"),
+    "light_hidden_share": ("light_hidden", "light_tested"),
+    "shadowed_hidden_share": ("shadowed_hidden", "light_tested"),
+    "light_tested_share": ("light_tested", "light_issued"),
+}
 # Stages never nested in another; with wait_frame left out they partition a
 # frame's active time. Needs the version 2 mirror split.
 TOP_LEVEL = (
@@ -28,7 +48,7 @@ TOP_LEVEL = (
     "left_eye", "right_eye", "scope", "eye_wait", "ui_mirror", "end_frame", "present", "tail",
 )
 CORE_STAGES = {"wait_frame", "simulation", "left_eye", "right_eye", "scope"}
-VERSIONS = (1, 2, 3, 4)
+VERSIONS = (1, 2, 3, 4, 5)
 GPU_STATES = ("unavailable", "pending", "ready", "busy", "disjoint", "error", "overflow", "device_lost")
 GPU_USABLE = (2, 6)  # ready, overflow (partial: the events recorded before it are valid)
 PREFIX = "[VR perf] "
@@ -153,6 +173,11 @@ def summarize(rows):
               "scope_frame": [r for r in valid if r["cpu_mask"] & scope_bit],
               "no_scope_frame": [r for r in valid if not r["cpu_mask"] & scope_bit],
               "desktop_inactive": [r for r in valid if not r["desktop_active"]]}
+    # Version 5: the same session with the VR render optimizations on and off
+    # (vr_perf_capture legacy 0/1).
+    if rows and "legacy" in rows[0]:
+        groups["optimized"] = [r for r in valid if not r["legacy"]]
+        groups["legacy"] = [r for r in valid if r["legacy"]]
     result = {"captured_frames": len(rows), "rendered_frames": len(valid),
               "excluded_frames": len(rows) - len(valid),
               "gpu_states": {name: sum(r["gpu_state"] == i for r in rows)
@@ -173,10 +198,21 @@ def summarize(rows):
                           and r[field] >= 0 and (kind != "gpu" or r["gpu_state"] in GPU_USABLE)]
                 if values:
                     metrics[field] = distribution(values)
+        counts = {}
+        for counter in COUNTERS:
+            values = [r[counter] for r in samples if counter in r]
+            if values and any(values):
+                counts[counter] = distribution(values)
+        culled = [r for r in samples if r.get("cull")]
+        for share, (part, whole) in SHARES.items():
+            # Summed over the capture: a share of all tests, not of frames.
+            total = sum(r[whole] for r in culled if whole in r)
+            if total:
+                counts[share] = sum(r[part] for r in culled) / total
         periods = [r["display_periods"] for r in samples if r["display_periods"] is not None]
         cadence = statistics.median_low([round(p) for p in periods]) if periods else None
         result["groups"][name] = {
-            "frames": len(samples), "metrics": metrics,
+            "frames": len(samples), "metrics": metrics, "counts": counts,
             "display_periods": distribution(periods), "cadence_periods": cadence,
             "late_frames": sum(round(p) > cadence for p in periods) if periods else 0}
     return result
@@ -219,7 +255,17 @@ def main(argv=None):
             if stats is not None:
                 print(f"{metric:28} {stats['samples']:6} {stats['p50_ms']:9.3f} {stats['p95_ms']:9.3f} "
                       f"{stats['p99_ms']:9.3f} {stats['max_ms']:9.3f}")
+        if group["counts"]:
+            print(f"{'per frame, both eyes':28} {'count':>6} {'p50':>9} {'p95':>9} {'p99':>9} {'max':>9}")
+            for name, value in group["counts"].items():
+                if isinstance(value, dict):
+                    print(f"{name:28} {value['samples']:6} {value['p50_ms']:9.1f} {value['p95_ms']:9.1f} "
+                          f"{value['p99_ms']:9.1f} {value['max_ms']:9.1f}")
+            for name, value in group["counts"].items():
+                if not isinstance(value, dict):
+                    print(f"{name:28} {100 * value:6.1f} % of all tests in the capture")
     print("\nCPU stages are inclusive; GPU intervals include queue idle gaps. Do not sum nested spans.")
+    print("Culling counts only say what the desktop's occlusion tests would hide; nothing was culled.")
     print("active = elapsed - wait_frame; unattributed = active - top-level stages (untimed engine work).")
     print("Display periods come from the runtime's predicted display times: a proxy, not its missed-frame count,")
     print("and not motion-to-photon latency.")

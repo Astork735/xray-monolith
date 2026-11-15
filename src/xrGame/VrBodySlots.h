@@ -2,11 +2,23 @@
 #include "VrBodySlotPolicy.h"
 
 class CActor;
+class CInventoryItem;
+
+// An animation-only item: binoculars-class but outside the binoculars slot,
+// made active by a script to play first-person hand animations (e.g. a mod's
+// "empty hands" between weapons, or an inspection). The tracked hands replace
+// it: in VR it is no item in a hand. It neither blocks a holster draw nor
+// poses the arm, and it is not taken for the binoculars. Left active, so a
+// script waiting for it to be drawn still sees it.
+bool VrHandsOnlyItem(CInventoryItem* item);
+// The active item as a weapon in a hand: none for an animation-only item.
+class CWeapon;
+CWeapon* VrHeldWeapon(CActor& actor);
 
 // Body slots (vr_body_slots): a squeeze at a place on the body takes the item
 // kept there (see VrBodySlotPolicy.h for the layout). Knife, grenade, bolt and
 // binoculars are drawn, or put away when already in use; the detector is
-// switched on or off; the PDA on the chest opens the PDA and reaching over
+// switched on or off; the PDA on the centre belt opens the PDA and reaching over
 // the off-hand shoulder opens the inventory. A chest pocket puts its quick-use item
 // in the hand; held to the mouth (or with the trigger pulled) it is used.
 
@@ -107,11 +119,11 @@ bool VrHeadGesture(int hand);
 // The hand holds a device, a belt item, a grenade or bolt, a pocket item or
 // a world item: it has no pointer ray.
 bool VrHandHolding(CActor& actor, int hand);
-// While the PDA window is open, a squeeze at its place on the chest closes it.
+// While the PDA window is open, a squeeze at its place on the belt closes it.
 void VrPdaUpdate(CActor& actor);
 // Frees the bolt pouch model.
 void ReleaseVrBodySlots(CActor& actor);
-// Draws the items carried in body slots on the belt (bolts as a pouch), the PDA on the chest,
+// Draws the items carried in body slots on the belt (bolts as a pouch), the PDA on the centre belt,
 // the detector in the off hand, the pocket item a hand is reaching for and
 // the one it holds (world scene graph).
 void RenderVrBodySlots(CActor& actor);

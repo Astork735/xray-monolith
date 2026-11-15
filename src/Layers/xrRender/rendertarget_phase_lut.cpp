@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "../../xrEngine/Vr/vr_performance.h"
 
 void CRenderTarget::phase_lut()
 {
@@ -47,6 +48,14 @@ void CRenderTarget::phase_lut()
 	RCache.set_Geometry(g_combine);
 	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
 	
+#if defined(USE_DX11)
+	// VR: the graded image becomes rt_Generic_0 by exchanging the two targets
+	// rather than by a full-size copy. rt_Color then holds the ungraded image,
+	// which nothing reads: every later pass writes rt_Color whole before any
+	// read of it (combine_2, SMAA, gas mask, night vision).
+	if (g_vr_rendering_eye && !RImplementation.o.dx10_msaa && !vr::PerfLegacy() && vr_exchange(dest_rt, rt_Generic_0))
+		return;
+#endif
 #if defined(USE_DX10) || defined(USE_DX11)
 	HW.pContext->CopyResource(rt_Generic_0->pTexture->surface_get(), dest_rt->pTexture->surface_get());
 #endif

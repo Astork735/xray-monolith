@@ -4266,6 +4266,7 @@
     <ClCompile Include="VrWeaponProfile.cpp" />
     <ClCompile Include="VrBodyAnchors.cpp" />
     <ClCompile Include="VrPickup.cpp" />
+    <ClCompile Include="VrItemContact.cpp" />
     <ClCompile Include="VrHandBodies.cpp" />
     <ClCompile Include="VrFloorMagazines.cpp" />
     <ClCompile Include="VrWeaponUpdate.cpp" />

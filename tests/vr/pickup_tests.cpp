@@ -1,5 +1,10 @@
 #include "../../src/xrGame/VrPickupPolicy.h"
 #include "../../src/xrGame/VrPistolState.h"
+#include "../../src/xrGame/VrHeldItemPose.h"
+#include "../../src/xrGame/VrHeldCollision.h"
+#include "../../src/xrGame/VrItemContactKey.h"
+#include "../../src/xrGame/VrFireModeFeedback.h"
+#include <map>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -8,6 +13,133 @@
 
 using vr::Release;
 using vr::ReleaseDecision;
+
+static void HeldItems()
+{
+    using namespace vr;
+    const auto same=[](const Frame& a,const Frame& b)
+    {
+        CHECK(Length(a.c-b.c)<1e-5f && Length(a.i-b.i)<1e-5f && Length(a.j-b.j)<1e-5f && Length(a.k-b.k)<1e-5f);
+    };
+    Frame left,right,lo,ro;
+    left.c={-0.15f,0,0}; right.c={0.15f,0,0}; lo.c={0.15f,0,0}; ro.c={-0.15f,0,0};
+    same(HeldItemPose(left,lo,&right,&ro),Frame());
+    for (int moving=0;moving<2;++moving)
+    {
+        Frame a=left,b=right;
+        (moving ? b : a).c.y=0.12f;
+        const Frame pose=HeldItemPose(a,lo,&b,&ro);
+        CHECK(Near(pose.c.y,0.06f));
+        CHECK(Dot(Normalized(b.c-a.c),pose.i)>0.99999f);
+        // Physics and the end-of-frame snap call the same pose, once per
+        // object. Equal timestamps choose the right hand consistently.
+        for (const auto times:{std::pair<uint32_t,uint32_t>{1,2},{2,1},{7,7}})
+        {
+            Frame snapped; int writes=0;
+            for (int side=0;side<2;++side)
+                if (!SecondaryItemHand(side ? times.second : times.first,side ? times.first : times.second,side))
+                {
+                    snapped=side ? HeldItemPose(b,ro,&a,&lo) : HeldItemPose(a,lo,&b,&ro); ++writes;
+                }
+            CHECK(writes==1); same(snapped,pose);
+        }
+        // Rebase either surviving hand on the last item pose: release is
+        // continuous and leaves its subsequent one-hand motion authoritative.
+        for (int side=0;side<2;++side)
+        {
+            const Frame hand=side ? b : a;
+            const Frame offset=pose.Then(hand.Inverse());
+            same(HeldItemPose(hand,offset),pose);
+        }
+    }
+    // Each controller's roll contributes, including rotations near pi.
+    for (float angle:{-3.14159265f,-1.2f,0.f,1.2f,3.14159265f})
+    {
+        Frame rolled=right;
+        rolled.j=RotateVector(rolled.j,V3(1,0,0),angle);
+        rolled.k=RotateVector(rolled.k,V3(1,0,0),angle);
+        const Frame pose=HeldItemPose(left,lo,&rolled,&ro);
+        CHECK(Near(Dot(pose.j,V3(0,1,0)),std::cos(angle*0.5f),1e-5f));
+        CHECK(Near(Length(pose.i),1.f) && Near(Length(pose.j),1.f) && Near(Dot(pose.i,pose.j),0.f));
+    }
+    // Grips can cross: the antiparallel alignment remains well-defined.
+    Frame crossed_left=left,crossed_right=right;
+    crossed_left.c=right.c; crossed_right.c=left.c;
+    CHECK(HeldItemPose(crossed_left,lo,&crossed_right,&ro).i.x<-0.9999f);
+}
+
+static void HeldCollisions()
+{
+    struct Shell { bool filtered=false; int installs=0,removes=0; } shells[12];
+    struct Object { Shell* shell=nullptr; } objects[12];
+    using Registry=vr::HeldCollisionRegistry<Object,Shell>;
+    Registry registry,replacement_actor;
+    std::map<uint16_t,Object*> live;
+    for (uint16_t n=0;n<12;++n) { objects[n].shell=&shells[n]; live[n]=&objects[n]; }
+    const auto resolve=[&](uint16_t id)->Registry::Record
+    { const auto it=live.find(id); return it==live.end() ? Registry::Record{} : Registry::Record{id,it->second,it->second->shell}; };
+    const auto install=[](Shell* shell) { CHECK(!shell->filtered); shell->filtered=true; ++shell->installs; };
+    const auto remove=[](Shell* shell) { CHECK(shell->filtered); shell->filtered=false; ++shell->removes; };
+    uint16_t held[2]={0,0};
+    registry.Update(0,held,resolve,install,remove);
+    registry.Update(1,held,resolve,install,remove);
+    CHECK(registry.Size()==1 && shells[0].installs==1);
+    held[0]=held[1]=uint16_t(-1);
+    registry.Update(2,held,resolve,install,remove);
+    registry.Update(1501,held,resolve,install,remove); CHECK(shells[0].filtered);
+    registry.Update(1502,held,resolve,install,remove); CHECK(!shells[0].filtered);
+    // More than four outstanding releases retain their own grace periods.
+    for (uint16_t n=0;n<8;++n)
+    { held[0]=n; registry.Update(2000+n,held,resolve,install,remove); }
+    CHECK(registry.Size()==8);
+    registry.Clear(resolve,remove); CHECK(registry.Size()==0);
+    for (int n=0;n<8;++n) CHECK(!shells[n].filtered);
+    registry.Clear(resolve,remove); // fallback/teardown is idempotent
+    // Object ID reuse: the retired shell is no longer dereferenced.
+    held[0]=0; registry.Update(4000,held,resolve,install,remove);
+    live[0]=&objects[8];
+    registry.Update(4001,held,resolve,install,remove);
+    CHECK(shells[8].filtered && shells[0].removes==2);
+    // The same object recreates its shell.
+    objects[8].shell=&shells[9];
+    registry.Update(4002,held,resolve,install,remove); CHECK(shells[9].filtered);
+    registry.Clear(resolve,remove); CHECK(!shells[9].filtered);
+    replacement_actor.Update(1,held,resolve,install,remove);
+    replacement_actor.Clear(resolve,remove); CHECK(!shells[9].filtered);
+    // Destruction notification precedes allocator reuse, including recreating
+    // a shell at the very same address on a surviving object.
+    registry.Update(4010,held,resolve,install,remove);
+    registry.ForgetObject(&objects[8],&shells[9],remove);
+    CHECK(registry.Size()==0 && !shells[9].filtered);
+    registry.Update(4011,held,resolve,install,remove); CHECK(shells[9].filtered);
+    registry.Clear(resolve,remove);
+    // Grace expiry also works across the unsigned game clock wrap.
+    held[0]=10; registry.Update(0xfffffff0u,held,resolve,install,remove);
+    held[0]=uint16_t(-1); registry.Update(0xfffffff1u,held,resolve,install,remove);
+    registry.Update(0xfffffff1u+1500u,held,resolve,install,remove); CHECK(!shells[10].filtered);
+}
+
+static void ContactKeys()
+{
+    using namespace vr;
+    int shared_model=0;
+    const auto fingerprint=[](float size,const Frame& local,bool visible)
+    { ContactFingerprint f; f.Number(visible); f.Number(1); f.Transform(local); f.Vector(V3(size,size,size)); return f.value; };
+    const auto key=[&](float size,const Frame& local,bool visible)
+    { return ItemContactKey{"bottle",&shared_model,3,fingerprint(size,local,visible)}; };
+    std::map<ItemContactKey,int> builds;
+    int jobs=0;
+    const auto acquire=[&](const ItemContactKey& k)
+    { auto [it,new_job]=builds.emplace(k,0); if (new_job) it->second=++jobs; return it->second; };
+    const int first=acquire(key(0.03f,Frame(),true));
+    // Instance/physics addresses are deliberately not inputs to the key.
+    for (int copy=0;copy<16;++copy) CHECK(acquire(key(0.03f,Frame(),true))==first);
+    CHECK(jobs==1);
+    CHECK(acquire(key(0.03f,Frame(),false))!=first);
+    CHECK(acquire(key(0.04f,Frame(),true))!=first);
+    Frame moved; moved.c.x=0.01f; CHECK(acquire(key(0.03f,moved,true))!=first);
+    CHECK(acquire(key(0.03f,Frame(),true))==first); // visibility changed back
+}
 
 static void HandTransfers()
 {
@@ -237,6 +369,23 @@ static void Targets()
     CHECK(!vr::PointerCone(origin,dir,{0.10f,0,1},0.02f,along,angle));
     // A larger item is easier to point at.
     CHECK(vr::PointerCone(origin,dir,{0.20f,0,1},0.15f,along,angle));
+    // The item reach names and pulls the same items: across the floor from
+    // the head, feet to above the head. The ray looks far enough to meet an
+    // item at the edge of reach on the floor; the cone honours that range.
+    {
+        const vr::V3 head{0,1.7f,0};
+        CHECK(vr::ItemInReach(head,{1.9f,0.f,0.f},2.f));
+        CHECK(!vr::ItemInReach(head,{2.1f,0.f,0.f},2.f));
+        CHECK(!vr::ItemInReach(head,{0.f,-0.4f,0.f},2.f));  // more than 2 m below the eyes
+        CHECK(!vr::ItemInReach(head,{0.f,2.3f,0.f},2.f));   // above the head
+        const vr::V3 hand{0.3f,1.2f,0.f}, item{2.f,0.f,0.f};
+        const float ray=vr::ItemRayRange(2.f);
+        CHECK(Length(item-hand)<ray);
+        const vr::V3 to=item-hand;
+        const vr::V3 aim=to*(1.f/Length(to));
+        CHECK(vr::PointerCone(hand,aim,item,0.05f,along,angle,ray));
+        CHECK(!vr::PointerCone(hand,aim,item,0.05f,along,angle)); // beyond the 2 m use range
+    }
     // Behind, too close, or beyond 2 m: no.
     CHECK(!vr::PointerCone(origin,dir,{0,0,-1},0.5f,along,angle));
     CHECK(!vr::PointerCone(origin,dir,{0,0,0.02f},0.5f,along,angle));
@@ -293,6 +442,35 @@ int main()
         // stowed in its holster, or overtaken by another slot's draw: none.
         CHECK(!ClaimHolds(false,false,false));
     }
+    {
+        vr::FireModeFeedback notice;
+        CHECK(!notice.Visible(0));
+        notice.Show(1,0); CHECK(notice.Visible(0) && std::strcmp(notice.text,"Single")==0);
+        CHECK(notice.Visible(1500) && !notice.Visible(1501));
+        notice.Show(-1,2000); CHECK(std::strcmp(notice.text,"Auto")==0);
+        notice.Show(3,3000); CHECK(std::strcmp(notice.text,"3-round burst")==0);
+        CHECK(notice.Visible(4500) && !notice.Visible(4501));
+        notice.Show(2,0xffffff00u); CHECK(notice.Visible(0xffffff00u+1500u));
+        CHECK(!notice.Visible(0xffffff00u+1501u));
+        notice.ShowPump(true,5000); CHECK(std::strcmp(notice.text,"Pump action")==0);
+        notice.ShowPump(false,5001); CHECK(std::strcmp(notice.text,"Semi-auto")==0);
+        notice.Clear(); CHECK(!notice.Visible(5001));
+        notice.Show(0,6000); CHECK(!notice.Visible(6000));
+        notice.Show(-2,6001); CHECK(!notice.Visible(6001));
+        notice.Show(1,7000); notice.Show(-1,8000);
+        CHECK(notice.Visible(9000) && std::strcmp(notice.text,"Auto")==0);
+        // Rendering both eyes reads the same snapshot without consuming it.
+        CHECK(notice.Visible(9000));
+        // A scope's power is marked (shown to a support hand carrying the
+        // weapon alone); a fire mode after it is not.
+        CHECK(!notice.power);
+        notice.ShowPower(4.5f,10000); CHECK(notice.power && std::strcmp(notice.text,"4.5x")==0);
+        notice.Show(1,10001); CHECK(!notice.power);
+        notice.ShowPower(2.f,10002); notice.Clear(); CHECK(!notice.power && !notice.Visible(10002));
+    }
+    HeldItems();
+    HeldCollisions();
+    ContactKeys();
     Targets();
     std::puts("PASS: weapon release, wield steps, pointer cone, ray box and at-weapon tests");
 }

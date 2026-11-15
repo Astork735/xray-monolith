@@ -1,4 +1,5 @@
 #include "contact_fixture.h"
+#include "hand_bind_fixture.h"
 #include "../../src/xrGame/VrMagazineWayIn.h"
 #include <atomic>
 #include <cstring>
@@ -19,8 +20,61 @@ static Frame At(const V3& c, const V3& rotation=V3(0,0,0))
 {
     Frame f; RotateFrame(f,rotation,V3(0,0,0)); f.c=c; return f;
 }
+static void EmbeddedVolumes()
+{
+    HandRig rig; const float lengths[3]={0.04f,0.025f,0.02f};
+    AddFinger(rig,2,V3(0,0,0),lengths,0.003f);
+    for (bool reverse:{false,true})
+    {
+        std::vector<Tri> tris;
+        AddBox(tris,{{-0.02f,-0.008f,-0.01f},{0.02f,0.008f,0.10f}},1);
+        if (reverse) for (Tri& t:tris) std::swap(t.b,t.c);
+        TriMesh mesh; mesh.Build(tris); HandScene scene; scene.Add(&mesh,Frame());
+        float curl[4]={},opposition=0.f; Frame frames[4];
+        rig.Pose(2,Frame(),curl,opposition,frames);
+        CHECK(ChainClearance(scene,rig,2,frames,0,0.6f)>0.f);
+        CHECK(DigitDepth(scene,rig,2,frames,0.6f)>0.003f);
+        const float remaining=OpenUntilClear(scene,rig,2,Frame(),curl,opposition,0.6f);
+        rig.Pose(2,Frame(),curl,opposition,frames);
+        CHECK(remaining<=0.0005f && DigitDepth(scene,rig,2,frames,0.6f)<=0.0005f);
+        for (int j=0;j<3;++j)
+        {
+            const V3 a=frames[j].Apply(rig.digit[2].joint[j].tip*(j ? 0.f : 0.6f));
+            const V3 b=rig.Tip(2,j,frames[j]);
+            CHECK(!scene.Contains(a) && !scene.Contains(Lerp(a,b,0.5f)) && !scene.Contains(b));
+        }
+    }
+    // Every admissible pose is enclosed: report positive residual depth.
+    std::vector<Tri> enclosed; AddBox(enclosed,{{-0.12f,-0.12f,-0.12f},{0.12f,0.12f,0.12f}},1);
+    TriMesh solid; solid.Build(enclosed); HandScene trapped; trapped.Add(&solid,Frame());
+    float curl[4]={},opposition=0.f;
+    CHECK(OpenUntilClear(trapped,rig,2,Frame(),curl,opposition)>0.003f);
+    const V3 centre(0,0,0); const float radius=0.002f;
+    const V3 bounded=PalmFit(trapped,&centre,&radius,1);
+    CHECK(Length(bounded)>0.001f && Length(bounded)<=0.03001f);
+    for (bool reverse:{false,true})
+    {
+        std::vector<Tri> tris; AddBox(tris,{{-0.008f,-0.008f,-0.008f},{0.008f,0.008f,0.008f}},1);
+        if (reverse) for (Tri& t:tris) std::swap(t.b,t.c);
+        TriMesh mesh; mesh.Build(tris); HandScene scene; scene.Add(&mesh,Frame());
+        const V3 point(0.001f,0,0);
+        const V3 shift=PalmFit(scene,&point,&radius,1);
+        CHECK(!scene.Contains(point+shift));
+        CHECK(scene.Distance(point+shift,0.02f)>=radius-0.0003f);
+        // An open face remains a skin, never a volume.
+        tris.resize(1); mesh.Build(tris);
+        CHECK(!scene.Contains(point));
+        CHECK(Length(PalmFit(scene,&point,&radius,1))<1e-6f);
+    }
+    HandScene compound; compound.Add(&solid,Frame());
+    Frame moved; moved.c.x=0.01f; compound.Add(&solid,moved);
+    Frame frames[4]; const float zero[4]={}; rig.Pose(2,Frame(),zero,0.f,frames);
+    CHECK(DigitDepth(compound,rig,2,frames,0.3f)>0.003f);
+}
+
 int main()
 {
+    EmbeddedVolumes();
     std::mt19937 rng(7);
     std::uniform_real_distribution<float> unit(-1.f,1.f);
 
@@ -186,79 +240,448 @@ int main()
         CHECK(offset.active && std::abs(offset.In(path)-0.7f)<0.02f);
     }
 
-    // --- Fingers -------------------------------------------------------------
+    // --- Fingers (VrHandFit.h) -----------------------------------------------
     {
-        // A grip cylinder below and ahead of a straight finger.
+        const float lengths[3]={0.040f,0.025f,0.020f};
+        const float radius=0.008f;
+        // The least exact clearance of a posed finger from an analytic
+        // surface, sampled densely (the knuckle's first 30% lies in the palm).
+        const auto worst=[&](const HandRig& rig, int d, const float* curl, float opposition, auto clearance)
+        {
+            V3 p[5];
+            const int n=Points(rig,d,Frame(),curl,opposition,p);
+            float w=1e9f;
+            for (int k=0;k+1<n;++k)
+                for (int i=k ? 0 : 12;i<=40;++i) w=std::min(w,clearance(Lerp(p[k],p[k+1],i/40.f)));
+            return w;
+        };
+        DigitGoal hold;
+        hold.rest[0]=0.9f; hold.rest[1]=1.1f; hold.rest[2]=0.7f;
+
+        // A grip cylinder below and ahead of a straight finger: wrapped, its
+        // skin on the surface, never in it.
         std::vector<Tri> tris;
         AddCylinder(tris,{0,-0.03f,0.035f},0.017f,0.05f,48,10);
-        ContactField grip; grip.Build(tris);
-        ContactScene hand; hand.Add(&grip,Frame());
-        Finger finger;
-        float curl[3];
-        const long before=g_allocations;
-        SolveFinger(hand,finger,curl,nullptr,false);
+        TriMesh grip; grip.Build(tris);
+        HandScene scene; scene.Add(&grip,Frame());
+        HandRig rig;
+        AddFinger(rig,0,V3(0,0,0),lengths,radius);
+        float curl[4]={}, opposition=0.f;
+        bool touched[4]={};
+        long before=g_allocations;
+        FitDigit(scene,rig,0,Frame(),hold,curl,opposition,touched);
         CHECK(g_allocations==before);
-        V3 p[4]; finger.Joints(curl,p);
-        // Exact clearance from the analytic cylinder, sampled densely.
-        float worst=1e9f;
-        for (int k=0;k<3;++k)
-            for (int i=0;i<=20;++i)
+        const auto cylinder=[&](const V3& q)
+        {
+            const V3 d=q-V3(0,-0.03f,0.035f);
+            return std::sqrt(d.y*d.y+d.z*d.z)-0.017f-radius;
+        };
+        float w=worst(rig,0,curl,0.f,cylinder);
+        std::printf("finger wrap: curls %.2f %.2f %.2f, clearance %.2f mm\n",curl[0],curl[1],curl[2],w*1000);
+        CHECK(w>-0.0005f && w<0.003f);
+        CHECK(curl[1]+curl[2]>0.5f);   // it wraps, not just rests its tip
+        CHECK(touched[0] || touched[1] || touched[2]);
+        for (int j=0;j<3;++j) CHECK(curl[j]>=rig.digit[0].joint[j].lo && curl[j]<=rig.digit[0].joint[j].hi);
+        // Solved again, the same pose (deterministic from the open hand).
+        {
+            float again[4]={};
+            FitDigit(scene,rig,0,Frame(),hold,again,opposition);
+            for (int j=0;j<3;++j) CHECK(again[j]==curl[j]);
+        }
+        // A finger meeting nothing keeps the hold's shape.
+        {
+            HandScene empty;
+            float free_curl[4]={};
+            FitDigit(empty,rig,0,Frame(),hold,free_curl,opposition,touched);
+            CHECK(Near(free_curl[0],0.9f) && Near(free_curl[1],1.1f) && Near(free_curl[2],0.7f));
+            CHECK(!touched[0] && !touched[1] && !touched[2]);
+        }
+
+        // Thin parts stop it: a 1 mm plate, a single two-sided quad (no
+        // thickness, either winding), and a 3 mm plate at every height the
+        // finger passes. Nothing ends up on the plate's far side.
+        {
+            const auto plate_test=[&](const std::vector<Tri>& plate, float top, bool reached=true)
             {
-                const V3 q=Lerp(p[k],p[k+1],i/20.f)-V3(0,-0.03f,0.035f);
-                worst=std::min(worst,std::sqrt(q.y*q.y+q.z*q.z)-0.017f-finger.radius);
+                TriMesh mesh; mesh.Build(plate);
+                HandScene on; on.Add(&mesh,Frame());
+                float c[4]={}, o=0.f;
+                bool t[4]={};
+                FitDigit(on,rig,0,Frame(),hold,c,o,t);
+                const float least=worst(rig,0,c,0.f,[&](const V3& q) { return q.y-top-radius; });
+                if (least<-0.0005f) std::printf("plate at %.1f mm: %.2f mm deep\n",top*1000,-least*1000);
+                CHECK(least>-0.0005f);
+                CHECK(!reached || t[0] || t[1] || t[2]);
+            };
+            std::vector<Tri> plate;
+            AddBox(plate,{{-0.05f,-0.021f,-0.05f},{0.05f,-0.020f,0.15f}},4);
+            plate_test(plate,-0.020f);
+            for (int winding=0;winding<2;++winding)
+            {
+                std::vector<Tri> quad;
+                if (winding) AddQuad(quad,V3(-0.05f,-0.02f,-0.05f),V3(0.1f,0,0),V3(0,0,0.2f),1);
+                else AddQuad(quad,V3(-0.05f,-0.02f,-0.05f),V3(0,0,0.2f),V3(0.1f,0,0),1);
+                plate_test(quad,-0.02f);
             }
-        std::printf("finger wrap: curls %.2f %.2f %.2f, clearance %.2f mm\n",curl[0],curl[1],curl[2],worst*1000);
-        CHECK(worst>-0.0015f);       // never sinks in
-        CHECK(worst<0.004f);         // and actually reaches the grip
-        CHECK(curl[0]>0.f && curl[0]<1.6f);
-        // Warm start from the answer lands on the same pose.
-        float again[3];
-        SolveFinger(hand,finger,again,curl,true);
-        for (int j=0;j<3;++j) CHECK(std::abs(again[j]-curl[j])<0.03f);
-        // A finger meeting nothing keeps the hold's shape on every joint.
-        {
-            const float limit[3]={1.6f,1.7f,1.2f};
-            float shape[3]={0.9f,1.1f,0.7f};
-            FitChain(shape,3,limit,nullptr,false,[](int,const float*) { return 1.f; });
-            CHECK(shape[0]==0.9f && shape[1]==1.1f && shape[2]==0.7f);
-            // So does one already touching where it starts.
-            float pressed[3]={0.9f,1.1f,0.7f};
-            FitChain(pressed,3,limit,nullptr,false,[](int,const float*) { return -1.f; });
-            CHECK(pressed[0]==0.9f && pressed[1]==1.1f && pressed[2]==0.7f);
-        }
-        // Each joint is fitted from where the one before it ended, not from
-        // that joint's last try.
-        {
-            const float limit[3]={1.6f,1.7f,1.2f};
-            float curl[3]={0.9f,1.1f,0.7f}, built[3]={};
-            bool settled=true;
-            FitChain(curl,3,limit,nullptr,false,[&](int j, const float* angles)
+            for (float top=-0.010f;top>-0.09f;top-=0.004f)
             {
-                if (j) settled=settled && built[j-1]==angles[j-1];
-                for (int k=j;k<3;++k) built[k]=angles[k];
-                return j==1 ? 0.6f-angles[1] : 1.f;
-            });
-            CHECK(settled);
+                std::vector<Tri> thick;
+                AddBox(thick,{{-0.05f,top-0.003f,-0.05f},{0.05f,top,0.15f}},2);
+                plate_test(thick,top,top>-0.05f);
+            }
         }
-        // The cache reuses a still grip.
-        GripCache cache;
-        Frame h=At(V3(0.01f,0,0));
-        CHECK(!cache.Check(h,&grip,1.f));
-        cache.Store(h,&grip,1.f);
-        Frame jitter=h; jitter.c=jitter.c+V3(0.0004f,0,0);
-        CHECK(cache.Check(jitter,&grip,1.f));
-        CHECK(!cache.Check(jitter,&grip,0.5f));
-        jitter.c=jitter.c+V3(0.003f,0,0);
-        CHECK(!cache.Check(jitter,&grip,1.f));
-        // A palm pressed 5 mm into a face is pushed back out along its normal.
-        std::vector<Tri> plate;
-        AddBox(plate,{{-0.05f,-0.02f,-0.05f},{0.05f,0.0f,0.05f}},4);
-        ContactField face; face.Build(plate);
-        ContactScene palm_scene; palm_scene.Add(&face,Frame());
-        const V3 palm[1]={V3(0,0.005f,0)};
-        const float radius[1]={0.01f};
-        const V3 out=PalmPushOut(palm_scene,palm,radius,1);
-        CHECK(out.y>0.0035f && out.y<0.0065f && std::abs(out.x)<0.001f);
+
+        // A finger that starts through a wall never ends deeper in it.
+        {
+            std::vector<Tri> wall;
+            AddBox(wall,{{-0.01f,-0.004f,0.05f},{0.01f,0.004f,0.056f}},2);
+            TriMesh mesh; mesh.Build(wall);
+            HandScene on; on.Add(&mesh,Frame());
+            Frame frames[HandRig::kJoints];
+            const float open[4]={};
+            rig.Pose(0,Frame(),open,0.f,frames);
+            const float start=ChainClearance(on,rig,0,frames,0,0.3f,0.05f);
+            float c[4]={}, o=0.f;
+            FitDigit(on,rig,0,Frame(),hold,c,o);
+            rig.Pose(0,Frame(),c,0.f,frames);
+            const float end=ChainClearance(on,rig,0,frames,0,0.3f,0.05f);
+            std::printf("finger in a wall: %.2f mm -> %.2f mm\n",start*1000,end*1000);
+            CHECK(start<0.f && end>=start-1e-4f);
+            for (int j=0;j<3;++j) CHECK(c[j]>=rig.digit[0].joint[j].lo-1e-5f && c[j]<=rig.digit[0].joint[j].hi+1e-5f);
+        }
+
+        // Hinges only: in a spread hand whose joints are all turned in their
+        // own frames, any curl turns each joint about its own hinge, which
+        // stays at right angles to its segment; joints stay where their
+        // parents put them. No twist, no sideways bend.
+        {
+            HandRig hand;
+            for (int d=0;d<5;++d)
+                AddFinger(hand,d,V3(-0.03f+0.015f*d,0,0),lengths,radius,V3(0.2f*d,-0.15f*d,0.1f+0.05f*d));
+            std::mt19937 local(11);
+            std::uniform_real_distribution<float> share(0.f,1.f);
+            for (int trial=0;trial<50;++trial)
+                for (int d=0;d<5;++d)
+                {
+                    const HandRig::Digit& g=hand.digit[d];
+                    float c[4]={};
+                    for (int j=0;j<g.count;++j) c[j]=g.joint[j].lo+(g.joint[j].hi-g.joint[j].lo)*share(local);
+                    Frame out[HandRig::kJoints];
+                    const Frame wrist=At(V3(0.1f,0.2f,0.3f),V3(0.3f,-0.2f,0.5f));
+                    hand.Pose(d,wrist,c,0.f,out);
+                    for (int j=0;j<g.count;++j)
+                    {
+                        const Frame& parent=j ? out[j-1] : wrist;
+                        const V3 h=hand.Hinge(d,j,parent);
+                        CHECK(Length(out[j].Rotate(g.joint[j].hinge)-h)<1e-4f);
+                        CHECK(Length(out[j].c-parent.Apply(g.joint[j].local.c))<1e-5f);
+                        CHECK(std::abs(Dot(out[j].Rotate(g.joint[j].tip),h))<1e-4f);
+                    }
+                }
+        }
+
+        // The thumb: opposition turns it across the palm, as far as asked;
+        // a ceiling keeps it from rising above the given height.
+        {
+            HandRig hand;
+            Frame joints[3];
+            const V3 dir=Normalized(V3(0.6f,0,0.8f));
+            V3 at(0.02f,0,0);
+            for (int j=0;j<3;++j) { joints[j].c=at; at=at+dir*lengths[j]; }
+            const float radii[3]={radius,radius,radius};
+            const V3 axis(0,0,1);
+            hand.SetDigit(0,joints,3,at,V3(0,-1,0),radii,&axis);
+            CHECK(hand.digit[0].opposable);
+            HandScene empty;
+            DigitGoal goal;
+            goal.opposition=0.6f;
+            float c[4]={}, o=0.f;
+            FitDigit(empty,hand,0,Frame(),goal,c,o);
+            CHECK(Near(o,0.6f));
+            V3 p[5];
+            Points(hand,0,Frame(),c,o,p);
+            const auto& thumb=hand.digit[0];
+            CHECK(std::abs(Dot(thumb.opposition,thumb.joint[0].hinge))<1e-5f);
+            CHECK(std::abs(Dot(thumb.opposition,Normalized(thumb.joint[0].tip)))<1e-5f);
+            CHECK(Length(p[3]-at)>0.01f);
+            // Closing upward against a ceiling 5 mm above where it starts.
+            HandRig up;
+            up.SetDigit(0,joints,3,at,V3(0,1,0),radii);
+            DigitGoal capped;
+            capped.rest[0]=1.f; capped.rest[1]=1.f; capped.rest[2]=1.f;
+            capped.has_ceiling=true; capped.ceiling=0.005f;
+            FitDigit(empty,up,0,Frame(),capped,c,o);
+            Points(up,0,Frame(),c,o,p);
+            for (int k=0;k<4;++k) CHECK(p[k].y<=0.0056f);
+        }
+
+        // The trigger: the index's pad comes to it.
+        {
+            const float shape[3]={0.9f,1.1f,0.7f};
+            float c[4]={};
+            for (int j=0;j<3;++j) c[j]=shape[j]*0.5f;
+            Frame frames[HandRig::kJoints];
+            rig.Pose(0,Frame(),c,0.f,frames);
+            const V3 trigger=frames[2].Apply(rig.digit[0].joint[2].tip*0.6f);
+            HandScene empty;
+            float got[4]={};
+            TriggerCurl(empty,rig,0,Frame(),trigger,shape,got);
+            rig.Pose(0,Frame(),got,0.f,frames);
+            CHECK(Length(frames[2].Apply(rig.digit[0].joint[2].tip*0.6f)-trigger)<0.003f);
+        }
+
+        // Solved again only when it no longer fits.
+        {
+            CurlState state;
+            const Frame h=At(V3(0.01f,0,0));
+            CHECK(!state.Check(h,&grip,1,scene,1.f,0.f));
+            state.Store(h,&grip,1,scene,1.f,0.f);
+            // Within the 0.5 mm dead band: reused.
+            Frame jitter=h; jitter.c=jitter.c+V3(0.0003f,0,0);
+            CHECK(state.Check(jitter,&grip,1,scene,1.f,0.f));
+            CHECK(!state.Check(jitter,&grip,1,scene,0.5f,0.f));
+            CHECK(!state.Check(jitter,&grip,2,scene,1.f,0.f));
+            HandScene moved; moved.Add(&grip,At(V3(0,0,-0.002f)));
+            CHECK(!state.Check(jitter,&grip,1,moved,1.f,0.f));
+            jitter.c=jitter.c+V3(0.004f,0,0);
+            CHECK(!state.Check(jitter,&grip,1,scene,1.f,0.f));
+            // Held poses are applied synchronously even on first grab.
+            // Only free-hand transitions may interpolate.
+            float zero[5][4]={}, one[5][4], half[5][4], none[5]={};
+            for (auto& d:one) for (float& v:d) v=1.f;
+            for (auto& d:half) for (float& v:d) v=0.5f;
+            state.Show(zero,none,0.01f,nullptr);
+            state.Show(half,none,0.01f,nullptr);
+            CHECK(Near(state.shown[2][1],0.5f));
+            state.Show(zero,none,0.01f,nullptr);
+            state.Show(one,none,0.01f,&grip);
+            CHECK(Near(state.shown[2][1],1.f));
+            state.Show(one,none,0.01f,&grip);
+            CHECK(Near(state.shown[2][1],1.f));
+            for (int n=0;n<20;++n) state.Show(one,none,0.01f,&grip);
+            CHECK(Near(state.shown[2][1],1.f) && !state.easing);
+            state.Show(half,none,0.01f,&grip);
+            CHECK(Near(state.shown[2][1],0.5f));
+        }
+
+        // The palm: pushed out of a face, from in front of it or behind it.
+        {
+            std::vector<Tri> plate;
+            AddBox(plate,{{-0.05f,-0.02f,-0.05f},{0.05f,0.0f,0.05f}},4);
+            TriMesh face; face.Build(plate);
+            HandScene palm_scene; palm_scene.Add(&face,Frame());
+            const float r[1]={0.01f};
+            const V3 above[1]={V3(0,0.005f,0)};
+            before=g_allocations;
+            V3 out=PalmFit(palm_scene,above,r,1);
+            CHECK(g_allocations==before);
+            CHECK(out.y>0.0035f && out.y<0.0065f && std::abs(out.x)<0.001f);
+            const V3 below[1]={V3(0,-0.004f,0)};
+            out=PalmFit(palm_scene,below,r,1);
+            CHECK(out.y>0.012f && out.y<0.016f);
+        }
+
+        // An item laid onto the palm: the face the palm looks at, not a
+        // nearer one turned away from it; a cylinder by its near side.
+        {
+            std::vector<Tri> box;
+            AddBox(box,{{-0.03f,-0.06f,-0.03f},{0.03f,0.0f,0.03f}},2);
+            AddQuad(box,V3(-0.01f,0.02f,-0.01f),V3(0.02f,0,0),V3(0,0,0.02f),1);
+            TriMesh item; item.Build(box);
+            HandScene on; on.Add(&item,Frame());
+            V3 shift;
+            CHECK(PalmPlacement(on,V3(0,0.04f,0),V3(0,-1,0),shift));
+            CHECK(Near(shift.y,0.032f,0.0005f) && std::abs(shift.x)<1e-4f);
+            std::vector<Tri> can;
+            AddCylinder(can,{0,0,0},0.017f,0.05f,48,4);
+            TriMesh round; round.Build(can);
+            HandScene by; by.Add(&round,Frame());
+            CHECK(PalmPlacement(by,V3(0,0.05f,0),V3(0,-1,0),shift));
+            CHECK(Near(shift.y,0.025f,0.0005f));
+            HandScene empty;
+            CHECK(!PalmPlacement(empty,V3(0,0.05f,0),V3(0,-1,0),shift));
+        }
+
+        // Exact distances match brute force; the fast (field) clearance is
+        // never above the exact one and within 1.5 mm of it near surfaces.
+        {
+            const std::vector<Tri> mesh=Rifle(6);
+            TriMesh rifle; rifle.Build(mesh);
+            CHECK(rifle.Count()==mesh.size() && rifle.HasField());
+            HandScene whole; whole.Add(&rifle,Frame());
+            float worst=0.f, over=0.f, missed=0.f, point_over=0.f;
+            for (int trial=0;trial<2000;++trial)
+            {
+                const V3 a(unit(rng)*0.05f,unit(rng)*0.1f,unit(rng)*0.6f), b=a+V3(unit(rng),unit(rng),unit(rng))*0.04f;
+                float brute=0.05f;
+                for (const Tri& t:mesh) { V3 s, u; brute=std::min(brute,std::sqrt(SegmentTriangleSq(a,b,t,s,u))); }
+                before=g_allocations;
+                CHECK(std::abs(rifle.SegmentDistance(a,b,0.05f)-brute)<1e-5f);
+                const float radius=0.008f;
+                const float fast=whole.FastSegment(a,b,radius,0.012f);
+                CHECK(g_allocations==before);
+                const float exact=std::min(0.012f,brute-radius);
+                over=std::max(over,fast-exact);
+                {
+                    // The field alone, at a point: against its exact distance.
+                    TriMesh::Hit hit;
+                    const float point_exact=rifle.Closest(a,0.02f,hit) ? hit.dist : 0.02f;
+                    if (point_exact<0.012f) point_over=std::max(point_over,rifle.FastDistance(a)-point_exact);
+                }
+                // What matters: a segment the fast check calls clear that is
+                // in fact inside the skin, and by how much.
+                if (fast>=0.f && exact<0.f) missed=std::max(missed,-exact);
+                if (exact<0.01f) worst=std::max(worst,exact-fast);
+            }
+            std::printf("fast clearance: at most %.2f mm below exact; called clear while inside: at most %.3f mm deep\n",
+                worst*1000.f,missed*1000.f);
+            std::printf("field at points: at most %.3f mm above exact\n",point_over*1000.f);
+            CHECK(worst<0.0015f);
+            CHECK(missed<0.0005f);
+        }
+    }
+    // A clearance trough narrower than the old minimum two-degree step.
+    // Both endpoints beyond it are clear, so endpoint-only sampling tunnels.
+    {
+        bool touched=false;
+        const auto clear=[](float angle) { return std::abs(angle-0.017f)-0.0002f; };
+        const float angle=SweepJoint(clear,0.f,0.1f,0.f,1.f,touched);
+        CHECK(touched && angle<0.01681f && clear(angle)>=0.f);
+        const float recovery=SweepJoint([](float a) { return 0.01f-std::abs(a-1.2f); },0.f,1.6f,-0.15f,0.1f,touched);
+        CHECK(std::abs(recovery-1.2f)<0.003f);
+    }
+    // Deep interior is detected only for proven closed geometry. Inverted
+    // winding gives the same answer; a single open face is not a volume.
+    {
+        std::vector<Tri> tris; AddBox(tris,{{-0.2f,-0.2f,-0.2f},{0.2f,0.2f,0.2f}},1);
+        TriMesh mesh; mesh.Build(tris);
+        CHECK(mesh.Closed() && mesh.Contains(V3(0,0,0)) && !mesh.Contains(V3(0.3f,0,0)));
+        for (Tri& t:tris) std::swap(t.a,t.b);
+        mesh.Build(tris); CHECK(mesh.Contains(V3(0,0,0)));
+        tris.resize(1); mesh.Build(tris); CHECK(!mesh.Closed() && !mesh.Contains(V3(0,0,0)));
+    }
+    // Compound physics shapes are a UNION, including overlapping solids.
+    // Each primitive has its own mesh even when both follow one element.
+    {
+        std::vector<Tri> a,b;
+        AddBox(a,{{-0.03f,-0.03f,-0.03f},{0.01f,0.03f,0.03f}},1);
+        AddBox(b,{{-0.01f,-0.03f,-0.03f},{0.03f,0.03f,0.03f}},1);
+        TriMesh left,right; left.Build(a); right.Build(b);
+        HandScene compound; compound.Add(&left,Frame()); compound.Add(&right,Frame());
+        CHECK(left.Contains(V3(0,0,0)) && right.Contains(V3(0,0,0)));
+        CHECK(compound.Contains(V3(0,0,0)) && !compound.Contains(V3(0.04f,0,0)));
+    }
+    // The trigger branch must recover an index whose entire bind chain is
+    // deep inside a closed solid, even with positive unsigned clearance.
+    {
+        HandRig hand; const float lengths[3]={0.1f,0.05f,0.04f};
+        AddFinger(hand,1,V3(0,0,0),lengths,0.003f);
+        std::vector<Tri> tris; AddBox(tris,{{-0.02f,-0.015f,-0.2f},{0.02f,0.015f,0.2f}},1);
+        TriMesh mesh; mesh.Build(tris); HandScene scene; scene.Add(&mesh,Frame());
+        Frame frames[4]; const float open[4]={}; hand.Pose(1,Frame(),open,0.f,frames);
+        CHECK(ChainClearance(scene,hand,1,frames,0,0.3f)>0.f);
+        CHECK(scene.Contains(Lerp(frames[1].c,hand.Tip(1,1,frames[1]),0.5f)));
+        const float shape[3]={0.9f,1.1f,0.7f}; float curl[4]={};
+        TriggerCurl(scene,hand,1,Frame(),V3(0,-0.05f,0.02f),shape,curl);
+        hand.Pose(1,Frame(),curl,0.f,frames);
+        CHECK(ChainClearance(scene,hand,1,frames,0,0.3f)>=0.f);
+        for (int k=0;k<3;++k) CHECK(!scene.Contains(Lerp(frames[k].c,hand.Tip(1,k,frames[k]),0.5f)));
+        bool touched=false;
+        CHECK(Near(SweepJoint([](float a) { return a-0.5f; },0.f,1.f,0.f,0.1f,touched,false),0.f));
+    }
+    // Production stock skeleton metadata: each hinge is orthogonal to its
+    // own phalanx, both thumb DOFs are independent, and curls preserve bone
+    // lengths with the differently oriented left and right local frames.
+    for (int side=0;side<2;++side)
+    {
+        HandRig rig; V3 palm,forward,index_side;
+        StockHand(side,rig,palm,forward,index_side);
+        const auto& thumb=rig.digit[0];
+        CHECK(thumb.opposable);
+        CHECK(std::abs(Dot(thumb.opposition,thumb.joint[0].hinge))<1e-5f);
+        Frame base[4], opposed[4]; const float open[4]={};
+        rig.Pose(0,Frame(),open,0.f,base); rig.Pose(0,Frame(),open,0.15f,opposed);
+        // Flexion takes the stock thumb across the palm (its bind pose bends
+        // it toward the little finger, BindBend); opposition is the other
+        // independent CMC turn, palmar abduction: in front of the palm.
+        CHECK(Dot(rig.Tip(0,2,opposed[2])-rig.Tip(0,2,base[2]),palm)>0.f);
+        for (int d=0;d<5;++d)
+        {
+            const float curl[4]={0.4f,0.7f,0.49f,0.f}; Frame posed[4];
+            rig.Pose(d,Frame(),curl,d==0 ? 0.6f : 0.f,posed);
+            for (int j=0;j<3;++j)
+            {
+                const auto& joint=rig.digit[d].joint[j];
+                CHECK(std::abs(Dot(joint.hinge,Normalized(joint.tip)))<1e-5f);
+                CHECK(std::abs(Length(rig.Tip(d,j,posed[j])-posed[j].c)-joint.length)<1e-6f);
+            }
+        }
+    }
+    // Both hands on a small prop using the stock skeleton's pad workspace.
+    for (int side=0;side<2;++side)
+    {
+        // As production: the extended rig, shapes relative to the bind pose
+        // (player_hud_legs.cpp vr_grip_points and the pinch goals).
+        HandRig rig; V3 palm,forward,index_side; float bind_curl[5][4]={};
+        StockHand(side,rig,palm,forward,index_side,true,bind_curl);
+        // The pinch's own shapes and opposition (player_hud_legs.cpp
+        // kPinchIndex, kPinchThumb, kPinchOpposition).
+        const float shape[4]={0.39f,0.01f,0.42f,0.f}; Frame posed[2][4]; V3 pads[2];
+        for (int d=0;d<2;++d)
+        {
+            const float thumb_shape[4]={0.10f,0.03f,0.00f,0.f};
+            float pose[4];
+            for (int j=0;j<4;++j) pose[j]=bind_curl[d][j]+(d ? shape[j] : thumb_shape[j]);
+            rig.Pose(d,Frame(),pose,d ? 0.f : 0.05f,posed[d]);
+            pads[d]=posed[d][2].Apply(rig.digit[d].joint[2].tip*0.8f);
+        }
+        const V3 centre=(pads[0]+pads[1])*0.5f;
+        std::vector<Tri> tris; AddCylinder(tris,centre,0.006f,0.025f,24,2);
+        TriMesh bolt; bolt.Build(tris); HandScene scene; scene.Add(&bolt,Frame());
+        V3 shift;
+        CHECK(PinchPlacement(scene,centre,pads[0],pads[1],shift));
+        for (int d=0;d<2;++d)
+        {
+            DigitGoal goal; goal.rest[0]=d ? 0.39f : 0.10f; goal.rest[1]=d ? 0.01f : 0.03f; goal.rest[2]=d ? 0.42f : 0.00f;
+            for (int j=0;j<3;++j) goal.rest[j]+=bind_curl[d][j];
+            goal.opposition=d ? 0.f : 0.05f;
+            if (!d) goal.open_opposition=-0.4f; float curl[4],opposition;
+            FitDigit(scene,rig,d,Frame(),goal,curl,opposition);
+            rig.Pose(d,Frame(),curl,opposition,posed[d]);
+            const V3 pad=posed[d][2].Apply(rig.digit[d].joint[2].tip*0.8f);
+            std::printf("stock %s %s clearance %.3f mm\n",side ? "right" : "left",d ? "index" : "thumb",
+                ChainClearance(scene,rig,d,posed[d],0,0.3f)*1000.f);
+            std::printf("  curls %.2f %.2f %.2f op %.2f actual pad %.2f mm\n",curl[0],curl[1],curl[2],opposition,
+                (scene.Distance(pad,0.1f)-rig.digit[d].joint[2].radius)*1000.f);
+            TriMesh::Hit hit; CHECK(scene.Closest(pad,0.1f,hit));
+            CHECK(hit.dist-rig.digit[d].joint[2].radius<0.001f);
+            CHECK(Dot(hit.on-centre,Normalized(pads[1]-pads[0]))*(d ? 1.f : -1.f)>0.f);
+            CHECK(ChainClearance(scene,rig,d,posed[d],0,0.3f)>=0.f);
+        }
+    }
+    // A bolt is centred between opposing surface regions, preserving its
+    // orientation. Contact seeking improves the pad objective while keeping
+    // the final full-size capsules clear and allocating nothing.
+    {
+        std::vector<Tri> tris; AddCylinder(tris,V3(0,0,0),0.006f,0.025f,24,2);
+        TriMesh bolt; bolt.Build(tris); HandScene scene; scene.Add(&bolt,Frame());
+        scene.strategy=ItemGrip(bolt.BoundsMax()-bolt.BoundsMin());
+        CHECK(scene.strategy==GripStrategy::Pinch);
+        V3 shift;
+        CHECK(PinchPlacement(scene,V3(0,0,0),V3(0,-0.02f,0),V3(0,0.02f,0),shift));
+        CHECK(Length(shift)<0.0001f);
+        HandRig rig; const float lengths[3]={0.04f,0.025f,0.02f};
+        AddFinger(rig,1,V3(0,0.03f,-0.035f),lengths,0.005f);
+        DigitGoal goal; goal.rest[0]=0.15f; goal.rest[1]=0.2f; goal.rest[2]=0.14f; float curl[4],opposition; Frame posed[4];
+        FitDigit(scene,rig,1,Frame(),goal,curl,opposition);
+        // The fit (no contact search: the pinch is placed so its pads meet
+        // the object) stays clear and allocates nothing.
+        const long allocations=g_allocations.load();
+        FitDigit(scene,rig,1,Frame(),goal,curl,opposition);
+        CHECK(g_allocations==allocations);
+        rig.Pose(1,Frame(),curl,opposition,posed);
+        CHECK(ChainClearance(scene,rig,1,posed,0,0.3f)>=0.f);
+        CHECK(std::abs(curl[2]-0.7f*curl[1])<=0.12001f);
     }
     // --- Way in (VrMagazineWayIn.h) -----------------------------------------
     {

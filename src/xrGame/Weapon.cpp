@@ -436,10 +436,10 @@ bool CWeapon::VrShellLoading() const
 {
     return m_vr_interaction && m_vr_interaction->ShellLoading();
 }
-bool CWeapon::VrGripField(int side, vr::ContactScene& scene, Fmatrix& world, float& ceiling,
-    const void*& object, vr::GripKind& kind)
+bool CWeapon::VrGripField(int side, vr::HandScene& scene, Fmatrix& world, float& ceiling,
+    const void*& object, unsigned& version, vr::GripKind& kind)
 {
-    return m_vr_interaction && m_vr_interaction->GripField(side,scene,world,ceiling,object,kind);
+    return m_vr_interaction && m_vr_interaction->GripField(side,scene,world,ceiling,object,version,kind);
 }
 bool CWeapon::VrHolsterPoint(CActor& actor, Fvector& point, float& range)
 {
@@ -473,6 +473,14 @@ bool CWeapon::VrSwapPouchAmmo()
 bool CWeapon::VrPouchAmmoShown(shared_str& section) const
 {
     return m_vr_interaction && m_vr_interaction->PouchAmmoShown(section);
+}
+void CWeapon::VrShowFireMode()
+{
+    if (m_vr_interaction) m_vr_interaction->ShowFireMode();
+}
+bool CWeapon::VrFireModeShown(LPCSTR& text) const
+{
+    return m_vr_interaction && m_vr_interaction->FireModeShown(text);
 }
 void CWeapon::VrRenderSight()
 {
@@ -1476,7 +1484,12 @@ BOOL CWeapon::net_Spawn(CSE_Abstract* DC)
 	SetState(E->wpn_state);
 	SetNextState(E->wpn_state);
 
-    if (!m_ammoTypes[m_ammoType].c_str())
+    if (m_ammoTypes.empty())
+    {
+        Msg("![%s] ERROR: CWeapon::net_Spawn: empty ammo_class", Name());
+        return FALSE;
+    }
+    if (m_ammoType >= m_ammoTypes.size() || !m_ammoTypes[m_ammoType].c_str())
     {
         Msg("![%s] ERROR: CWeapon::net_Spawn: m_ammoTypes[m_ammoType] is invalid, m_ammoTypes.size %d, m_ammoType %d", Name(), m_ammoTypes.size(), m_ammoType);
         m_ammoType = 0;

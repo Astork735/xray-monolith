@@ -174,6 +174,16 @@ public:
 	void			xform_calc				();
 	void			vis_prepare				();
 	void			vis_update				();
+#if RENDER==R_R4
+	void			vr_dry_test				(); // VR culling capture only
+	// What the desktop's occlusion test would test: the camera is outside
+	// the light's volume (inside it, the light counts as visible untested).
+	bool			vr_testable				();
+	// VR light predication (CRender::vr_light_predicate): this view's
+	// predicate, valid while vr_predicate_view matches the renderer's.
+	ID3D11Predicate* vr_predicate = nullptr;
+	u32				vr_predicate_view = 0;
+#endif
 	void			export_					(light_Package& dest);
 	void			set_attenuation_params	(float a0, float a1, float a2, float fo);
 #endif // (RENDER==R_R2) || (RENDER==R_R3) || (RENDER==R_R4)

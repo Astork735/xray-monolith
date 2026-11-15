@@ -255,12 +255,31 @@ struct VrNameTables
     xr_vector<xr_string> bolt_bones=NameList({"zatvor","bolt","carrier"});
     // A charging handle (not a bare "handle": that also names carry handles).
     xr_vector<xr_string> charging_handle_bones=NameList({"charg","cocking","rukoyat"});
+    // The trigger: the grip, the bore's centre line (BoreX) and the magazine
+    // well are found from it. "spusk" is a GAMMA SIG 550's (its "trigger" in
+    // Russian, as "spust").
+    xr_vector<xr_string> trigger_bones=NameList({"trigger","spust","spusk"});
     xr_vector<VrLooseRound> loose_rounds=DefaultLooseRounds();
     xr_vector<xr_string> red_dot_shaders=NameList({"light_dot","reflex"});
     xr_vector<xr_string> red_dot_textures=NameList({"red_lens","crosshair_dot"});
     xr_vector<xr_string> soft_lens_shaders=NameList({"black_soft","scope_reticle"});
     xr_vector<xr_string> glass_shaders=NameList({"lfo_","scope_color","scope_lens"});
     xr_vector<xr_string> glass_textures=NameList({"crosshair","_lense"});
+    // A scope's glass whose texture is its reticle (GAMMA's 3D shader scopes:
+    // models\scope_reticle and _precise, wpn\scope_reticles\*), drawn on the
+    // VR lens with 3DSS's s3ds_* settings. Stock LFO glass is not: its
+    // textures are dirt and dot overlays laid out for the mesh.
+    xr_vector<xr_string> reticle_shaders=NameList({"scope_reticle"});
+    // Sight bones (GAMMA's M249 hangs wpn_scope and its lens under its
+    // top_cover): left out of a hinged part's grab shape, so a hand on the
+    // sight takes the sight, not the cover.
+    xr_vector<xr_string> sight_bones=NameList({"scope","lens","sight","reticle","collim"});
+    // Sight meshes by texture (GAMMA's M249 EOTech and G33 are skinned to
+    // its top_cover itself): left out of a hinged part's grab shape too.
+    xr_vector<xr_string> sight_textures=NameList({"scope","sight","reticle","crosshair","collim","eotech","acog"});
+    // A laser's beam mesh (GAMMA's models\laserbeam): its rear end is the
+    // laser or light unit the support trigger switches.
+    xr_vector<xr_string> laser_shaders=NameList({"laserbeam"});
     // Devices a script tunes with the mouse buttons (GAMMA's RF receiver):
     // in a VR hand, tuned by its trigger and upper face button.
     xr_vector<xr_string> mouse_tuned_devices=NameList({"detector_radio"});
@@ -271,6 +290,8 @@ struct VrNameTables
 const VrNameTables& VrNames();
 // Any of the parts in a bone or section name, ignoring case (NameHas).
 bool NameHasAny(LPCSTR name, const xr_vector<xr_string>& parts);
+// A sight's glass mesh by its shader and texture (VrWeaponInteraction.cpp).
+bool SightGlass(LPCSTR shader, LPCSTR texture, bool& dot, bool& soft);
 // Any of the parts in a shader or texture name, exactly.
 bool ContainsAny(LPCSTR text, const xr_vector<xr_string>& parts);
 

@@ -15,23 +15,6 @@
 #include "../xrPhysics/PhysicsShell.h"
 using namespace vrwi;
 
-void VrSnapHeldItems(CActor& actor)
-{
-    if (!g_vr_owns_present) return;
-    auto& state=actor.m_vr_pickup;
-    for (int side=0;side<2;++side)
-    {
-        if (state.grabbed_id[side]==u16(-1)) continue;
-        auto* held=smart_cast<CPhysicsShellHolder*>(Level().Objects.net_Find(state.grabbed_id[side]));
-        Fmatrix hand;
-        if (!held || held->getDestroy() || held->H_Parent() || !vr::HandTransform(side,false,hand)) continue;
-        held->XFORM().mul_43(hand,state.grab_offset[side]);
-        // Held at the near side of a wall, as UpdateVrPickup put its body.
-        if (vr::PhysicalHands()) VrNearSide(held->XFORM().c,0.05f);
-        held->spatial_move();
-    }
-}
-
 // The use action as the bound key, to whatever takes keys now as a key press
 // would reach it: the level, so script key handlers (doors, special and
 // generic actions) see it as they do on the desktop and the actor gets it
@@ -352,16 +335,17 @@ void UpdateVrWeapons(CActor& actor)
             Msg("* [VR frame] frame %u took %u ms",last_frame,now-last_time);
         last_frame=Device.dwFrame; last_time=now;
     }
-    // Inventory weapons can stop receiving UpdateCL while holstered. Their
-    // temporary physics props still need their lifetime serviced every frame.
-    for (auto* item : actor.inventory().m_all)
-        if (auto* weapon=item->cast_weapon()) weapon->VrUpdateProps();
+    // Inventory weapons can stop receiving UpdateCL while holstered, and a
+    // dropped one never serviced its props: their temporary physics props
+    // still need their lifetime serviced every frame.
+    VrUpdateWeaponProps();
     // Every weapon's interaction, the backpack's included (they get no
     // VrInteract): a hand's claim lapses once it is no longer on its way.
     VrUpdateHandClaims(actor);
     auto& pickup=actor.m_vr_pickup;
     if (!g_vr_owns_present)
     {
+        ReleaseVrPickup(actor);
         ReleaseVrHandBodies(actor);
         if (pickup.use_pressed) VrUseKey(actor,false);
         if (pickup.native_reload_down) actor.IR_OnKeyboardRelease(kWPN_RELOAD);
@@ -473,7 +457,10 @@ void UpdateVrWeapons(CActor& actor)
         // weapon still on its way (a queued draw, a pending wield) counts as
         // out: the other hand's draw replaced it, and it kept its claim.
         const bool coming=VrWeaponComing(actor);
-        const bool active=drawn || coming || smart_cast<CWeapon*>(actor.inventory().ActiveItem())!=nullptr;
+        // An animation-only item (VrHandsOnlyItem) is no weapon out: the draw
+        // replaces it, as a desktop weapon key would.
+        PIItem out=actor.inventory().ActiveItem();
+        const bool active=drawn || coming || (smart_cast<CWeapon*>(out)!=nullptr && !VrHandsOnlyItem(out));
         CWeapon* closest=nullptr;
         // A squeeze that starts within a holster's reach draws; a hand
         // arriving there already squeezed does not.
@@ -529,7 +516,8 @@ void UpdateVrWeapons(CActor& actor)
         for (u16 slot : {INV_SLOT_2,INV_SLOT_3})
             if (auto* weapon=smart_cast<CWeapon*>(actor.inventory().ItemFromSlot(slot)))
                 if (weapon!=actor.inventory().ActiveItem() && weapon->VrPrepare()) break;
-    auto* held_weapon=smart_cast<CWeapon*>(actor.inventory().ActiveItem());
+    PIItem active_item=actor.inventory().ActiveItem();
+    auto* held_weapon=VrHandsOnlyItem(active_item) ? nullptr : smart_cast<CWeapon*>(active_item);
     const int weapon_hand=held_weapon ? held_weapon->VrWeaponHand() : -1;
     // The support hand's secondary button, or the weapon hand's when the
     // weapon has no physical magazine release, invokes native reload,
@@ -605,7 +593,7 @@ void UpdateVrWeapons(CActor& actor)
     // A weapon drawn without a grip (inventory, keyboard, a loaded save, a
     // pickup) stays in its hand; letting go of a held grip releases it (see
     // the interaction).
-    auto* held_weapon_now=smart_cast<CWeapon*>(actor.inventory().ActiveItem());
+    auto* held_weapon_now=VrHeldWeapon(actor);
     held_weapon=held_weapon_now;
     const int held_hand=held_weapon ? held_weapon->VrWeaponHand() : 1;
     // A hand is free unless it holds the weapon, or supports it while the
@@ -658,8 +646,13 @@ void UpdateVrWeapons(CActor& actor)
         for (int h=0; h<2; ++h)
             if (VrFloorMagazineHand(h)) available[h]=grab[h]=reach[h]=false;
     }
-    // Ladders: a free hand closing on one climbs it.
-    UpdateVrClimb(actor,available,grip,grip_edge);
+    // Ladders: a free hand closing on one climbs it. Free of everything, not
+    // only the weapon (available): a hand holding the detector, a pocket
+    // item, a grenade, the bolt, a knife or binoculars, or a carried item
+    // neither takes a rung nor keeps one it took (VrHandHoldsItem).
+    bool climb_free[2];
+    for (int h=0; h<2; ++h) climb_free[h]=available[h] && !VrHandHoldsItem(actor,h);
+    UpdateVrClimb(actor,climb_free,grip,grip_edge);
     // Physical hands push loose physics objects.
     UpdateVrHandBodies(actor,tracked,hands);
     if (pickup.climb_hand>=0) available[pickup.climb_hand]=false;
@@ -671,25 +664,33 @@ void UpdateVrWeapons(CActor& actor)
         pickup.use_hand=reach[1] ? 1 : (reach[0] ? 0 : -1);
     const int pointer=pickup.use_hand;
     collide::rq_result hit;
-    if (pointer>=0 && pickup.grabbed_id[pointer]==u16(-1) && VrPointerPick(actor,pointer,hit))
-    { pickup.pick_id=hit.O->ID(); pickup.pick_range=hit.range; pickup.pick_element=hit.element; }
+    if (pointer>=0 && pickup.grabbed_id[pointer]==u16(-1) && VrPointerPick(actor,pointer,hit,vr::ItemRayRange(VrItemReach())))
+    {
+        const bool item=smart_cast<CInventoryItem*>(hit.O) && !hit.O->H_Parent();
+        pickup.pick_id=(hit.range<=vr::pointer_range || item) ? hit.O->ID() : u16(-1);
+        pickup.pick_range=hit.range; pickup.pick_element=hit.element;
+    }
     else pickup.pick_id=u16(-1);
-    // The name shown is the item a squeeze takes: when the pointer's own ray
-    // misses an item the grab would still take (beside the ray, under the
-    // hand), that item is named instead.
+    // The name shown is the item a squeeze takes: the grab's own target,
+    // resolved once this frame (touch, then the ray, then its cone; see
+    // VrGrabTarget) and reused by the squeeze. Touching one item while the
+    // ray met another named the other, and the squeeze took the touched one.
     if (pointer>=0 && pickup.grabbed_id[pointer]==u16(-1) && !at_weapon[pointer])
     {
         auto* pointed=smart_cast<CPhysicsShellHolder*>(pickup.pick_id!=u16(-1) ? Level().Objects.net_Find(pickup.pick_id) : nullptr);
         bool touching=false;
         const char* why="";
-        if (!VrTakeable(actor,pointer,pointed))
-            if (auto* target=VrGrabTarget(actor,pointer,false,touching,why,true))
-            {
-                Fmatrix aim;
-                pickup.pick_id=target->ID();
-                pickup.pick_range=vr::HandTransform(pointer,true,aim) ? aim.c.distance_to(target->Position()) : 0.f;
-                pickup.pick_element=0;
-            }
+        float range=0.f;
+        if (auto* target=VrGrabTarget(actor,pointer,false,touching,why,false,nullptr,nullptr,&range))
+        {
+            pickup.pick_id=target->ID();
+            pickup.pick_range=range;
+            pickup.pick_element=0;
+        }
+        // Nothing to take: an item the ray met but the grab would not take
+        // (beyond the name range) is not named. Anything else it met (a
+        // body, a character, a stash, a door) stays, to be used.
+        else if (VrTakeable(pointed)) pickup.pick_id=u16(-1);
     }
     const bool can_use=pointer>=0 && pickup.grabbed_id[pointer]==u16(-1);
     const bool use_trigger=can_use && trigger[pointer];

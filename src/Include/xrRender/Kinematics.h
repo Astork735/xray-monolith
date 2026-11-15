@@ -99,6 +99,10 @@ public:
 	//void*								Update_Callback_Param;
 	virtual IRenderVisual* _BCL dcast_RenderVisual() = 0;
 	virtual IKinematicsAnimated* dcast_PKinematicsAnimated() = 0;
+	// VR: the bind-space vertices of one mesh (child index, as in the
+	// visual's children), whatever bones skin it: the outline of a sight's
+	// glass.
+	virtual void EnumChildVertices(SEnumVerticesCallback& C, u16 child) = 0;
 
 	// debug
 #ifdef DEBUG

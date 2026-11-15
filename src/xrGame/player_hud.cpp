@@ -399,7 +399,8 @@ void hud_item_measures::load(const shared_str& sect_name, IKinematics* K)
 	m_hands_attach[1] = pSettings->r_fvector3(sect_name, val_name);
 
 	m_item_attach[0] = pSettings->r_fvector3(sect_name, "item_position");
-	m_item_attach[1] = pSettings->r_fvector3(sect_name, "item_orientation");
+	// Usually inherited from the parent HUD section (see attachable_hud_item::load).
+	m_item_attach[1] = READ_IF_EXISTS(pSettings, r_fvector3, sect_name, "item_orientation", Fvector().set(0.f, 0.f, 0.f));
 
 	shared_str bone_name;
 	m_prop_flags.set(e_fire_point, pSettings->line_exist(sect_name, "fire_bone"));
@@ -630,7 +631,31 @@ void attachable_hud_item::load(const shared_str& sect_name)
 	R_ASSERT2(visual, make_string("could not create model %s, section %s", visual_name, sect_name.c_str()));
 	m_model = smart_cast<IKinematics*>(visual);
 
-	m_attach_place_idx = pSettings->r_u16(sect_name, "attach_place_idx");
+	// Inherited from the parent HUD section in most mods. A GAMMA HUD section
+	// (wpn_g36k_rwap_hud, its parent wpn_g36c_rwap_hud setting it) once came
+	// without it and the game closed: 0 (the hands) then, with what the
+	// section holds logged, so the cause can be found.
+	if (pSettings->line_exist(sect_name, "attach_place_idx"))
+		m_attach_place_idx = pSettings->r_u16(sect_name, "attach_place_idx");
+	else
+	{
+		m_attach_place_idx = 0;
+		const CInifile::Sect& section = pSettings->r_section(sect_name);
+		string512 keys = "";
+		u32 listed = 0;
+		for (const auto& item : section.Data)
+		{
+			if (listed == 12 || xr_strlen(keys) + xr_strlen(item.first.c_str()) + 3 >= sizeof(keys))
+				break;
+			if (*keys) xr_strcat(keys, ", ");
+			xr_strcat(keys, item.first.c_str());
+			++listed;
+		}
+		Msg("! [%s] has no attach_place_idx (normally inherited from its parent HUD section); 0 is used. "
+			"It holds %u lines (item_orientation %s, zoom_hide_crosshair %s): %s...", sect_name.c_str(), u32(section.Data.size()),
+			pSettings->line_exist(sect_name, "item_orientation") ? "present" : "missing",
+			pSettings->line_exist(sect_name, "zoom_hide_crosshair") ? "present" : "missing", keys);
+	}
 	m_measures.load(sect_name, m_model);
 	m_hand_motions = m_parent->get_hand_motions(*sect_name);
 

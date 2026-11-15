@@ -31,10 +31,15 @@ public:
 	// and red-lens textures): drawn for the flat-screen camera, so VR leaves
 	// its normal elements out and draws its own lens and dot.
 	bool VrSight = false;
+	// Also a weapon's lens glass (wpn\..._lens..., not a lens cap): VR draws
+	// the scope's lens itself, and an opaque lens texture covered a sight
+	// seen through it (GAMMA's SCAR with its G33 magnifier's pso_1m2 lens
+	// in front of the holographic sight).
 	static bool IsVrSight(LPCSTR shader, LPCSTR textures)
 	{
 		return (shader && strstr(shader, "lfo_")) ||
-			(textures && (strstr(textures, "crosshair") || strstr(textures, "_lense")));
+			(textures && (strstr(textures, "crosshair") || strstr(textures, "_lense") ||
+				(strstr(textures, "wpn\\") && strstr(textures, "lens") && !strstr(textures, "cap"))));
 	}
 
 public:

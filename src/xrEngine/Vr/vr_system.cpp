@@ -417,11 +417,11 @@ void CVrSystem::UpdateBodyTracking(XrTime time)
             m_floor_valid = true;
         }
     }
-    // The tracker runs only while vr_body_tracking is on (the headset does
-    // the work, and Virtual Desktop sends it over).
-    if (!vr_body_tracking)
+    // Hiding the body suspends the tracker without changing its saved
+    // preference. Floor tracking above is independent (seated floor reach).
+    if (!vr::BodyTrackingEnabled())
     {
-        if (m_body.Created()) { m_body.Destroy(); Msg("* [VR] body tracking: off (vr_body_tracking 0)"); }
+        if (m_body.Created()) { m_body.Destroy(); Msg("* [VR] body tracking: off (vr_body 0 or vr_body_tracking 0)"); }
         // Turned on again: try at once.
         m_body.ResetAvailability();
         return;
@@ -546,14 +546,20 @@ bool CVrSystem::PrepareFrame()
         vr::PerfScope timing(vr::PerfStage::Input);
         VrInput::Get().Sync(m_session, m_frame_state.predictedDisplayTime, m_view_space);
     }
-    if (m_frame_state.shouldRender && !m_lost)
-        {
-            vr::PerfScope timing(vr::PerfStage::UiWait);
-            m_ui_ready = vr::AcquireEyeImage(m_ui, "acquire UI") && vr::WaitEyeImage(m_ui, "wait UI");
-            if (!m_ui_ready) m_lost = true;
-            else { const float clear[] = {0,0,0,0}; m_context->ClearRenderTargetView(UiTarget(), clear); }
-        }
+    // vr_perf_capture legacy 1: the UI image is waited for here, before the
+    // simulation, as before (the CPU then idles while the GPU finishes).
+    if (vr::PerfLegacy()) AcquireUi();
     return true;
+}
+bool CVrSystem::AcquireUi()
+{
+    if (!m_frame_begun || !m_frame_state.shouldRender || m_lost) return false;
+    if (m_ui_ready || m_ui.acquired) return m_ui_ready;
+    vr::PerfScope timing(vr::PerfStage::UiWait);
+    m_ui_ready = vr::AcquireEyeImage(m_ui, "acquire UI") && vr::WaitEyeImage(m_ui, "wait UI");
+    if (!m_ui_ready) m_lost = true;
+    else { const float clear[] = {0,0,0,0}; m_context->ClearRenderTargetView(UiTarget(), clear); }
+    return m_ui_ready;
 }
 ID3D11RenderTargetView* CVrSystem::UiTarget() const
 {

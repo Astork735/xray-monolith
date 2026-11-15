@@ -30,8 +30,16 @@ struct PartDef
     // Open once the value reaches open_at, closed once it is back at or
     // below closed_at; between the two each keeps its last state.
     float open_at=0.8f, closed_at=0.05f;
-    // Where a hand takes it, with the part at its minimum.
-    V3 grab{};
+    // Where a hand takes it, with the part at its minimum: within
+    // grab_radius of grab, or, with grab_line, of the line from grab_from to
+    // grab (a cover is taken anywhere along its outer part, not only at its
+    // tip).
+    // With grab_box, anywhere within grab_radius of the part's own shape
+    // (box_min..box_max, at rest) on its outer 60% from the hinge: a hand
+    // on a cover's top sits several cm above any line through it, and
+    // missed it.
+    V3 grab{}, grab_from{}, box_min{}, box_max{};
+    bool grab_line=false, grab_box=false;
     float grab_radius=0.06f, release_distance=0.06f;
     float max_speed=8.f;  // rad/s or m/s
     // Free, it falls back to its minimum from below open_at (a cover that
@@ -45,7 +53,8 @@ struct PartState
     float value=0.f;
     int hand=-1;       // the hand holding it, or -1
     float offset=0.f;  // hand's angle or travel minus the value when taken
-    float slack=0.f;   // how far the hand was from the grab point when it took it
+    float slack=0.f;   // how far the hand was from where it takes it (PartReach) when it took it
+    V3 held_at{};      // where the hand took it, in the part's own frame at rest (PartHeldPoint)
     bool open=false, closed=true;
     float lost=0.f;
 };
@@ -105,6 +114,47 @@ inline V3 PartAnchor(const PartDef& def, const PartState& state)
 {
     return PartMove(def,state.value,def.grab);
 }
+// A point moved with the part back to where it is at rest (PartMove undone).
+inline V3 PartLocal(const PartDef& def, float value, const V3& p)
+{
+    if (def.kind==PartSlider) return p-PartNormal(def.axis)*value;
+    return PartMove(def,-value,p);
+}
+// How far a hand is from where the part is taken (its grab point, the
+// nearest point of its grab line, or of its shape), with the part where it
+// is now.
+inline float PartReach(const PartDef& def, const PartState& state, const V3& hand)
+{
+    if (def.grab_box)
+    {
+        const V3 local=PartLocal(def,state.value,hand);
+        const auto clampf=[](float v, float lo, float hi) { return v<lo ? lo : (v>hi ? hi : v); };
+        const V3 inside{clampf(local.x,def.box_min.x,def.box_max.x),clampf(local.y,def.box_min.y,def.box_max.y),
+            clampf(local.z,def.box_min.z,def.box_max.z)};
+        float reach=Length(local-inside);
+        // Not near a hinge: there the hand's angle about it is too twitchy.
+        if (def.kind==PartHinge)
+        {
+            const V3 lever=def.grab-def.pivot;
+            const float length=Length(lever);
+            if (length>1e-4f)
+            {
+                const float along=Dot(local-def.pivot,lever)/length;
+                const float shortfall=0.4f*length-along;
+                if (shortfall>reach) reach=shortfall;
+            }
+        }
+        return reach;
+    }
+    const V3 end=PartAnchor(def,state);
+    if (!def.grab_line) return Length(end-hand);
+    const V3 from=PartMove(def,state.value,def.grab_from);
+    const V3 line=end-from;
+    const float length2=Dot(line,line);
+    float t=length2>1e-10f ? Dot(hand-from,line)/length2 : 1.f;
+    t=t<0.f ? 0.f : (t>1.f ? 1.f : t);
+    return Length(from+line*t-hand);
+}
 
 struct PartInput
 {
@@ -145,21 +195,29 @@ inline unsigned StepPart(const PartDef& def, PartState& state, int hand, const P
             }
             // Pulled away from where the part can be: let go. The distance
             // it was taken from counts as held, not as pulled away.
-            if (Length(PartAnchor(def,state)-in.hand)>state.slack+def.release_distance)
+            if (PartReach(def,state,in.hand)>state.slack+def.release_distance)
             { state.hand=-1; events|=PartReleased|PartSlipped; }
         }
     }
     else if (state.hand<0 && in.tracked && in.grip_edge &&
-        Length(PartAnchor(def,state)-in.hand)<=def.grab_radius)
+        PartReach(def,state,in.hand)<=def.grab_radius)
     {
         state.hand=hand;
         state.lost=0.f;
         float coordinate=PartCoordinate(def,in.hand);
         state.offset=def.kind==PartHinge ? PartWrap(coordinate-state.value) : coordinate-state.value;
-        state.slack=Length(PartAnchor(def,state)-in.hand);
+        state.slack=PartReach(def,state,in.hand);
+        state.held_at=PartLocal(def,state.value,in.hand);
         events|=PartGrabbed;
     }
     return events;
+}
+
+// Where the hand holding the part is drawn: where it took it, moving with
+// the part (its grab point for a part taken only there).
+inline V3 PartHeldPoint(const PartDef& def, const PartState& state)
+{
+    return def.grab_box || def.grab_line ? PartMove(def,state.value,state.held_at) : PartAnchor(def,state);
 }
 
 // Once per frame after the hands: a free part settles, and the open and

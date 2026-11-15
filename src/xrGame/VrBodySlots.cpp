@@ -15,6 +15,9 @@
 #include "CharacterPhysicsSupport.h"
 #include "PHMovementControl.h"
 #include "UIGameCustom.h"
+#include "ui_base.h"
+#include "script_callback_ex.h"
+#include "game_object_space.h"
 #include "ui/UIPdaWnd.h"
 #include "VrWeaponInteraction.h"
 #include "VrWeaponModel.h"
@@ -24,6 +27,8 @@
 // The active item is being put away (VrPickup.cpp).
 bool VrActiveItemLeaving(CActor& actor);
 #include "Flashlight.h"
+#include "ai_space.h"
+#include "script_engine.h"
 #include "../xrEngine/Vr/vr_gameplay.h"
 #include "../xrEngine/vis_common.h"
 #include "../xrEngine/XR_IOConsole.h"
@@ -54,21 +59,42 @@ PIItem PocketItem(CActor& actor, int index)
     const char* section=ACTOR_DEFS::g_quick_use_slots[index];
     return section[0] ? actor.inventory().GetAny(section) : nullptr;
 }
-// The same, looked up once per frame for the update (every slot is checked
-// for both hands each frame). Only for the update: an item used there can
-// be destroyed before the frame is drawn, so drawing looks it up afresh.
+// The four pockets' items, looked up once a frame: asked for every slot
+// point, hover, ring and drawn pocket, each lookup walked the whole belt and
+// backpack (hundreds of items in GAMMA) comparing names. Kept as IDs, not
+// pointers, and found again on each use: a quick-use script callback may
+// consume an item meanwhile, and one no longer the actor's is no pocket's.
+struct PocketCache
+{
+    u32 frame=u32(-1);
+    const CActor* owner=nullptr;
+    u16 id[4]{u16(-1),u16(-1),u16(-1),u16(-1)};
+} g_pockets;
+void RefreshPockets(CActor& actor)
+{
+    if (g_pockets.frame==Device.dwFrame && g_pockets.owner==&actor) return;
+    g_pockets.frame=Device.dwFrame;
+    g_pockets.owner=&actor;
+    for (int i=0; i<4; ++i)
+    {
+        PIItem item=PocketItem(actor,i);
+        g_pockets.id[i]=item ? item->object().ID() : u16(-1);
+    }
+}
+// For looking at and drawing: this frame's pocket item. Using one (eating,
+// drinking) still looks it up afresh (PocketItem).
 PIItem PocketItemThisFrame(CActor& actor, int index)
 {
-    static u32 frame=u32(-1);
-    static const CActor* owner=nullptr;
-    static PIItem items[4];
-    if (frame!=Device.dwFrame || owner!=&actor)
-    {
-        frame=Device.dwFrame;
-        owner=&actor;
-        for (int i=0; i<4; ++i) items[i]=PocketItem(actor,i);
-    }
-    return items[index];
+    if (index<0 || index>3) return nullptr;
+    RefreshPockets(actor);
+    const u16 id=g_pockets.id[index];
+    CObject* object=id!=u16(-1) ? Level().Objects.net_Find(id) : nullptr;
+    if (!object || object->getDestroy() || object->H_Parent()!=&actor) return nullptr;
+    return smart_cast<CInventoryItem*>(object);
+}
+bool PocketAvailableThisFrame(CActor& actor, int index)
+{
+    return PocketItemThisFrame(actor,index)!=nullptr;
 }
 // The hand is free: not holding the active weapon, whatever implements it
 // (an unprofiled weapon or a launcher in its native mode is in a hand too),
@@ -76,7 +102,7 @@ PIItem PocketItemThisFrame(CActor& actor, int index)
 // go at the holster) holds no hand.
 bool HandFree(CActor& actor, int hand)
 {
-    auto* weapon=smart_cast<CWeapon*>(actor.inventory().ActiveItem());
+    auto* weapon=VrHeldWeapon(actor);
     if (!weapon || VrActiveItemLeaving(actor)) return true;
     return hand!=weapon->VrWeaponHand() && !(weapon->VrMode() && weapon->VrLeftHandBusy());
 }
@@ -109,7 +135,7 @@ bool Available(CActor& actor, int kind, int hand)
     }
     if (vr::IsPocket(kind))
         return !actor.inventory_disabled() && hand!=VrMissileHand(actor) &&
-            PocketItemThisFrame(actor,kind-vr::BodyPocket1)!=nullptr;
+            PocketAvailableThisFrame(actor,kind-vr::BodyPocket1);
     if (Draws(kind))
     {
         // Drawing swaps the active item; a weapon held in the hands is
@@ -144,7 +170,6 @@ bool ThrowVelocity(const Fvector& peak, CMissile* missile, Fvector& velocity, fl
 // A model drawn this frame at pose, its bones posed first.
 void DrawModel(IRenderVisual* visual, Fmatrix pose)
 {
-    if (IKinematics* skeleton=visual->dcast_PKinematics()) skeleton->CalculateBones(TRUE);
     ::Render->set_Transform(&pose);
     ::Render->add_Visual(visual);
 }
@@ -158,22 +183,6 @@ void DrawModelAt(IRenderVisual* visual, Fmatrix pose, const Fvector& point)
     ::Render->set_Transform(&pose);
     ::Render->add_Visual(visual);
 }
-// The same, scaled by `scale`, resting against the body: the side toward
-// it at `rest`, its bulk out along `out` (unit), its box centred there.
-void DrawModelResting(IRenderVisual* visual, Fmatrix pose, float scale, const Fvector& rest, const Fvector& out)
-{
-    if (IKinematics* skeleton=visual->dcast_PKinematics()) skeleton->CalculateBones(TRUE);
-    pose.i.mul(scale); pose.j.mul(scale); pose.k.mul(scale);
-    const Fbox& box=visual->getVisData().box;
-    Fvector size; box.getsize(size);
-    const float depth=0.5f*(_abs(pose.i.dotproduct(out))*size.x+_abs(pose.j.dotproduct(out))*size.y+
-        _abs(pose.k.dotproduct(out))*size.z);
-    Fvector centre; box.getcenter(centre); pose.transform_dir(centre);
-    Fvector at; at.mad(rest,out,depth);
-    pose.c.sub(at,centre);
-    ::Render->set_Transform(&pose);
-    ::Render->add_Visual(visual);
-}
 // The scale that fits a model's longest side within `size` metres (never
 // enlarged).
 float FitScale(IRenderVisual* visual, float size)
@@ -182,17 +191,38 @@ float FitScale(IRenderVisual* visual, float size)
     const float longest=_max(extent.x,_max(extent.y,extent.z));
     return longest>size && longest>EPS_L ? size/longest : 1.f;
 }
-void PressAction(CActor& actor, EGameActions action)
+// As a key going down or up, so script handlers and UI see what a desktop
+// player does.
+void ActionKey(CActor& actor, EGameActions action, bool down)
 {
-    // As a key press, so script handlers and UI see what a desktop player does.
     if (const int dik=get_action_dik(action))
     {
-        Level().IR_OnKeyboardPress(dik);
-        Level().IR_OnKeyboardRelease(dik);
+        if (down) Level().IR_OnKeyboardPress(dik);
+        else Level().IR_OnKeyboardRelease(dik);
         return;
     }
-    actor.IR_OnKeyboardPress(action);
-    actor.IR_OnKeyboardRelease(action);
+    if (down) actor.IR_OnKeyboardPress(action);
+    else actor.IR_OnKeyboardRelease(action);
+}
+void PressAction(CActor& actor, EGameActions action)
+{
+    ActionKey(actor,action,true);
+    ActionKey(actor,action,false);
+}
+}
+
+namespace
+{
+bool CarriedBodyPose(CActor& actor, int kind, IRenderVisual*& visual, Fmatrix& pose);
+float CarriedForwardShift(CActor& actor, int kind)
+{
+    return kind==vr::BodyDetector &&
+        smart_cast<CFlashlight*>(actor.inventory().ItemFromSlot(DETECTOR_SLOT)) ? 0.04f : 0.f;
+}
+float CarriedRightShift(CActor& actor, int kind)
+{
+    return kind==vr::BodyDetector &&
+        smart_cast<CFlashlight*>(actor.inventory().ItemFromSlot(DETECTOR_SLOT)) ? 0.03f : 0.f;
 }
 }
 
@@ -227,14 +257,14 @@ Fvector VrOnBodyPlace(CActor& actor, const Fmatrix& pelvis, float angle, float h
 
 // With the body shown: where a place's item rests on it. The point on the
 // body's axis at the place's height, the direction out from the body there
-// (level) and that place; the item drawn there (DrawModelResting) is
+// (level) and that place; the item drawn there (RestingBodyPose) is
 // pushed out until its own footprint clears the outfit (the reach point,
 // VrOnBodyPlace, is further out). False without the body or for a place
 // not on it.
 struct VrBodyRest
 {
     Fvector axis, out;
-    float x, z, height;
+    float x, z, height, inset;
 };
 static bool VrOnBodyRest(CActor& actor, int kind, VrBodyRest& rest)
 {
@@ -243,6 +273,18 @@ static bool VrOnBodyRest(CActor& actor, int kind, VrBodyRest& rest)
     if (!vr::BodyVisible() || !actor.m_legs_controller.vr_body_anchor(pelvis) ||
         !vr::BodySlotOnBody(kind,vr::LeftHanded(),place)) return false;
     rest.x=_sin(place.angle); rest.z=_cos(place.angle); rest.height=place.height;
+    rest.inset=vr::BodySlotInset(kind);
+    const float forward=CarriedForwardShift(actor,kind);
+    const float right=CarriedRightShift(actor,kind);
+    if (forward!=0.f || right!=0.f)
+    {
+        const float surface=actor.m_legs_controller.vr_body_surface(place.height,rest.x,rest.z);
+        const float radius=(surface>0.f ? surface : 0.15f)+vr::body_slot_margin;
+        // Nominal 4 cm forward, with the existing 3 cm rightward offset.
+        // Re-fit against the outfit instead of penetrating it.
+        const float angle=atan2f(rest.x*radius+right,rest.z*radius+forward);
+        rest.x=_sin(angle); rest.z=_cos(angle);
+    }
     rest.out.set(0,0,0).mad(pelvis.i,rest.x).mad(pelvis.k,rest.z);
     rest.out.y=0.f;
     if (rest.out.square_magnitude()<EPS_S) return false;
@@ -255,7 +297,7 @@ static bool VrOnBodyRest(CActor& actor, int kind, VrBodyRest& rest)
 // centred on the place's height and direction, its side toward the body
 // 1 cm clear of the outfit within the box's own width and height (a flat
 // PDA lies on the chest, not out at the width of the flanks beside it).
-static void DrawModelResting(CActor& actor, IRenderVisual* visual, Fmatrix pose, float scale, const VrBodyRest& rest)
+static void RestingBodyPose(CActor& actor, IRenderVisual* visual, Fmatrix& pose, float scale, const VrBodyRest& rest)
 {
     const Fvector& out=rest.out;
     Fvector up; up.set(0.f,1.f,0.f);
@@ -270,8 +312,11 @@ static void DrawModelResting(CActor& actor, IRenderVisual* visual, Fmatrix pose,
     const float tall=half(up), wide=half(across);
     const float contact=actor.m_legs_controller.vr_body_contact(rest.height-tall,rest.height+tall,
         rest.x,rest.z,wide);
-    Fvector at; at.mad(rest.axis,out,(contact>0.f ? contact : 0.15f)+0.01f);
-    DrawModelResting(visual,pose,1.f,at,out);
+    Fvector at; at.mad(rest.axis,out,(contact>0.f ? contact : 0.15f)+0.01f-rest.inset);
+    const float depth=half(out);
+    at.mad(out,depth);
+    Fvector centre; visual->getVisData().box.getcenter(centre);
+    vr::CenterBodyModel(pose,centre,at);
 }
 // A level frame facing `out`: i across, j up, k out.
 static Fmatrix OutwardFrame(const Fvector& out)
@@ -282,7 +327,7 @@ static Fmatrix OutwardFrame(const Fvector& out)
     return frame;
 }
 
-bool VrBodySlotPoint(CActor& actor, int kind, Fvector& point)
+static bool BodySlotAnchor(CActor& actor, int kind, Fvector& point)
 {
     // With the body shown (vr_body), the places hang from its pelvis and face
     // as its torso does: crouching lowers them, leaning or looking down
@@ -295,6 +340,10 @@ bool VrBodySlotPoint(CActor& actor, int kind, Fvector& point)
         if (vr::BodySlotOnBody(kind,vr::LeftHanded(),place))
         {
             point=VrOnBodyPlace(actor,pelvis,place.angle,place.height);
+            const float inset=vr::BodySlotInset(kind);
+            point.mad(pelvis.i,-_sin(place.angle)*inset).mad(pelvis.k,-_cos(place.angle)*inset);
+            point.mad(pelvis.i,CarriedRightShift(actor,kind));
+            point.mad(pelvis.k,CarriedForwardShift(actor,kind));
             return true;
         }
         const vr::V3 local=vr::BodySlotLocal(kind,vr::HipHeight(),vr::HipWidth(),vr::LeftHanded());
@@ -307,14 +356,29 @@ bool VrBodySlotPoint(CActor& actor, int kind, Fvector& point)
     if (!vr::HeadPosition(head)) { head=actor.Position(); head.y+=1.67f; }
     const Fvector forward=VrTorsoFrame(actor).k;
     vr::V3 local=vr::BodySlotLocal(kind,vr::HipHeight(),vr::HipWidth(),vr::LeftHanded());
+    local.x+=CarriedRightShift(actor,kind);
+    local.z+=CarriedForwardShift(actor,kind);
     // The places on the chest, over the shoulder and in the pockets spread
     // with the player's shoulders (measured by body tracking, or
     // vr_shoulder_width); the belt's follow vr_hip_width.
-    if (vr::IsPocket(kind) || kind==vr::BodyBinoculars || kind==vr::BodyPda || kind==vr::BodyInventory)
+    if (vr::IsPocket(kind) || kind==vr::BodyBinoculars || kind==vr::BodyInventory)
         local.x*=vr::ShoulderWidthScale();
     const vr::V3 world=vr::BodyToWorld({head.x,head.y,head.z},forward.x,forward.z,local);
     point.set(world.x,world.y,world.z);
     return true;
+}
+
+bool VrBodySlotPoint(CActor& actor, int kind, Fvector& point)
+{
+    IRenderVisual* visual=nullptr;
+    Fmatrix pose;
+    if (CarriedBodyPose(actor,kind,visual,pose))
+    {
+        Fvector centre; visual->getVisData().box.getcenter(centre);
+        pose.transform_tiny(point,centre);
+        return true;
+    }
+    return BodySlotAnchor(actor,kind,point);
 }
 
 int VrBodySlotCandidate(CActor& actor, int hand, const Fvector& position, float& distance)
@@ -428,7 +492,7 @@ void VrPocketUpdate(CActor& actor, const bool* tracked, const Fmatrix* hands, co
         int& held=pickup.pocket_held[h];
         if (held<0) continue;
         // Opening the hand puts the item back; so does losing it.
-        PIItem item=PocketItemThisFrame(actor,held);
+        PIItem item=PocketItem(actor,held);
         if (!tracked[h] || !grip[h] || !item || actor.inventory_disabled() || !HandFree(actor,h))
         {
             held=-1;
@@ -441,13 +505,13 @@ void VrPocketUpdate(CActor& actor, const bool* tracked, const Fmatrix* hands, co
         if (head_valid)
             at_mouth=vr::BodyDistance(mouth,{hands[h].c.x,hands[h].c.y,hands[h].c.z})<=vr::mouth_reach;
         u32& since=pickup.pocket_mouth_since[h];
-        if (!at_mouth) since=0;
-        else if (!since) since=Device.dwTimeGlobal|1;
-        if (!pulled && !(since && Device.dwTimeGlobal-since>=vr::mouth_dwell_ms)) continue;
+        const bool dwelled=vr::MouthDwell(Device.dwTimeGlobal,at_mouth,since);
+        if (!pulled && !dwelled) continue;
         // Used as the quick-use key would, so scripts can play their
         // animation, refuse it, or count it.
         Msg("* [VR body] quick slot %d: using %s",held+1,item->object().cNameSect().c_str());
         PressAction(actor,EGameActions(kQUICK_USE_1+held));
+        g_pockets.frame=u32(-1);
         vr::HandHaptic(h,0.3f);
         held=-1;
     }
@@ -469,6 +533,10 @@ namespace
 // grenade_pin_bones: a stock grenade's "eka", its ring "jopa" under it).
 struct GrenadeModels
 {
+    // The HUD section they were made for, by its interned name (the system
+    // config holds it for the session): asked every frame and per eye, the
+    // visual was read from the config each time.
+    const void* section=nullptr;
     shared_str visual;
     IRenderVisual* body=nullptr;
     IRenderVisual* pin=nullptr;
@@ -487,6 +555,7 @@ void ReleaseGrenadeModels()
     if (g_grenade.pin) ::Render->model_Delete(g_grenade.pin);
     g_grenade.body=g_grenade.pin=nullptr;
     g_grenade.visual=nullptr;
+    g_grenade.section=nullptr;
     g_grenade.pin_bone=nullptr;
     g_grenade.body_poses.clear(); g_grenade.pin_poses.clear();
     g_grenade.body_cache=vr::WeaponPoseCache<xr_vector<Fmatrix>>{};
@@ -499,6 +568,8 @@ void ReleaseGrenadeModels()
 GrenadeModels* GrenadeCopies(CMissile& missile)
 {
     const shared_str& section=missile.HudSection();
+    if (section.size() && g_grenade.section==section._get() && g_grenade.visual.size())
+        return g_grenade.failed ? nullptr : &g_grenade;
     if (!section.size() || !pSettings->line_exist(section,"item_visual")) return nullptr;
     const shared_str visual=pSettings->r_string(section,"item_visual");
     if (g_grenade.visual!=visual)
@@ -529,6 +600,7 @@ GrenadeModels* GrenadeCopies(CMissile& missile)
                 visual.c_str());
         }
     }
+    g_grenade.section=section._get();
     return g_grenade.failed ? nullptr : &g_grenade;
 }
 
@@ -737,7 +809,16 @@ void VrMissileUpdate(CActor& actor, const bool* tracked, const Fmatrix* hands, c
             if (ThrowVelocity(pickup.throw_peak[b],smart_cast<CMissile*>(bolt),velocity,speed))
             {
                 velocity.add(body);
-                VrThrowHandBolt(actor,*bolt,hands[b],velocity,b);
+                Fmatrix release=hands[b];
+                if (auto* object=smart_cast<CPhysicsShellHolder*>(bolt))
+                {
+                    if (!VrHeldItemContactPose(actor,b,*object,release) && VrHeldItemPose(b,release) && object->Visual())
+                    {
+                        Fvector centre; release.transform_dir(centre,object->Visual()->getVisData().sphere.P);
+                        release.c.sub(centre);
+                    }
+                }
+                VrThrowHandBolt(actor,*bolt,release,velocity,b);
                 Msg("* [VR body] bolt thrown from the hand at %.1f m/s (hand %.1f m/s)",velocity.magnitude(),speed);
             }
             else vr::HandHaptic(b,0.1f);
@@ -856,7 +937,7 @@ bool VrHandHolding(CActor& actor, int hand)
     // or not) and the active weapon's hand: the knife, binoculars or a gun.
     // Guns hid it from their own render; the knife no longer goes through
     // that path.
-    auto* weapon=smart_cast<CWeapon*>(actor.inventory().ActiveItem());
+    auto* weapon=VrHeldWeapon(actor);
     return VrHandHoldsItem(actor,hand) || hand==actor.m_vr_pickup.device_hand ||
         (weapon && weapon->VrWeaponHand()==hand);
 }
@@ -874,6 +955,9 @@ bool VrHandAtHead(const Fvector& position)
 namespace
 {
 bool head_trigger_down[2]{}, head_button_down[2]{};
+// The night-vision key is held while the button is (GAMMA's NVGs turn on
+// only after it is held half a second; a tap adjusts their brightness).
+bool head_night_vision_held[2]{};
 // The lower face button (X or A) held 1 s at the head: quick save.
 bool head_save_down[2]{}, head_save_done[2]{true,true}, head_at[2]{};
 u32 head_save_since[2]{};
@@ -926,10 +1010,17 @@ void VrHeadGestureUpdate(CActor& actor, const bool* tracked, const Fmatrix* hand
             PressAction(actor,kTORCH);
             vr::HandHaptic(h,0.12f);
         }
-        if (button && !head_button_down[h])
+        if (button && !head_button_down[h] && !head_night_vision_held[h])
         {
-            PressAction(actor,kNIGHT_VISION);
+            ActionKey(actor,kNIGHT_VISION,true);
+            head_night_vision_held[h]=true;
             vr::HandHaptic(h,0.12f);
+        }
+        // Released with the button, or when the hand leaves the helmet.
+        if (!button && head_night_vision_held[h])
+        {
+            ActionKey(actor,kNIGHT_VISION,false);
+            head_night_vision_held[h]=false;
         }
         // X or A: a tick when pressed, a pulse and the save after 1 s.
         const bool save=at && vr::HandButton(h);
@@ -1023,7 +1114,7 @@ int VrDetectorHand(CActor& actor)
     // The hand that took it from the belt, else the hand without the weapon
     // (any weapon in a hand: an unprofiled one was not counted, and the
     // detector was shown in its hand).
-    auto* weapon=smart_cast<CWeapon*>(actor.inventory().ActiveItem());
+    auto* weapon=VrHeldWeapon(actor);
     const int weapon_hand=weapon && !VrActiveItemLeaving(actor) ? weapon->VrWeaponHand() : -1;
     const int taken=actor.m_vr_pickup.device_hand;
     if (taken>=0 && taken!=weapon_hand) return taken;
@@ -1388,6 +1479,18 @@ bool HandHoldPose(int hand, const Fmatrix& hold, IRenderVisual* visual, bool bla
 }
 }
 
+bool VrHandsOnlyItem(CInventoryItem* item)
+{
+    if (!item || item->CurrSlot()==BINOCULAR_SLOT) return false;
+    auto* binoculars=smart_cast<CWeaponBinoculars*>(item);
+    return binoculars && !binoculars->VrSupported();
+}
+CWeapon* VrHeldWeapon(CActor& actor)
+{
+    PIItem active=actor.inventory().ActiveItem();
+    return VrHandsOnlyItem(active) ? nullptr : smart_cast<CWeapon*>(active);
+}
+
 namespace
 {
 // The active knife or binoculars, held in a hand from the belt as the
@@ -1396,6 +1499,7 @@ namespace
 CWeapon* BeltItemInHand(CActor& actor, bool* blade=nullptr)
 {
     PIItem active=actor.inventory().ActiveItem();
+    if (VrHandsOnlyItem(active)) active=nullptr;
     auto* knife=smart_cast<CWeaponKnife*>(active);
     CWeapon* item=knife ? static_cast<CWeapon*>(knife) : smart_cast<CWeaponBinoculars*>(active);
     if (blade) *blade=knife!=nullptr;
@@ -1620,11 +1724,37 @@ void RenderVrDeviceUI(CActor& actor)
     // model from its transform, which is the hand's pose (VrUpdateHudItems).
     auto* device=smart_cast<CCustomDevice*>(actor.inventory().ItemFromSlot(DETECTOR_SLOT));
     Fmatrix pose;
-    if (!g_vr_owns_present || !device || !device->render_item_3d_ui_query() || !VrDevicePose(actor,pose)) return;
-    attachable_hud_item* hud=device->HudItemData();
+    if (!g_vr_owns_present || !device) return;
+    const bool working=device->render_item_3d_ui_query();
+    const bool posed=working && VrDevicePose(actor,pose);
+    attachable_hud_item* hud=posed ? device->HudItemData() : nullptr;
+    // Why a device's screen is or is not drawn, once per change (a script
+    // screen such as GAMMA's RF receiver's: custom_ui_func).
+    static shared_str logged_section;
+    static int logged_state=-1;
+    const int state=(working ? 1 : 0)|(posed ? 2 : 0)|(hud ? 4 : 0)|(device->VrHasScriptUI() ? 8 : 0);
+    if (state!=logged_state || logged_section!=device->cNameSect())
+    {
+        logged_state=state; logged_section=device->cNameSect();
+        LPCSTR funct=device->VrScriptUIFunct();
+        Msg("* [VR body] %s screen: %s; switched on %d, posed in the hand %d, attached to the HUD %d, script screen %s",
+            device->cNameSect().c_str(),(working && posed && hud) ? "drawn" : "not drawn",int(working),int(posed),
+            int(hud!=nullptr),funct ? (device->VrHasScriptUI() ? funct : "not made yet") : "none");
+    }
+    if (!hud) return;
     const Fmatrix current=hud->m_item_transform;
     hud->m_item_transform=pose;
+    // As the game's own item screens are drawn (player_hud::render_item_ui):
+    // its controls in the world matrix set for them, not on the screen, and
+    // seen from either side. A script screen (GAMMA's RF receiver) draws its
+    // controls in the current point type: left on screen space, it was
+    // drawn flat over the view instead of on the device.
+    const IUIRender::ePointType point_type=UI().m_currentPointType;
+    UI().m_currentPointType=IUIRender::pttLIT;
+    UIRender->CacheSetCullMode(IUIRender::cmNONE);
     device->render_item_3d_ui();
+    UIRender->CacheSetCullMode(IUIRender::cmCCW);
+    UI().m_currentPointType=point_type;
     hud->m_item_transform=current;
 }
 
@@ -1723,11 +1853,22 @@ void VrBinocularsUpdate(CActor& actor)
     const float zoom=binoculars->CurrentZoomFactor()*0.75f;
     if (zoom<=0.f) return;
     const float magnification=std::max(g_fov/zoom*vr::ScopeZoomScale(),1.f);
+    // Its own reticle: the flat-screen binocular texture (scopes.xml).
     Frect part;
     const shared_str reticle=binoculars->VrScopeReticle(&part);
-    const float rect[4]={part.x1,part.y1,part.x2,part.y2};
-    vr::SetScopeView(head,binocular_apparent/magnification,binocular_apparent,
-        reticle.size() ? reticle.c_str() : nullptr,part.width()>0.f ? rect : nullptr);
+    vr::ScopeOptics optics;
+    if (reticle.size())
+    {
+        optics.reticle=reticle.c_str();
+        optics.source=vr::ReticleSource::Flat;
+        optics.part=part.width()>0.f && part.height()>0.f;
+        optics.rect[0]=part.x1; optics.rect[1]=part.y1; optics.rect[2]=part.x2; optics.rect[3]=part.y2;
+    }
+    // At its own angle: the texture spans the flat-screen zoomed field.
+    optics.reticle_crop=vr::ReticleCrop(binocular_apparent/magnification,zoom);
+    // Held to the eyes: the picture fills the eyepieces (a screen).
+    optics.screen=true;
+    vr::SetScopeView(head,binocular_apparent/magnification,binocular_apparent,&optics);
 }
 
 void RenderVrBinoculars(CActor& actor)
@@ -1741,15 +1882,26 @@ void RenderVrBinoculars(CActor& actor)
 
 namespace
 {
+// A key event for the scripts only (level_input's on_key_hold and
+// on_key_release, as the engine sends them): no game action is bound or
+// worked, so a held Alt or a mouse button reaches nothing else.
+// A key's event to the scripts as the game sends it (CLevel::IR_OnKeyboard*):
+// the actor's key callback, which bind_stalker passes on as on_key_hold and
+// on_key_release. level_input has no such functions (only on_key_press):
+// sent there, the RF receiver never heard a press.
+void ScriptKey(CActor& actor, GameObject::ECallbackType type, int dik)
+{
+    actor.callback(type)(dik);
+}
 // A device its script tunes with the mouse buttons ([vr_derivation]
 // mouse_tuned_devices; GAMMA's RF receiver: left button up, right down,
-// Shift ten at a time, with nothing else in the hands): the trigger tunes
-// up and the upper face button down, a step a press; held half a second,
-// ten at a time every 0.15 s. Sent as those keys' releases, which is what
-// its script reads.
+// Shift ten at a time, Alt fifty, with nothing else in the hands): the
+// trigger tunes up and the upper face button down, a step a press; held
+// half a second, ten at a time every 0.15 s; held two seconds, fifty at a
+// time every 0.3 s. Sent to its script as those keys' events.
 void TuneDevice(CActor& actor, CCustomDevice& device, int hand, bool up, bool down, bool up_was, bool down_was)
 {
-    static u32 next_step=0;
+    static u32 next_step=0, held_since=0;
     static bool told=false;
     if (!vrwi::NameHasAny(device.cNameSect().c_str(),vrwi::VrNames().mouse_tuned_devices)) return;
     const bool pressed=(up && !up_was) || (down && !down_was);
@@ -1763,21 +1915,26 @@ void TuneDevice(CActor& actor, CCustomDevice& device, int hand, bool up, bool do
         told=told || pressed;
         return;
     }
-    const auto step=[&](bool upward, bool ten)
+    const auto step=[&](bool upward, int size)
     {
-        if (ten) Level().IR_OnKeyboardHold(DIK_LSHIFT);
-        Level().IR_OnKeyboardRelease(upward ? MOUSE_1 : MOUSE_2);
-        vr::HandHaptic(hand,0.04f);
+        if (size==10) ScriptKey(actor,GameObject::eKeyHold,DIK_LSHIFT);
+        else if (size==50) ScriptKey(actor,GameObject::eKeyHold,DIK_LMENU);
+        ScriptKey(actor,GameObject::eKeyRelease,upward ? MOUSE_1 : MOUSE_2);
+        if (vr::ContactDebug()>0)
+            Msg("* [VR body] %s: tuned %s %d",device.cNameSect().c_str(),upward ? "up" : "down",size);
+        vr::HandHaptic(hand,size==50 ? 0.08f : 0.04f);
     };
     if (pressed)
     {
-        step(up && !up_was,false);
+        step(up && !up_was,1);
+        held_since=Device.dwTimeGlobal;
         next_step=Device.dwTimeGlobal+500;
     }
     else if (int(Device.dwTimeGlobal-next_step)>=0)
     {
-        step(up,true);
-        next_step=Device.dwTimeGlobal+150;
+        const bool fifty=Device.dwTimeGlobal-held_since>=2000;
+        step(up,fifty ? 50 : 10);
+        next_step=Device.dwTimeGlobal+(fifty ? 300 : 150);
     }
 }
 }
@@ -1790,30 +1947,40 @@ void VrHandItemsUpdate(CActor& actor, const bool* tracked, const bool* grip)
     // is deferred: until it is the active item it is still on its way, and
     // is held all the same. Dropping the hold then (the active item was not
     // it yet in the frame it was taken) left it out with nothing to put it
-    // back: the slot became a toggle.
-    if (pickup.slot_hold_hand>=0)
+    // back: the slot became a toggle. An inventory/key/save-drawn knife
+    // joins this path once its holding hand grips it.
+    PIItem next=actor.inventory().ItemFromSlot(actor.inventory().GetNextActiveSlot());
+    const u16 active_id=active ? active->object().ID() : u16(-1);
+    const u16 queued_id=next ? next->object().ID() : u16(-1);
+    // An old belt item's claim must not influence the new draw's hand.
+    if (pickup.slot_hold_hand>=0 && pickup.slot_hold_id!=active_id && pickup.slot_hold_id!=queued_id)
+        pickup.slot_hold_hand=-1;
+    auto* active_knife=smart_cast<CWeaponKnife*>(active);
+    const u16 knife_id=active_knife && !active_knife->VrSupported() ? active_knife->ID() : u16(-1);
+    // Interact normally selects a key/inventory draw's hand later in the
+    // frame. Resolve it first: adopting the grip before that made the knife
+    // itself look like another item occupying the preferred hand.
+    if (knife_id!=u16(-1))
+        if (auto* interaction=active_knife->VrInteraction()) interaction->ResolveDrawHand(actor);
+    if (vr::UpdateBeltGrip(pickup.slot_hold_hand,pickup.slot_hold_id,
+        active_id,queued_id,
+        knife_id,active_knife ? active_knife->VrWeaponHand() : -1,tracked,grip))
     {
         const int h=pickup.slot_hold_hand;
         const bool held=active && active->object().ID()==pickup.slot_hold_id;
-        PIItem next=actor.inventory().ItemFromSlot(actor.inventory().GetNextActiveSlot());
-        const bool coming=!held && next && next->object().ID()==pickup.slot_hold_id;
-        if (!held && !coming) pickup.slot_hold_hand=-1;
-        else if (tracked[h] && !grip[h])
+        // Binoculars let go away from their place on the chest are
+        // dropped with the hand's motion; at the chest, and always for
+        // the knife, they go back.
+        auto* binoculars=held ? smart_cast<CWeaponBinoculars*>(active) : nullptr;
+        Fvector home; float range=0.f; Fmatrix hand;
+        const bool at_slot=VrBodySlotHolster(actor,BINOCULAR_SLOT,home,range) &&
+            vr::HandTransform(h,false,hand) && hand.c.distance_to(home)<=range;
+        pickup.slot_hold_hand=-1;
+        if (binoculars && !at_slot) VrReleaseHeldWeapon(actor,*binoculars);
+        else
         {
-            // Binoculars let go away from their place on the chest are
-            // dropped with the hand's motion; at the chest, and always for
-            // the knife, they go back.
-            auto* binoculars=held ? smart_cast<CWeaponBinoculars*>(active) : nullptr;
-            Fvector home; float range=0.f; Fmatrix hand;
-            const bool at_slot=VrBodySlotHolster(actor,BINOCULAR_SLOT,home,range) &&
-                vr::HandTransform(h,false,hand) && hand.c.distance_to(home)<=range;
-            pickup.slot_hold_hand=-1;
-            if (binoculars && !at_slot) VrReleaseHeldWeapon(actor,*binoculars);
-            else
-            {
-                actor.inventory().Activate(NO_ACTIVE_SLOT,true);
-                vr::HandHaptic(h,0.15f);
-            }
+            actor.inventory().Activate(NO_ACTIVE_SLOT,true);
+            vr::HandHaptic(h,0.15f);
         }
     }
     // Binoculars made active by the inventory, a key or a script, not taken
@@ -1823,7 +1990,7 @@ void VrHandItemsUpdate(CActor& actor, const bool* tracked, const bool* grip)
     // Not when already on its way out or to another item, nor without body
     // slots: no chest to take them from, they stay out as the game drew them.
     if (pickup.slot_hold_hand<0 && vr::BodySlots())
-        if (auto* binoculars=smart_cast<CWeaponBinoculars*>(active))
+        if (auto* binoculars=VrHandsOnlyItem(active) ? nullptr : smart_cast<CWeaponBinoculars*>(active))
             if (!binoculars->VrSupported() && actor.inventory().GetNextActiveSlot()==binoculars->CurrSlot())
             {
                 actor.inventory().Activate(NO_ACTIVE_SLOT,true);
@@ -1831,8 +1998,11 @@ void VrHandItemsUpdate(CActor& actor, const bool* tracked, const bool* grip)
             }
     // A knife or binoculars without a VR profile: their unseen first-person
     // show and hide are not waited on either.
-    for (u16 slot:{KNIFE_SLOT,BINOCULAR_SLOT})
-        if (auto* weapon=smart_cast<CWeapon*>(actor.inventory().ItemFromSlot(slot)))
+    // Nor an animation-only item's (VrHandsOnlyItem): a draw replacing it
+    // waited on its unseen hide.
+    const u16 hands_only=VrHandsOnlyItem(active) ? active->CurrSlot() : u16(NO_ACTIVE_SLOT);
+    for (u16 slot:{u16(KNIFE_SLOT),u16(BINOCULAR_SLOT),hands_only})
+        if (auto* weapon=slot!=NO_ACTIVE_SLOT ? smart_cast<CWeapon*>(actor.inventory().ItemFromSlot(slot)) : nullptr)
         {
             const u32 state=weapon->GetState();
             if (g_vr_owns_present && !weapon->VrSupported() && (state==CHUDState::eShowing ||
@@ -1959,23 +2129,11 @@ void VrHandItemsUpdate(CActor& actor, const bool* tracked, const bool* grip)
 
 namespace
 {
-// The PDA carried flat on the chest, leaning back 20 degrees so its face
+// The PDA carried on the centre belt, tilted so its face
 // tilts up toward the eyes. Which model axis is its face is not known, so
 // the thinnest one faces out and the longest runs up.
-void RenderVrChestPda(CActor& actor, const Fmatrix& body)
+Fmatrix BeltPdaFrame(IRenderVisual* visual, const Fmatrix& frame)
 {
-    PIItem pda=actor.inventory().ItemFromSlot(PDA_SLOT);
-    if (!pda || actor.inventory().ActiveItem()==pda) return;
-    IRenderVisual* visual=pda->object().Visual();
-    Fvector point;
-    if (!visual || !VrBodySlotPoint(actor,vr::BodyPda,point)) return;
-    // With the body shown, flat against its chest where it is, facing out
-    // from it there.
-    VrBodyRest rest;
-    const bool resting=VrOnBodyRest(actor,vr::BodyPda,rest);
-    const Fmatrix frame=resting ? OutwardFrame(rest.out) : body;
-    // Nearly flat on the chest: a steeper lean keeps the top on it and
-    // swings the bottom edge out.
     const float lean=deg2rad(8.f);
     Fvector out, up;
     out.set(frame.k).mul(_cos(lean)).mad(frame.j,_sin(lean));
@@ -1997,12 +2155,15 @@ void RenderVrChestPda(CActor& actor, const Fmatrix& body)
     if (check.dotproduct(axes[0])<0.f) axes[3-thin-longest].invert();
     Fmatrix pose; pose.identity();
     pose.i=axes[0]; pose.j=axes[1]; pose.k=axes[2];
-    if (resting) { DrawModelResting(actor,visual,pose,1.f,rest); return; }
-    // Its back against the chest.
-    Fvector centre; box.getcenter(centre);
-    pose.transform_dir(centre);
-    pose.c.sub(point,centre).mad(out,0.5f*extent[thin]);
-    DrawModel(visual,pose);
+    return pose;
+}
+void RenderVrBeltPda(CActor& actor)
+{
+    PIItem pda=actor.inventory().ItemFromSlot(PDA_SLOT);
+    if (!pda || actor.inventory().ActiveItem()==pda) return;
+    IRenderVisual* visual=nullptr;
+    Fmatrix pose;
+    if (CarriedBodyPose(actor,vr::BodyPda,visual,pose)) DrawModel(visual,pose);
 }
 }
 
@@ -2011,7 +2172,7 @@ namespace
 // Bolts ride the belt in a pouch, shown while there are any, whether or not
 // one is in a hand. The model is [vr_bolt_pouch] visual in the system
 // config, scaled so its longest side is `size` metres.
-bool RenderVrBoltPouch(CActor& actor, const Fmatrix& body)
+IRenderVisual* BoltPouchVisual(CActor& actor)
 {
     auto& pickup=actor.m_vr_pickup;
     if (!pickup.bolt_pouch && !pickup.bolt_pouch_missing)
@@ -2024,26 +2185,106 @@ bool RenderVrBoltPouch(CActor& actor, const Fmatrix& body)
         if (!pickup.bolt_pouch) Msg("! [VR body] bolt pouch model %s not found; drawing the bolt",file);
         pickup.bolt_pouch_missing=!pickup.bolt_pouch;
     }
-    IRenderVisual* visual=pickup.bolt_pouch;
-    Fvector point;
-    if (!visual || !VrBodySlotPoint(actor,vr::BodyBolt,point)) return false;
-    const Fbox& box=visual->getVisData().box;
-    Fvector extent; box.getsize(extent);
-    const float longest=_max(extent.x,_max(extent.y,extent.z));
-    if (longest<EPS_L) return false;
-    const float scale=READ_IF_EXISTS(pSettings,r_float,"vr_bolt_pouch","size",0.14f)/longest;
-    // With the body shown, upright against it, facing out where it hangs.
-    VrBodyRest rest;
-    if (VrOnBodyRest(actor,vr::BodyBolt,rest))
+    return pickup.bolt_pouch;
+}
+
+// One model and transform for rendering, hover rings, taking and returning.
+// In particular the grab point is the box centre after outfit contact and
+// scaling, rather than the old fixed-radius body anchor.
+// Read once: the system config does not change while the game runs.
+float PocketSize()
+{
+    static const float size=READ_IF_EXISTS(pSettings,r_float,"vr_body_slots","pocket_size",0.10f);
+    return size;
+}
+float BoltPouchSize()
+{
+    static const float size=READ_IF_EXISTS(pSettings,r_float,"vr_bolt_pouch","size",0.14f);
+    return size;
+}
+bool CarriedBodyPoseNow(CActor& actor, int kind, IRenderVisual* visual, Fmatrix& pose);
+bool CarriedBodyPose(CActor& actor, int kind, IRenderVisual*& visual, Fmatrix& pose)
+{
+    if (kind==vr::BodyInventory || kind<0 || kind>=vr::BodySlotCount) return false;
+    PIItem item=vr::IsPocket(kind) ? PocketItemThisFrame(actor,kind-vr::BodyPocket1) :
+        actor.inventory().ItemFromSlot(InventorySlot(kind));
+    if (!item) return false;
+    visual=kind==vr::BodyBolt ? BoltPouchVisual(actor) :
+        kind==vr::BodyDetector ? BeltVisual(item) : item->object().Visual();
+    if (!visual) visual=item->object().Visual();
+    if (!visual) return false;
+    // Asked for every place by the hover, the equipment test, the rings and
+    // each eye's drawing, some 70 times a frame, each fitting the model
+    // against the outfit. Kept for the frame while what it rests on is the
+    // same: the same item and model, and the body (or, without it, the head
+    // and torso) where it was. Anything moved computes it again.
+    struct Memo
     {
-        DrawModelResting(actor,visual,OutwardFrame(rest.out),scale,rest);
-        return true;
+        u32 frame=u32(-1);
+        const CActor* actor=nullptr;
+        u16 item=u16(-1);
+        const IRenderVisual* visual=nullptr;
+        Fmatrix anchor;
+        bool body=false, ok=false;
+        Fmatrix pose;
+    };
+    static Memo memo[vr::BodySlotCount];
+    Fmatrix anchor;
+    const bool body=vr::BodyVisible() && actor.m_legs_controller.vr_body_anchor(anchor);
+    if (!body)
+    {
+        anchor=VrTorsoFrame(actor);
+        if (!vr::HeadPosition(anchor.c)) anchor.c=actor.Position();
     }
-    // Upright, facing out from the body, centred on the slot.
-    Fmatrix pose; pose.identity();
-    pose.i.set(body.i).mul(scale); pose.j.set(body.j).mul(scale); pose.k.set(body.k).mul(scale);
-    Fvector centre; box.getcenter(centre); pose.transform_dir(centre);
-    pose.c.sub(point,centre);
+    Memo& m=memo[kind];
+    if (m.frame==Device.dwFrame && m.actor==&actor && m.item==item->object().ID() && m.visual==visual &&
+        m.body==body && !memcmp(&m.anchor,&anchor,sizeof(Fmatrix)))
+    {
+        pose=m.pose;
+        return m.ok;
+    }
+    m.frame=Device.dwFrame; m.actor=&actor; m.item=item->object().ID(); m.visual=visual;
+    m.anchor=anchor; m.body=body;
+    m.ok=CarriedBodyPoseNow(actor,kind,visual,pose);
+    m.pose=pose;
+    return m.ok;
+}
+bool CarriedBodyPoseNow(CActor& actor, int kind, IRenderVisual* visual, Fmatrix& pose)
+{
+    if (IKinematics* skeleton=visual->dcast_PKinematics()) skeleton->CalculateBones(FALSE);
+    float scale=1.f;
+    if (vr::IsPocket(kind)) scale=FitScale(visual,PocketSize());
+    else if (kind==vr::BodyBolt && visual==actor.m_vr_pickup.bolt_pouch)
+    {
+        Fvector size; visual->getVisData().box.getsize(size);
+        const float longest=_max(size.x,_max(size.y,size.z));
+        if (longest>EPS_L) scale=BoltPouchSize()/longest;
+    }
+    VrBodyRest rest;
+    const bool resting=VrOnBodyRest(actor,kind,rest);
+    const Fmatrix frame=resting ? OutwardFrame(rest.out) : VrTorsoFrame(actor);
+    pose=frame;
+    if (kind==vr::BodyPda) pose=BeltPdaFrame(visual,frame);
+    else if (!vr::IsPocket(kind) && !(kind==vr::BodyBolt && visual==actor.m_vr_pickup.bolt_pouch))
+    {
+        pose.identity(); pose.i=frame.i; pose.j=frame.k; pose.k.set(0,-1,0);
+    }
+    if (resting) RestingBodyPose(actor,visual,pose,scale,rest);
+    else
+    {
+        Fvector point;
+        if (!BodySlotAnchor(actor,kind,point)) return false;
+        pose.i.mul(scale); pose.j.mul(scale); pose.k.mul(scale);
+        Fvector centre; visual->getVisData().box.getcenter(centre);
+        vr::CenterBodyModel(pose,centre,point);
+    }
+    return true;
+}
+bool RenderVrBoltPouch(CActor& actor)
+{
+    IRenderVisual* visual=nullptr;
+    Fmatrix pose;
+    if (!CarriedBodyPose(actor,vr::BodyBolt,visual,pose)) return false;
     DrawModel(visual,pose);
     return true;
 }
@@ -2066,11 +2307,10 @@ void RenderVrBodySlots(CActor& actor)
     if (!vr::BodySlots()) return;
     // Carried items hang from the belt, model forward pointing down (a knife
     // blade-down), facing out from the body, centred on their slot.
-    const Fmatrix body=VrTorsoFrame(actor);
     for (int kind=vr::BodyKnife; kind<=vr::BodyDetector; ++kind)
     {
         PIItem item=actor.inventory().ItemFromSlot(InventorySlot(kind));
-        if (kind==vr::BodyBolt && item && RenderVrBoltPouch(actor,body)) continue;
+        if (kind==vr::BodyBolt && item && RenderVrBoltPouch(actor)) continue;
         if (!item) continue;
         // A detector switched on is in the hand, not the belt. Anything else
         // not active is on the belt, whatever its state: a knife whose unseen
@@ -2088,47 +2328,21 @@ void RenderVrBodySlots(CActor& actor)
             if (!leaving && !stowed) continue;
         }
         if (kind==vr::BodyDetector && hud && !hud->IsHidden()) continue;
-        IRenderVisual* visual=kind==vr::BodyDetector ? BeltVisual(item) : item->object().Visual();
-        Fvector point;
-        if (!visual || !VrBodySlotPoint(actor,kind,point)) continue;
-        // With the body shown, against it, facing out where it hangs.
-        VrBodyRest rest;
-        if (VrOnBodyRest(actor,kind,rest))
-        {
-            const Fmatrix frame=OutwardFrame(rest.out);
-            Fmatrix pose; pose.identity();
-            pose.i=frame.i; pose.j=frame.k; pose.k.set(0,-1,0);
-            DrawModelResting(actor,visual,pose,1.f,rest);
-            continue;
-        }
-        Fmatrix pose; pose.identity();
-        pose.i=body.i; pose.j=body.k; pose.k.set(0,-1,0);
-        DrawModelAt(visual,pose,point);
+        IRenderVisual* visual=nullptr;
+        Fmatrix pose;
+        if (CarriedBodyPose(actor,kind,visual,pose)) DrawModel(visual,pose);
     }
-    RenderVrChestPda(actor,body);
+    RenderVrBeltPda(actor);
     // The quick-use items in their pockets, always shown, upright, small
     // enough to fit a pocket ([vr_body_slots] pocket_size, metres along the
     // longest side); none for a pocket whose item is in a hand.
-    const float pocket_size=READ_IF_EXISTS(pSettings,r_float,"vr_body_slots","pocket_size",0.10f);
     for (int pocket=0; pocket<4; ++pocket)
     {
         const auto& held=actor.m_vr_pickup.pocket_held;
         if (held[0]==pocket || held[1]==pocket) continue;
-        PIItem item=PocketItem(actor,pocket);
-        IRenderVisual* visual=item ? item->object().Visual() : nullptr;
-        const int kind=vr::BodyPocket1+pocket;
-        Fvector point;
-        if (!visual || !VrBodySlotPoint(actor,kind,point)) continue;
-        const float scale=FitScale(visual,pocket_size);
-        VrBodyRest rest;
-        if (VrOnBodyRest(actor,kind,rest))
-        {
-            DrawModelResting(actor,visual,OutwardFrame(rest.out),scale,rest);
-            continue;
-        }
-        Fmatrix pose=body;
-        pose.i.mul(scale); pose.j.mul(scale); pose.k.mul(scale);
-        DrawModelAt(visual,pose,point);
+        IRenderVisual* visual=nullptr;
+        Fmatrix pose;
+        if (CarriedBodyPose(actor,vr::BodyPocket1+pocket,visual,pose)) DrawModel(visual,pose);
     }
     const auto draw=[](PIItem item, Fmatrix pose, const Fvector& point)
     {
@@ -2141,7 +2355,9 @@ void RenderVrBodySlots(CActor& actor)
         Fmatrix hand;
         if (pickup.bolt_hand==h)
         {
-            if (VrHeldItemPose(h,hand)) draw(actor.inventory().ItemFromSlot(BOLT_SLOT),hand,hand.c);
+            auto* bolt=smart_cast<CPhysicsShellHolder*>(actor.inventory().ItemFromSlot(BOLT_SLOT));
+            if (bolt && VrHeldItemContactPose(actor,h,*bolt,hand)) DrawModel(bolt->Visual(),hand);
+            else if (VrHeldItemPose(h,hand)) draw(actor.inventory().ItemFromSlot(BOLT_SLOT),hand,hand.c);
             continue;
         }
         if (pickup.pocket_held[h]>=0)
@@ -2149,7 +2365,7 @@ void RenderVrBodySlots(CActor& actor)
             if (!vr::HandTransform(h,false,hand)) continue;
             Fmatrix pose; pose.identity();
             pose.i=hand.i; pose.j=hand.k; pose.k.invert(hand.j);
-            draw(PocketItem(actor,pickup.pocket_held[h]),pose,hand.c);
+            draw(PocketItemThisFrame(actor,pickup.pocket_held[h]),pose,hand.c);
             continue;
         }
     }

@@ -35,6 +35,32 @@ static vr::PartInput Hand(const vr::V3& p, bool grip, bool edge, float dt=1.f/90
 int main()
 {
     {
+        bool previous=false;
+        const auto step=[&](bool in_pouch,bool trigger,bool free_hand=true,bool tracked=true)
+        {
+            const bool take=in_pouch && vr::PouchGrabPressed(tracked && trigger && free_hand,previous);
+            previous=trigger; // raw history commits even outside reach or busy
+            return take;
+        };
+        CHECK(!step(false,true)); // pull before reaching the pouch
+        CHECK(!step(true,true));  // entering while held never takes a magazine
+        CHECK(!step(false,true) && !step(true,true)); // re-entering is no grab
+        CHECK(!step(true,false));
+        CHECK(step(true,true));   // release and pull at the pouch
+        CHECK(!step(true,true));  // holding cannot draw repeatedly
+        CHECK(!step(false,false));
+        CHECK(step(true,true));   // arriving with a fresh pull works
+        CHECK(!step(true,false,false));
+        CHECK(!step(true,true,false)); // busy hand consumes the edge
+        CHECK(!step(true,true,true));  // freeing it while held is no fresh grab
+        CHECK(!step(true,false));
+        CHECK(step(true,true));
+        CHECK(!step(true,true,true,false)); // pose loss keeps raw trigger history
+        CHECK(!step(true,true,true,true));  // pose recovery is not another grab
+        CHECK(!step(true,false));
+        CHECK(step(true,true));
+    }
+    {
         // The support trigger works the part the hand is nearest, of those
         // in reach, and only that one.
         using vr::SupportAction; using vr::SupportCandidate;
@@ -205,6 +231,53 @@ int main()
         CHECK(s.hand==0);
         // The other hand cannot take a held part.
         CHECK(!vr::StepPart(d,s,1,Hand(d.grab,true,true)) && s.hand==0);
+    }
+    // A derived cover is taken anywhere along its outer part (grab_line),
+    // not only at its tip; still not near its hinge. Taken in the middle, it
+    // follows the hand's angle and opens as it would from the tip.
+    {
+        vr::PartDef d=Cover();
+        d.grab_line=true;
+        d.grab_from=d.pivot+(d.grab-d.pivot)*0.4f;
+        vr::PartState s; vr::ResetPart(d,s);
+        const vr::V3 middle=d.pivot+(d.grab-d.pivot)*0.7f;  // 12 cm from the tip
+        const vr::PartDef tip_only=Cover();
+        CHECK(vr::PartReach(tip_only,s,middle)>tip_only.grab_radius);
+        CHECK(Near(vr::PartReach(d,s,middle),0.f,1e-5f));
+        CHECK(vr::PartReach(d,s,d.pivot+(d.grab-d.pivot)*0.1f)>d.grab_radius); // at the hinge
+        CHECK(vr::StepPart(d,s,0,Hand(middle,true,true))&vr::PartGrabbed);
+        const float dt=1.f/90.f;
+        unsigned events=0;
+        for (int i=1;i<=80;++i)
+        {
+            events|=vr::StepPart(d,s,0,Hand(vr::PartMove(d,std::fmin(i*pi/180.f,d.max),middle),true,false,dt));
+            events|=vr::SettlePart(d,s,dt);
+        }
+        CHECK(s.hand==0 && s.open && (events&vr::PartOpened));
+    }
+    // Taken by its shape (grab_box): a hand closing 5 cm above the middle of
+    // a PKM-sized cover takes it (a line through the cover's middle was 8 cm
+    // away); one at the hinge does not. The drawn hand stays where it took
+    // it, moving with the cover, and the cover opens with it.
+    {
+        vr::PartDef d=Cover();
+        d.grab_box=true; d.grab_radius=0.07f;
+        d.box_min={-0.025f,0.067f,-0.051f}; d.box_max={0.043f,0.165f,0.256f};
+        vr::PartState s; vr::ResetPart(d,s);
+        const vr::V3 top{0.01f,0.215f,0.06f};
+        CHECK(Near(vr::PartReach(d,s,top),0.05f,1e-4f));
+        CHECK(vr::PartReach(d,s,{0.01f,0.17f,0.24f})>d.grab_radius); // at the hinge
+        CHECK(vr::StepPart(d,s,0,Hand(top,true,true))&vr::PartGrabbed);
+        CHECK(NearV(vr::PartHeldPoint(d,s),top));
+        const float dt=1.f/90.f;
+        unsigned events=0;
+        for (int i=1;i<=80;++i)
+        {
+            events|=vr::StepPart(d,s,0,Hand(vr::PartMove(d,std::fmin(i*pi/180.f,d.max),top),true,false,dt));
+            events|=vr::SettlePart(d,s,dt);
+        }
+        CHECK(s.hand==0 && s.open && (events&vr::PartOpened));
+        CHECK(NearV(vr::PartHeldPoint(d,s),vr::PartMove(d,s.value,top),1e-3f));
     }
     // Following the hand along the arc, never faster than the speed limit,
     // clamped at the limits; opened with hysteresis; the hand that pulls past

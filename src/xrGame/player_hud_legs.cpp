@@ -14,6 +14,7 @@
 #include "../xrEngine/CameraBase.h"
 #include "../xrEngine/Vr/vr_gameplay.h"
 #include "../xrEngine/Vr/vr_body_tracking_policy.h"
+#include "../xrEngine/Vr/vr_overlay_draw.h"
 #include "ai_space.h"
 #include "script_engine.h"
 
@@ -22,6 +23,12 @@ float legs_fwd_offset = -0.5f;
 BOOL legs_attach_to_camera = TRUE;
 extern int showActorBody;
 extern xr_unordered_set<CDemoRecord*> pDemoRecords;
+// Each VR arm solved since the arms model was built: a frame without its hand
+// pose (a hitch, stale tracking) holds that solution instead of dropping the
+// arm to the body animation copied into the model (CopyBonesFrom), which is
+// in the body's feet-origin space and drew the hand stretched far above.
+// The local player's arms only (kept here, not in the class: Actor.h).
+static bool g_vr_arm_held[2]{};
 
 void player_legs_controller::destroy()
 {
@@ -245,6 +252,27 @@ vr::Frame ToFrame(const Fmatrix& m)
     f.i=V(m.i); f.j=V(m.j); f.k=V(m.k); f.c=V(m.c);
     return f;
 }
+Fmatrix FromFrame(const vr::Frame& f)
+{
+    Fmatrix m; m.identity();
+    m.i=F(f.i); m.j=F(f.j); m.k=F(f.k); m.c=F(f.c);
+    return m;
+}
+// Each hand's palm push-out, reused while still (game thread only).
+vr::PalmCache g_vr_palm_cache[2];
+// A pinch's index and thumb shapes (curls from the bind pose) and the
+// thumb's opposition: what the fit closes toward and where vr_grip_points
+// expects the pads, so a pinched object is centred where they meet.
+constexpr float kPinchIndex[3]={0.39f,0.01f,0.42f};
+constexpr float kPinchThumb[3]={0.10f,0.03f,0.00f};
+constexpr float kPinchOpposition=0.05f;
+// The free hand's frame on a controller grip pose (OpenXR grip: -Z runs up
+// the handle from little finger to thumb and +Y points back toward the
+// wrist, so the knuckles face -Y), the palm's side, and its wrist, as
+// pose_vr_arms places them. Along the knuckles from the wrist lie the palm's
+// spheres (3.5 and 6 cm).
+constexpr float kPalmNear=0.035f, kPalmFar=0.06f;
+void FreeHandFrame(int side, const Fmatrix& grip, Fvector frame[3], Fvector& palm, Fvector& wrist);
 // How thick the fingers are: the median distance of a finger mesh's
 // vertices (beside its segment) from the segment's line.
 struct FingerThickness : public SEnumVerticesCallback
@@ -266,6 +294,14 @@ struct FingerThickness : public SEnumVerticesCallback
         std::nth_element(distances.begin(),distances.begin()+distances.size()/2,distances.end());
         return clampr(distances[distances.size()/2],0.005f,0.011f);
     }
+};
+
+struct FingerTipExtent : public SEnumVerticesCallback
+{
+    Fvector origin{}, axis{};
+    float farthest=0.f;
+    void operator()(const Fvector& p) override
+    { farthest=std::max(farthest,Fvector().sub(p,origin).dotproduct(axis)); }
 };
 
 // Rotate a model-space bone about its own joint.
@@ -290,6 +326,15 @@ void HandBasis(Fvector knuckles, Fvector index_side, Fvector out[3])
     out[2].crossproduct(knuckles,index_side);
 }
 
+void FreeHandFrame(int side, const Fmatrix& grip, Fvector frame[3], Fvector& palm, Fvector& wrist)
+{
+    HandBasis(Fvector().invert(grip.j),grip.k,frame);
+    palm=frame[2];
+    if (!side) palm.invert();
+    wrist=grip.c;
+    wrist.mad(palm,-(0.015f+0.015f)).mad(frame[0],-vr_wrist_behind_grip);
+}
+
 Fmatrix AimArmBone(const Fmatrix& original, Fvector from, Fvector to,
     const Fvector& position)
 {
@@ -312,6 +357,14 @@ Fmatrix AimArmBone(const Fmatrix& original, Fvector from, Fvector to,
 }
 }
 
+void VrPalmFrame(int side, const Fmatrix& grip, Fvector& point, Fvector& normal)
+{
+    Fvector frame[3], wrist;
+    FreeHandFrame(side,grip,frame,normal,wrist);
+    point=wrist;
+    point.mad(frame[0],(kPalmNear+kPalmFar)*0.5f);
+}
+
 void player_legs_controller::prepare_vr_arms()
 {
     const u16 count=m_model->LL_BoneCount();
@@ -325,6 +378,7 @@ void player_legs_controller::prepare_vr_arms()
     m_vr_bind_local.assign(count,Fidentity);
     m_vr_segment_local.assign(count,Fvector().set(0,0,0));
     m_vr_bone_poses.assign(count,Fidentity);
+    g_vr_arm_held[0]=g_vr_arm_held[1]=false;
     xr_vector<u16> depth(count,0);
     const Fvector& left=bind[m_vr_arm_bones[0][0]].c;
     const Fvector& right=bind[m_vr_arm_bones[1][0]].c;
@@ -404,20 +458,6 @@ void player_legs_controller::prepare_vr_arms()
             HandBasis(knuckles,index_side,m_vr_hand_basis[side]);
             m_vr_finger2[side]=others;
             m_vr_index[side]=index;
-            Fvector palm=m_vr_hand_basis[side][2];
-            if (!side) palm.invert();
-            for (auto& axis:m_vr_curl_axis[side]) axis.set(0,0,0);
-            for (u16 id:m_vr_arm_order[side])
-            {
-                if (m_vr_finger[id]>2 || m_vr_finger_joint[id] ||
-                    m_vr_segment_local[id].square_magnitude()<EPS_S) continue;
-                Fvector segment,local;
-                bind[id].transform_dir(segment,m_vr_segment_local[id]);
-                inverse.transform_dir(local,segment);
-                Fvector& axis=m_vr_curl_axis[side][m_vr_finger[id]];
-                axis.crossproduct(local,palm);
-                axis.normalize_safe();
-            }
         }
         // Finger thickness, for touching surfaces with the skin rather than
         // the bones.
@@ -432,7 +472,94 @@ void player_legs_controller::prepare_vr_arms()
             m_model->EnumBoneVertices(thickness,id);
         }
         m_vr_finger_radius[side]=thickness.Radius();
-        m_vr_grip_cache[side].Invalidate();
+        m_vr_curls[side].Release();
+        // The fingers as hinge chains (VrHandFit.h): each joint's frame in
+        // the hand bone's, its segment to the next joint (a last joint's
+        // continues the one before it), its own thickness, and the palm's
+        // side to close toward. The thumb also turns across the palm, about
+        // the line from the wrist to the knuckles.
+        vr::HandRig& rig=m_vr_rig[side];
+        rig=vr::HandRig();
+        m_vr_anatomy_rig[side]=vr::HandRig();
+        for (auto& digit:m_vr_digit_bones[side]) for (u16& id:digit) id=BI_NONE;
+        if (m_vr_hand_basis_valid[side])
+        {
+            Fmatrix to_hand; to_hand.invert(bind[hand]);
+            Fvector toward=m_vr_hand_basis[side][2];
+            if (!side) toward.invert();
+            for (int digit=0;digit<vr::HandRig::kDigits;++digit)
+            {
+                u16 bones[vr::HandRig::kJoints];
+                int count=0;
+                for (u16 id:m_vr_arm_order[side])
+                    if (m_vr_digit[id]==digit && count<vr::HandRig::kJoints) bones[count++]=id;
+                if (!count) continue;
+                vr::Frame joints[vr::HandRig::kJoints];
+                float radii[vr::HandRig::kJoints];
+                for (int j=0;j<count;++j)
+                {
+                    joints[j]=ToFrame(Fmatrix().mul_43(to_hand,bind[bones[j]]));
+                    m_vr_digit_bones[side][digit][j]=bones[j];
+                    FingerThickness own;
+                    own.origin=bind[bones[j]].c;
+                    bind[bones[j]].transform_dir(own.axis,m_vr_segment_local[bones[j]]);
+                    own.length=own.axis.magnitude();
+                    radii[j]=m_vr_finger_radius[side];
+                    if (own.length>EPS_L)
+                    {
+                        own.axis.div(own.length);
+                        m_model->EnumBoneVertices(own,bones[j]);
+                        if (own.distances.size()>=8) radii[j]=own.Radius();
+                    }
+                }
+                const u16 last=bones[count-1];
+                Fvector tip;
+                if (m_vr_segment_local[last].square_magnitude()>EPS_S) bind[last].transform_tiny(tip,m_vr_segment_local[last]);
+                else
+                {
+                    const Fvector& before=bind[m_model->LL_GetData(last).GetParentID()].c;
+                    FingerTipExtent extent;
+                    extent.origin=bind[last].c;
+                    extent.axis.sub(bind[last].c,before);
+                    const float previous=extent.axis.magnitude();
+                    extent.axis.normalize_safe();
+                    m_model->EnumBoneVertices(extent,last);
+                    // Capsule endpoints are beneath the fingertip skin.
+                    const float length=extent.farthest>radii[count-1] ?
+                        clampr(extent.farthest-radii[count-1],0.25f*previous,1.2f*previous) : 0.9f*previous;
+                    tip.mad(bind[last].c,extent.axis,length);
+                }
+                to_hand.transform_tiny(tip);
+                const vr::V3 knuckles=V(m_vr_hand_basis[side][0]);
+                // Flexion as the bind pose bends this digit (VrHandFit.h
+                // BindBend): the fingers toward the palm, converging a
+                // little; the thumb across the palm toward the little
+                // finger. Its opposition (palmar abduction) is the other way
+                // round it, toward the palm.
+                const vr::V3 bend=vr::BindBend(joints,count,V(tip),V(toward));
+                const vr::V3 palm_normal=V(toward);
+                rig.SetDigit(digit,joints,count,V(tip),bend,radii,digit==0 ? &knuckles : nullptr,&palm_normal);
+                // The extended reference: the same rig turned back about its
+                // own hinges, so the bind pose is exactly it at the removed
+                // curls.
+                m_vr_anatomy_rig[side].digit[digit]=rig.digit[digit];
+                m_vr_anatomy_rig[side].Extend(digit,palm_normal,digit==0,m_vr_bind_curl[side][digit]);
+                if (vr::ContactDebug()>0)
+                    Msg("* [VR anatomy] %s hand, digit %d: flexes toward (%.2f %.2f %.2f) [palm (%.2f %.2f %.2f)], bind curls %.2f %.2f %.2f",
+                        side ? "right" : "left",digit,bend.x,bend.y,bend.z,palm_normal.x,palm_normal.y,palm_normal.z,
+                        m_vr_bind_curl[side][digit][0],m_vr_bind_curl[side][digit][1],m_vr_bind_curl[side][digit][2]);
+                if (rig.digit[digit].degenerate && vr::ContactDebug()>0)
+                    Msg("! [VR hands] %s hand, digit %d: no bending plane in the bind pose; its hinges are the bones' own x",
+                        side ? "right" : "left",digit);
+                static bool opposition_warned[2]={};
+                if (rig.digit[digit].opposition_fallback && !opposition_warned[side])
+                {
+                    opposition_warned[side]=true;
+                    Msg("! [VR hands] %s thumb: degenerate bind opposition axis; using the bone-local axis orthogonal to flexion and length",
+                        side ? "right" : "left");
+                }
+            }
+        }
     }
     // Bind skeletons do not share the animated facing (stalker binds face
     // -Z). Map the bind shoulder line onto +X right, +Y up, +Z forward.
@@ -495,6 +622,58 @@ void player_legs_controller::apply_vr_arm_bones()
     }
 }
 
+bool player_legs_controller::vr_grip_points(int side, const Fmatrix& grip, Fvector& palm, Fvector& normal,
+    Fvector& thumb, Fvector& index, Fvector* radial, Fvector* seat, vr::HandFootprint* footprint) const
+{
+    if (side<0 || side>1 || !m_model || !m_vr_hand_basis_valid[side]) return false;
+    const vr::HandRig& rig=m_vr_anatomy_rig[side];
+    if (!rig.digit[0].count || !rig.digit[1].count) return false;
+    Fvector frame[3], wrist;
+    FreeHandFrame(side,grip,frame,normal,wrist);
+    Fmatrix hand=Fidentity;
+    Fvector* axes[3]={&hand.i,&hand.j,&hand.k};
+    for (int axis=0;axis<3;++axis)
+    {
+        axes[axis]->set(0,0,0);
+        for (int basis=0;basis<3;++basis) axes[axis]->mad(frame[basis],m_vr_hand_basis[side][basis][axis]);
+    }
+    hand.c=wrist;
+    Fvector palm_local=m_vr_knuckle_local[side];
+    palm_local.mad(m_vr_hand_basis[side][0],-0.035f);
+    hand.transform_tiny(palm,palm_local);
+    // The palm's radial (index-side) direction, and the power grip's seat
+    // at the base of the fingers.
+    if (radial) hand.transform_dir(*radial,m_vr_hand_basis[side][1]);
+    if (seat)
+    {
+        Fvector seat_local=m_vr_knuckle_local[side];
+        seat_local.mad(m_vr_hand_basis[side][0],-0.015f);
+        hand.transform_tiny(*seat,seat_local);
+    }
+    // The palm and finger bases, from this hand's own skeleton.
+    if (footprint)
+    {
+        *footprint=vr::PalmFootprint(rig,V(m_vr_hand_basis[side][0]));
+        for (int n=0;n<footprint->count;++n) footprint->point[n]=ToFrame(hand).Apply(footprint->point[n]);
+    }
+    // Where the pads close to: the pinch's own shapes and thumb opposition
+    // (pose_vr_arms), relative to the bind pose, on the extended rig. The
+    // object is centred between them, so the pads, not other segments,
+    // meet it.
+    const float shape_bind[vr::HandRig::kJoints]={kPinchIndex[0],kPinchIndex[1],kPinchIndex[2],0.f};
+    const float thumb_bind[vr::HandRig::kJoints]={kPinchThumb[0],kPinchThumb[1],kPinchThumb[2],0.f};
+    for (int d=0;d<2;++d)
+    {
+        float shape[vr::HandRig::kJoints];
+        for (int j=0;j<vr::HandRig::kJoints;++j) shape[j]=m_vr_bind_curl[side][d][j]+(d ? shape_bind[j] : thumb_bind[j]);
+        vr::Frame joints[vr::HandRig::kJoints];
+        rig.Pose(d,ToFrame(hand),shape,d ? 0.f : kPinchOpposition,joints);
+        const int last=rig.digit[d].count-1;
+        (d ? index : thumb)=F(joints[last].Apply(rig.digit[d].joint[last].tip*0.8f));
+    }
+    return true;
+}
+
 bool player_legs_controller::vr_weapon_hand(int side, Fmatrix& hand, Fmatrix& finger) const
 {
     const_cast<player_legs_controller*>(this)->refresh_vr_arms(Actor());
@@ -508,6 +687,44 @@ bool player_legs_controller::vr_weapon_hand(int side, Fmatrix& hand, Fmatrix& fi
 void player_legs_controller::collapse_vr_body()
 {
     if (!m_model || !m_vr_outfit_arms || m_vr_bone_group.size()!=m_model->LL_BoneCount()) return;
+    // A broken arm bone is hidden, not drawn stretched across the view: an
+    // upper arm over 60 cm from the shoulder line (the model's origin), or
+    // any bone below it over 45 cm from its parent (real ones are under
+    // 35 cm apart). It and everything below it close onto the last sound
+    // bone. Logged once per bone with what posed it.
+    {
+        const u16 count=m_model->LL_BoneCount();
+        static xr_vector<u8> broken;
+        static xr_vector<Fvector> anchor;
+        broken.assign(count,0);
+        anchor.assign(count,Fvector().set(0,0,0));
+        for (u16 id=0;id<count;++id)
+        {
+            const u8 group=m_vr_bone_group[id];
+            if (!group) continue;
+            const Fvector& at=m_model->LL_GetBoneInstance(id).mTransform.c;
+            const u16 parent=m_model->LL_GetData(id).GetParentID();
+            const bool root=id==m_vr_arm_bones[group-1][0];
+            bool bad=!_valid(at);
+            if (!bad && root) bad=at.magnitude()>0.6f;
+            else if (!bad && parent!=BI_NONE && parent<count)
+                bad=broken[parent] || at.distance_to(m_model->LL_GetBoneInstance(parent).mTransform.c)>0.45f;
+            if (!bad) continue;
+            broken[id]=1;
+            anchor[id]=root || parent==BI_NONE || parent>=count ? Fvector().set(0,0,0) :
+                broken[parent] ? anchor[parent] : m_model->LL_GetBoneInstance(parent).mTransform.c;
+            auto& bone=m_model->LL_GetBoneInstance(id);
+            bone.mRenderTransform.scale(0.f,0.f,0.f);
+            bone.mRenderTransform.c=anchor[id];
+            static xr_set<shared_str> reported;
+            const shared_str name=m_model->LL_BoneName_dbg(id);
+            if (reported.insert(name).second)
+                Msg("! [VR hands] arms: %s hidden, %.2f m from %s (%s; gameplay %s, paused %d, held %d)",name.c_str(),
+                    root ? at.magnitude() : at.distance_to(m_model->LL_GetBoneInstance(parent).mTransform.c),
+                    root ? "the shoulders" : "its parent",bone.callback() ? "tracked pose" : "body animation",
+                    vr::GameplayActive() ? "on" : "off",int(Device.Paused()),int(g_vr_arm_held[group-1]));
+        }
+    }
     const Fvector shoulder[2]={m_model->LL_GetBoneInstance(m_vr_arm_bones[0][0]).mTransform.c,
         m_model->LL_GetBoneInstance(m_vr_arm_bones[1][0]).mTransform.c};
     for (u16 id=0;id<m_model->LL_BoneCount();++id)
@@ -615,13 +832,16 @@ void player_legs_controller::pose_vr_arms(CActor* actor)
     Fmatrix inverse; inverse.invert(m_vr_arms_transform);
     // The weapon hand is solved first: the support hand and an unmeasured
     // weapon's NPC-style attachment follow it.
-    auto* held_weapon=smart_cast<CWeapon*>(actor->inventory().ActiveItem());
+    // An animation-only item (VrHandsOnlyItem) leaves both hands free.
+    PIItem active_item=actor->inventory().ActiveItem();
+    auto* held_weapon=VrHandsOnlyItem(active_item) ? nullptr : smart_cast<CWeapon*>(active_item);
     const int first=held_weapon && held_weapon->VrWeaponHand()==0 ? 0 : 1;
     Fvector solved_wrist[2]{};
     bool solved[2]{};
     for (int pass=0;pass<2;++pass)
     {
         const int side=pass ? 1-first : first;
+        m_vr_contact_bones_valid[side]=false;
         Fmatrix tracked;
         auto* active=held_weapon;
         // Either hand may hold the weapon; the other supports it. A support
@@ -637,8 +857,13 @@ void player_legs_controller::pose_vr_arms(CActor* actor)
         if (tracked_ok && !guided && side!=weapon_side && !(support_side && active->VrSupporting()) &&
             VrHandBodyPosition(*actor,side,body_position))
             tracked.c=body_position;
+        // The second hand on an item the other hand carries: drawn where it
+        // holds the item.
+        if (tracked_ok && !guided) VrTwoHandedHold(*actor,side,tracked);
         if (!tracked_ok)
         {
+            // Solved before: its callbacks keep the last solution.
+            if (g_vr_arm_held[side]) continue;
             for (u16 id:m_vr_arm_bones[side])
                 m_model->LL_GetBoneInstance(id).reset_callback();
             for (u16 id:m_vr_arm_order[side])
@@ -675,16 +900,27 @@ void player_legs_controller::pose_vr_arms(CActor* actor)
         VrHandPose authored;
         CWeapon* holder=weapon ? weapon : (supporting ? active : nullptr);
         const bool animated=!exact && holding && holder && holder->VrAuthoredHand(side,authored);
-        // The surface this hand closes on (VrContactField.h): the weapon,
-        // or the magazine the hand holds.
-        vr::ContactScene contact;
+        // The surfaces this hand closes on, as triangles (VrHandFit.h): the
+        // weapon, or the magazine or round the hand holds.
+        vr::HandScene contact;
         Fmatrix contact_world, to_object;
         float ceiling=0.f;
         const void* contact_object=nullptr;
+        unsigned contact_version=0;
         vr::GripKind grip_kind=vr::GripKind::Free;
         CWeapon* contact_weapon=weapon ? weapon : (support_side ? active : nullptr);
-        const bool has_contact=holding && contact_weapon &&
-            contact_weapon->VrGripField(side,contact,contact_world,ceiling,contact_object,grip_kind);
+        bool has_contact=holding && contact_weapon &&
+            contact_weapon->VrGripField(side,contact,contact_world,ceiling,contact_object,contact_version,grip_kind);
+        // A loose item the hand carries (VrItemContact.cpp): its own surfaces,
+        // where the controller holds it this frame.
+        const bool item_held=!has_contact && !holding && !guided && !exact && !weapon &&
+            VrCarriedItemScene(*actor,side,tracked,contact,contact_world,contact_object,contact_version);
+        if (item_held)
+        {
+            has_contact=true;
+            grip_kind=vr::GripKind::Item;
+            ceiling=flt_max;
+        }
         if (has_contact)
         {
             // Arms space to the object's model space.
@@ -696,6 +932,7 @@ void player_legs_controller::pose_vr_arms(CActor* actor)
             // What places this hand, logged when it changes: a hand drawn
             // where it should not be names its source.
             const char* source=guided ? "guided onto a part of the weapon" : exact ? "the animation's bones" :
+                item_held ? "holding a loose item (fingers on its surface)" :
                 animated ? "the animation's hand" : framed ? "the weapon's grip frame" :
                 holding ? "holding the weapon (arm IK)" : "free, at its controller";
             const CObject* held=holder ? static_cast<const CObject*>(holder) : (active ? static_cast<const CObject*>(active) : nullptr);
@@ -717,9 +954,8 @@ void player_legs_controller::pose_vr_arms(CActor* actor)
         }
         else
         {
-            // OpenXR grip: -Z runs up the handle from little finger to thumb
-            // and +Y points back toward the wrist, so the knuckles face -Y.
-            HandBasis(Fvector().invert(grip.j),grip.k,frame);
+            Fvector unused_palm, unused_wrist;
+            FreeHandFrame(side,grip,frame,unused_palm,unused_wrist);
         }
         Fvector palm=frame[2];
         if (!side) palm.invert();
@@ -788,7 +1024,7 @@ void player_legs_controller::pose_vr_arms(CActor* actor)
             const int start=push_out ? -out_steps : 0;
             float distances[out_steps+back_steps+in_steps+1];
             for (int step=start-back_steps;step<=in_steps;++step)
-                distances[step-start+back_steps]=contact.Distance(V(Fvector().mad(line_origin,line_dir,0.002f*float(step))));
+                distances[step-start+back_steps]=contact.Distance(V(Fvector().mad(line_origin,line_dir,0.002f*float(step))),0.03f);
             float best=flt_max, shift=0.f;
             for (int step=start;step<=in_steps;++step)
             {
@@ -835,17 +1071,41 @@ void player_legs_controller::pose_vr_arms(CActor* actor)
         // The palm rests on what it holds, never inside it: pushed out along
         // the surface before the arm is solved, so the arm reaches for where
         // the hand can actually be. (The animator's own hand is left as is.)
-        if (has_contact && !exact && !animated)
+        if (has_contact && !exact && !animated && (!item_held ||
+            contact.strategy==vr::GripStrategy::Palm || contact.strategy==vr::GripStrategy::Fist))
         {
-            vr::V3 centres[2];
-            const float radii[2]={0.012f,0.012f};
+            // The palm's own volume from this hand's skeleton: each
+            // knuckle and the palm behind it (the stock palm is cupped, its
+            // ring and little knuckles well palmward of the index and
+            // middle), plus the two points on the controller's line.
+            vr::V3 centres[vr::HandFootprint::kMax+2];
+            float radii[vr::HandFootprint::kMax+2];
+            int count=0;
             for (int n=0;n<2;++n)
             {
-                Fvector c=wrist_goal; c.mad(frame[0],n ? 0.06f : 0.035f);
+                Fvector c=wrist_goal; c.mad(frame[0],n ? kPalmFar : kPalmNear);
                 to_object.transform_tiny(c);
-                centres[n]=V(c);
+                centres[count]=V(c); radii[count++]=VR_PALM_RADIUS;
             }
-            Fvector offset=F(vr::PalmPushOut(contact,centres,radii,2));
+            // A still palm reuses its push-out (g_vr_palm_cache).
+            vr::V3 push;
+            if (!g_vr_palm_cache[side].Find(contact_object,contact_version,contact,centres,push))
+            {
+                if (m_vr_hand_basis_valid[side])
+                {
+                    const vr::HandFootprint palm_volume=vr::PalmFootprint(m_vr_anatomy_rig[side],V(m_vr_hand_basis[side][0]),false);
+                    for (int n=0;n<palm_volume.count;++n)
+                    {
+                        Fvector c; hand_rotation.transform_dir(c,F(palm_volume.point[n]));
+                        c.add(wrist_goal);
+                        to_object.transform_tiny(c);
+                        centres[count]=V(c); radii[count++]=VR_PALM_RADIUS;
+                    }
+                }
+                push=vr::PalmFit(contact,centres,radii,count);
+                g_vr_palm_cache[side].Store(contact_object,contact_version,contact,centres,push);
+            }
+            Fvector offset=F(push);
             contact_world.transform_dir(offset);
             inverse.transform_dir(offset);
             wrist_goal.add(offset);
@@ -970,27 +1230,53 @@ void player_legs_controller::pose_vr_arms(CActor* actor)
             lengthen(poses[upper],Fvector().sub(elbow,shoulder));
             lengthen(poses[lower],Fvector().sub(wrist_target,elbow));
         }
-        // Fingers start from the open bind pose and curl toward the palm with
-        // the analog trigger (index) and grip (other fingers, thumb), or
-        // around a held weapon's mesh (below).
-        const float trigger=vr::HandTrigger(side), squeeze=holding ? 1.f : vr::HandSqueeze(side);
+        // Fingers are hinge chains (VrHandFit.h), open in the bind pose. A
+        // free hand curls with the analog trigger (index) and grip (the other
+        // fingers and the thumb); a hand holding something closes each finger
+        // until it meets that object's triangles (below). Every joint bends
+        // about its own hinge, so no finger twists.
+        const float trigger=vr::HandTrigger(side), squeeze=holding || item_held ? 1.f : vr::HandSqueeze(side);
+        // Only a weapon's trigger moves a held finger.
+        const float fit_trigger=weapon ? trigger : 0.f;
         static const float free_relaxed[3][3]={{0.05f,0.10f,0.10f},{0.20f,0.25f,0.20f},{0.25f,0.30f,0.25f}};
         static const float free_closed[3][3]={{0.35f,0.55f,0.45f},{1.25f,1.45f,1.00f},{1.35f,1.50f,1.05f}};
         static const float hold_relaxed[3][3]={{0.45f,0.60f,0.50f},{0.15f,0.15f,0.10f},{1.10f,1.30f,0.90f}};
         static const float hold_closed[3][3]={{0.45f,0.60f,0.50f},{0.85f,0.95f,0.65f},{1.10f,1.30f,0.90f}};
+        // What a held finger settles to where it meets nothing, by hold:
+        // wraps close all fingers; a pinch on a charging handle opposes thumb
+        // and index and leaves the others loosely bent.
+        static const float wrap[3][3]={{0.45f,0.60f,0.50f},{1.0f,1.2f,0.8f},{1.10f,1.30f,0.90f}};
+        static const float pinch[3][3]={{0.70f,0.80f,0.60f},{kPinchIndex[0],kPinchIndex[1],kPinchIndex[2]},{0.60f,0.80f,0.50f}};
+        static const float palm_hold[3][3]={{0.35f,0.50f,0.45f},{0.50f,0.70f,0.49f},{0.70f,0.90f,0.63f}};
+        static const float precision[3][3]={{0.10f,0.40f,1.10f},{0.55f,0.80f,0.56f},{0.35f,0.55f,0.38f}};
         const auto& relaxed=holding ? hold_relaxed : free_relaxed;
         const auto& closed=holding ? hold_closed : free_closed;
-        const auto build=[&](u16 id, float curl)
+        const bool pinching=grip_kind==vr::GripKind::ChargingHandle || (item_held &&
+            (contact.strategy==vr::GripStrategy::Pinch || contact.strategy==vr::GripStrategy::Precision));
+        const auto& rest=item_held && contact.strategy==vr::GripStrategy::Precision ? precision :
+            pinching ? pinch : item_held && contact.strategy==vr::GripStrategy::Palm ? palm_hold : wrap;
+        const int diagnostic=vr::ContactDebug();
+        const bool anatomy_diagnostic=(diagnostic==3 || diagnostic==8) && !holding && !item_held && !exact && !animated;
+        // Every fit and the free hand pose on the extended reference, at
+        // curls given relative to the bind pose (m_vr_bind_curl): fits start
+        // with the fingers open and the thumb out of the palm's way.
+        const vr::HandRig& rig=m_vr_anatomy_rig[side];
+        const auto& bind_curl=m_vr_bind_curl[side];
+        // A bone as bound to its parent (bones of no chain, and the start of
+        // the animation's own fingers).
+        const auto bound=[&](u16 id)
         {
-            Fmatrix& pose=poses[id];
-            pose.mul_43(poses[m_model->LL_GetData(id).GetParentID()],m_vr_bind_local[id]);
-            if (curl==0.f || m_vr_finger[id]>2) return;
-            Fvector axis;
-            poses[wrist].transform_dir(axis,m_vr_curl_axis[side][m_vr_finger[id]]);
-            RotateAbout(pose,axis,curl);
+            poses[id].mul_43(poses[m_model->LL_GetData(id).GetParentID()],m_vr_bind_local[id]);
         };
-        for (u16 id:m_vr_arm_order[side])
-            if (m_vr_finger[id]>2) build(id,0.f);
+        for (u16 id:m_vr_arm_order[side]) bound(id);
+        // A chain's bones posed by the rig.
+        const auto pose_digit=[&](int digit, const float* curl, float opposition)
+        {
+            vr::Frame frames[vr::HandRig::kJoints];
+            rig.Pose(digit,ToFrame(poses[wrist]),curl,opposition,frames);
+            for (int j=0;j<rig.digit[digit].count;++j)
+                poses[m_vr_digit_bones[side][digit][j]]=FromFrame(frames[j]);
+        };
         if (m_vr_finger2[side]!=BI_NONE)
         {
             // Published before the fingers are fitted: an unmeasured weapon is
@@ -1002,44 +1288,53 @@ void player_legs_controller::pose_vr_arms(CActor* actor)
             m_vr_weapon_finger[side].mul_43(m_vr_arms_transform,finger_base);
             m_vr_weapon_hand_frame[side]=Device.dwFrame;
         }
-        // Universal grip: around a held object every finger joint, from the
-        // knuckle outward, curls until its segment (a capsule as thick as
-        // the finger) touches the object's surface, so fingers wrap whatever
-        // grip, fore-end, magazine or handle is in the hand. The thumb also
-        // stops before rising above the bore, so it can never cover the
-        // sights. No per-weapon data is involved. A hand that has not moved
-        // on the object keeps its last solution.
+        // Held: every finger, from the knuckle outward, closes until its skin
+        // meets the object's triangles, from either side, so fingers wrap
+        // whatever grip, fore-end, magazine or handle is in the hand and never
+        // pass into it. The weapon hand's index goes to the trigger; the thumb
+        // comes across the palm and never rises above the bore, so it cannot
+        // cover the sights. No per-weapon data is involved. A hand that has
+        // not moved on the object keeps its last solution.
         Fvector trigger_local{};
         if (anchored) { inverse.transform_tiny(trigger_local,trigger_world); }
-        const bool fitted=!animated && holding && has_contact;
-        vr::GripCache& cache=m_vr_grip_cache[side];
+        // A held magazine keeps the reload animation's hand placement, but
+        // its fingers are always fitted to the magazine drawn: the
+        // animator's fingers, on another hands model or magazine, passed
+        // through some.
+        const bool magazine_fit=(exact || animated) && has_contact && grip_kind==vr::GripKind::Magazine;
+        const bool fitted=(!animated && !exact && (holding || item_held) && has_contact) || magazine_fit;
+        vr::CurlState& curls=m_vr_curls[side];
+        CTimer contact_timer;
+        const bool contact_timed=fitted && vr::ContactDebug()>0;
+        if (contact_timed) contact_timer.Start();
         vr::Frame hand_on;
         bool reuse=false;
         if (fitted)
         {
             hand_on=ToFrame(Fmatrix().mul_43(to_object,poses[wrist]));
-            reuse=cache.Check(hand_on,contact_object,squeeze);
+            reuse=curls.Check(hand_on,contact_object,contact_version,contact,squeeze,fit_trigger);
+            reuse=curls.dirty==0;
         }
-        else cache.Invalidate();
-        const bool warm=fitted && cache.valid && cache.object==contact_object;
-        CTimer contact_timer;
-        const bool contact_timed=fitted && vr::ContactDebug()>0;
-        if (contact_timed) contact_timer.Start();
-        const vr::CurlTable& prior=vr::GripPrior(grip_kind);
-        const auto object_point=[&](const Fvector& p) { Fvector q; to_object.transform_tiny(q,p); return V(q); };
-        const float radius=m_vr_finger_radius[side];
-        static const float joint_limit[3]={1.6f,1.7f,1.2f};
-        for (int digit=0;digit<5;++digit)
+        else curls.Reset();
+        const bool unchanged=fitted && curls.Unchanged(hand_on,contact);
+        // Opposition is the thumb's palmar abduction (in front of the palm);
+        // its flexion takes it across the palm. A pinch is mostly flexion.
+        const float opposition_goal=!fitted ? 0.f : pinching ? kPinchOpposition : 0.5f;
+        float target[vr::HandRig::kDigits][vr::HandRig::kJoints]={};
+        float target_opposition[vr::HandRig::kDigits]={};
+        vr::Frame fitted_frames[vr::HandRig::kDigits*vr::HandRig::kJoints];
+        // The fingers close first, then the thumb over them a thumb wrapped round the far side first would hold the fingers off the object.
+        static const int fit_order[vr::HandRig::kDigits]={1,2,3,4,0};
+        for (int digit:fit_order)
         {
             // Body models have three chains (thumb, index, the rest); the
             // first-person hands have five. Each chain is posed on its own,
             // the last three as "the rest".
             const int finger=std::min(digit,2);
-            u16 bones[4]; int count=0;
-            for (u16 id:m_vr_arm_order[side])
-                if (m_vr_digit[id]==digit && count<4) bones[count++]=id;
+            const int count=rig.digit[digit].count;
             if (!count) continue;
-            if (exact)
+            const u16* bones=m_vr_digit_bones[side][digit];
+            if (exact && !magazine_fit)
             {
                 // The animator's finger exactly (same skeleton).
                 for (int j=0;j<count;++j)
@@ -1049,20 +1344,20 @@ void player_legs_controller::pose_vr_arms(CActor* actor)
                     // Squeezing the trigger presses the index pad further.
                     if (weapon && finger==1 && j<2)
                     {
-                        Fvector axis; poses[wrist].transform_dir(axis,m_vr_curl_axis[side][1]);
+                        Fvector axis; poses[bones[j]].transform_dir(axis,F(m_vr_rig[side].digit[digit].joint[j].hinge));
                         RotateAbout(poses[bones[j]],axis,trigger*0.25f);
                     }
                 }
                 continue;
             }
-            if (animated)
+            if (animated && !magazine_fit)
             {
                 // Each joint turns its segment onto the animation's.
                 for (int j=0;j<count;++j)
                 {
-                    build(bones[j],0.f);
+                    bound(bones[j]);
                     Fmatrix& pose=poses[bones[j]];
-                    Fvector target; inverse.transform_dir(target,authored.finger[finger][std::min(j,2)]);
+                    Fvector target_dir; inverse.transform_dir(target_dir,authored.finger[finger][std::min(j,2)]);
                     Fvector local=m_vr_segment_local[bones[j]];
                     if (local.square_magnitude()<EPS_S)
                     {
@@ -1072,113 +1367,205 @@ void player_legs_controller::pose_vr_arms(CActor* actor)
                         to_local.transform_dir(local,m_vr_bind_local[bones[j]].c);
                     }
                     Fvector current; pose.transform_dir(current,local);
-                    pose=AimArmBone(pose,current,target,pose.c);
+                    pose=AimArmBone(pose,current,target_dir,pose.c);
                     // Squeezing the trigger presses the index pad further.
                     if (weapon && finger==1 && j<2)
                     {
-                        Fvector axis; poses[wrist].transform_dir(axis,m_vr_curl_axis[side][1]);
+                        Fvector axis; poses[bones[j]].transform_dir(axis,F(m_vr_rig[side].digit[digit].joint[j].hinge));
                         RotateAbout(pose,axis,trigger*0.3f);
                     }
                 }
                 continue;
             }
-            float curl[4]={};
-            for (int j=0;j<count;++j)
+            float* curl=target[digit];
+            float& opposition=target_opposition[digit];
+            if (!fitted)
             {
-                const int joint=std::min(j,2);
                 const float amount=finger==1 ? trigger : squeeze;
-                curl[j]=fitted ? prior[finger][joint] :
-                    relaxed[finger][joint]+(closed[finger][joint]-relaxed[finger][joint])*amount;
-            }
-            if (fitted && reuse)
-                for (int j=0;j<count;++j) curl[j]=cache.curl[digit][j];
-            // Weapon-hand index: the curl that brings its pad (middle and end
-            // segments) nearest the trigger blade.
-            else if (fitted && anchored && finger==1)
-            {
-                static const float index_shape[3]={0.9f,1.1f,0.7f};
-                float best=flt_max, chosen=0.f;
-                for (int step=0;step<=16;++step)
+                for (int j=0;j<count;++j)
                 {
-                    const float amount=0.1f*float(step);
-                    for (int k=0;k<count;++k) build(bones[k],index_shape[std::min(k,2)]*amount);
-                    const Fvector& tip_base=poses[bones[count-1]].c;
-                    Fvector tip=tip_base;
-                    if (count>1) tip.mad(Fvector().sub(tip_base,poses[bones[count-2]].c),0.6f);
-                    const float error=std::min(tip.distance_to_sqr(trigger_local),
-                        tip_base.distance_to_sqr(trigger_local));
-                    if (error<best) { best=error; chosen=amount; }
+                    const int joint=std::min(j,2);
+                    curl[j]=bind_curl[digit][j]+relaxed[finger][joint]+(closed[finger][joint]-relaxed[finger][joint])*amount;
                 }
-                for (int k=0;k<count;++k) curl[k]=index_shape[std::min(k,2)]*chosen;
+                continue;
             }
-            // Thumb: the lowest pose that stays clear of the surface, so it
-            // lies along the frame instead of standing over the sights. A
-            // held magazine has no sights and any tilt: it closes onto it.
-            else if (fitted && finger==0 && grip_kind!=vr::GripKind::Magazine)
+            if (!(curls.dirty&(1u<<digit)))
             {
-                float best_height=flt_max, best_clearance=-flt_max, chosen=0.f, clearest=0.f;
-                for (int step=0;step<=16;++step)
-                {
-                    const float amount=0.1f*float(step);
-                    for (int k=0;k<count;++k) build(bones[k],amount);
-                    float height=-flt_max, clearance=flt_max;
-                    for (int k=0;k<count;++k)
-                    {
-                        const vr::V3 point=object_point(poses[bones[k]].c);
-                        height=std::max(height,point.y);
-                        clearance=std::min(clearance,contact.Distance(point)-radius);
-                    }
-                    if (clearance>best_clearance) { best_clearance=clearance; clearest=amount; }
-                    if (clearance>0.f && height<std::min(best_height,ceiling)) { best_height=height; chosen=amount; }
-                }
-                const float amount=best_height<flt_max ? chosen : clearest;
-                for (int k=0;k<count;++k) curl[k]=amount;
+                for (int j=0;j<count;++j) curl[j]=curls.solved[digit][j];
+                opposition=curls.opposition[digit];
             }
-            else if (fitted)
+            else if (anchored && finger==1)
             {
-                // The tip continues the last joint's bind direction from its
-                // parent, in that joint's frame (fixed per bone).
-                Fvector tip_local{};
-                if (count>1)
-                {
-                    const Fmatrix& bind_local=m_vr_bind_local[bones[count-1]];
-                    Fmatrix rotation=bind_local; rotation.c.set(0,0,0);
-                    Fmatrix().invert(rotation).transform_dir(tip_local,bind_local.c);
-                }
-                vr::FitChain(curl,count,joint_limit,cache.curl[digit],warm,[&](int j, const float* angles)
-                {
-                    for (int k=j;k<count;++k) build(bones[k],angles[k]);
-                    // The segment this joint moves: to the next joint or tip.
-                    // The tip continues the last joint's bind direction from
-                    // its parent turned with that joint (the parent's segment
-                    // alone left its clearance the same at every curl).
-                    const Fvector& from=poses[bones[j]].c;
-                    Fvector to=from;
-                    if (j+1<count) to=poses[bones[j+1]].c;
-                    else if (j)
-                    {
-                        Fvector tip; poses[bones[j]].transform_dir(tip,tip_local);
-                        to.mad(tip,0.9f);
-                    }
-                    return vr::CapsuleClearance(contact,object_point(from),object_point(to),radius);
-                });
+                // Weapon-hand index: the curl that brings its pad to the
+                // trigger blade.
+                static const float index_bind[vr::HandRig::kJoints]={0.9f,1.1f,0.7f,0.7f};
+                float index_shape[vr::HandRig::kJoints];
+                for (int j=0;j<vr::HandRig::kJoints;++j) index_shape[j]=bind_curl[digit][j]+index_bind[j];
+                Fvector trigger_object; to_object.transform_tiny(trigger_object,trigger_local);
+                vr::TriggerCurl(contact,rig,digit,hand_on,V(trigger_object),index_shape,curl);
+                curls.touched[digit]=true;
             }
-            if (fitted)
-                for (int j=0;j<count;++j) cache.curl[digit][j]=curl[j];
+            else
+            {
+                vr::DigitGoal goal;
+                for (int j=0;j<count;++j) goal.rest[j]=bind_curl[digit][j]+rest[finger][std::min(j,2)];
+                if (item_held && pinching && digit==0)
+                {
+                    for (int j=0;j<3;++j) goal.rest[j]=bind_curl[0][j]+kPinchThumb[j];
+                }
+                // A power grip closes until contact, the thumb starting out
+                // of the palm's way; a pinch keeps its shapes.
+                goal.close_to_contact=!pinching;
+                if (digit==0) goal.open_opposition=-0.4f;
+                goal.opposition=digit==0 ? opposition_goal : 0.f;
+                // A held magazine or round has no sights and any tilt.
+                goal.has_ceiling=finger==0 && grip_kind!=vr::GripKind::Magazine && grip_kind!=vr::GripKind::Item;
+                goal.ceiling=ceiling;
+                goal.avoid_palm=true;
+                goal.palm_point=V(m_vr_knuckle_local[side])-V(m_vr_hand_basis[side][0])*0.055f;
+                goal.palm_end=V(m_vr_knuckle_local[side])-V(m_vr_hand_basis[side][0])*0.025f;
+                goal.neighbours=fitted_frames;
+                goal.neighbour_rig=&rig;
+                goal.neighbour_first=1;
+                goal.neighbour_count=digit ? digit : vr::HandRig::kDigits;
+                bool joint_touched[vr::HandRig::kJoints]={};
+                vr::FitDigit(contact,rig,digit,hand_on,goal,curl,opposition,joint_touched);
+                curls.touched[digit]=joint_touched[0] || joint_touched[1] || joint_touched[2] || joint_touched[3];
+            }
+            // The whole digit is checked last: contact outranks every goal,
+            // so a pose that ended inside the object is opened until clear.
+            if ((curls.dirty&(1u<<digit)) || !unchanged)
+                vr::OpenUntilClear(contact,rig,digit,hand_on,curl,opposition);
+            for (int j=0;j<count;++j) curls.solved[digit][j]=curl[j];
+            curls.opposition[digit]=opposition;
             // Squeezing the trigger presses the index pad a little further.
-            if (fitted && weapon && finger==1)
+            if (weapon && finger==1)
             {
-                curl[0]+=trigger*0.3f;
-                if (count>1) curl[1]+=trigger*0.3f;
+                vr::PressTrigger(contact,rig,digit,hand_on,trigger*0.3f,curl);
+                vr::OpenUntilClear(contact,rig,digit,hand_on,curl,opposition);
             }
-            for (int j=0;j<count;++j) build(bones[j],curl[j]);
+            rig.Pose(digit,hand_on,curl,opposition,&fitted_frames[digit*vr::HandRig::kJoints]);
         }
-        if (fitted && !reuse) cache.Store(hand_on,contact_object,squeeze);
+        if (anatomy_diagnostic)
+        {
+            curls.Release();
+            const unsigned phase=(Device.dwTimeGlobal/1800)%11;
+            const float time=float(Device.dwTimeGlobal%1800)/1800.f;
+            const float amount=0.5f-0.5f*std::cos(time*6.2831853f);
+            for (int d=0;d<vr::HandRig::kDigits;++d)
+            {
+                for (float& value:target[d]) value=0.f;
+                target_opposition[d]=0.f;
+                if ((phase>=1 && phase<=5 && d==int(phase)-1) || phase==10 || (phase==9 && d<2) || (phase==8 && d==0) || (phase==7 && d==0))
+                {
+                    target[d][0]=(d ? 0.8f : 0.4f)*amount;
+                    target[d][1]=(d ? 1.f : 0.6f)*amount;
+                    target[d][2]=(d ? 0.7f : 0.6f)*amount;
+                }
+                if (!d && (phase==6 || phase==8 || phase>=9)) target_opposition[d]=0.6f*amount;
+            }
+            static unsigned shown_phase[2]={~0u,~0u};
+            if (shown_phase[side]!=phase)
+            {
+                shown_phase[side]=phase;
+                Msg("* [VR anatomy] hand %d phase %u (0 neutral,1-5 digits,6 opposition,7 flexion,8 combined,9 pinch,10 fist)",side,phase);
+                for (int d=0;d<vr::HandRig::kDigits;++d) for (int j=0;j<rig.digit[d].count;++j)
+                {
+                    const auto& joint=rig.digit[d].joint[j];
+                    const u16 id=m_vr_digit_bones[side][d][j];
+                    Msg("* [VR anatomy] %s parent %u: bind local (%.5f %.5f %.5f), neutral local (%.5f %.5f %.5f), hinge (%.4f %.4f %.4f), limits %.3f..%.3f, length %.5f",
+                        m_model->LL_BoneName_dbg(id),unsigned(m_model->LL_GetData(id).GetParentID()),
+                        m_vr_bind_local[id].c.x,m_vr_bind_local[id].c.y,m_vr_bind_local[id].c.z,
+                        joint.local.c.x,joint.local.c.y,joint.local.c.z,joint.hinge.x,joint.hinge.y,joint.hinge.z,joint.lo,joint.hi,joint.length);
+                    const Fmatrix& bind=m_vr_bind_local[id];
+                    Msg("* [VR anatomy] bind basis I (%.4f %.4f %.4f) J (%.4f %.4f %.4f) K (%.4f %.4f %.4f); neutral I (%.4f %.4f %.4f) J (%.4f %.4f %.4f) K (%.4f %.4f %.4f)",
+                        bind.i.x,bind.i.y,bind.i.z,bind.j.x,bind.j.y,bind.j.z,bind.k.x,bind.k.y,bind.k.z,
+                        joint.local.i.x,joint.local.i.y,joint.local.i.z,joint.local.j.x,joint.local.j.y,joint.local.j.z,joint.local.k.x,joint.local.k.y,joint.local.k.z);
+                }
+            }
+        }
+        if ((exact || animated) && !magazine_fit) curls.Release();
+        else
+        {
+            if (fitted && !reuse) curls.Store(hand_on,contact_object,contact_version,contact,squeeze,fit_trigger);
+            // Held corrections are shown synchronously; only a transition
+            // back to a free hand may interpolate.
+            curls.Show(target,target_opposition,Device.fTimeDelta,fitted ? contact_object : nullptr);
+            for (int digit=0;digit<vr::HandRig::kDigits;++digit)
+                if (rig.digit[digit].count) pose_digit(digit,curls.shown[digit],curls.shown_opposition[digit]);
+            // vr_contact_debug 2: each fitted finger's bones, green where it
+            // rests on the surface, red where it met nothing.
+            if (fitted && (diagnostic==2 || diagnostic==5 || diagnostic==8))
+                for (int digit=0;digit<vr::HandRig::kDigits;++digit)
+                {
+                    const int count=rig.digit[digit].count;
+                    if (!count) continue;
+                    vr::Frame frames[vr::HandRig::kJoints];
+                    rig.Pose(digit,ToFrame(poses[wrist]),curls.shown[digit],curls.shown_opposition[digit],frames);
+                    const u32 colour=curls.touched[digit] ? 0xff30ff30 : 0xffff3030;
+                    for (int j=0;j<count;++j)
+                    {
+                        Fvector from, to;
+                        m_vr_arms_transform.transform_tiny(from,F(frames[j].c));
+                        m_vr_arms_transform.transform_tiny(to,F(rig.Tip(digit,j,frames[j])));
+                        vr::QueueDebugLine(from,to,colour);
+                    }
+                }
+        }
         if (contact_timed) VrContactTiming(1,contact_timer.GetElapsed_sec()*1e6f,reuse);
+        if (fitted && (diagnostic==6 || diagnostic==8))
+        {
+            Fmatrix object_to_arms; object_to_arms.mul_43(inverse,contact_world);
+            for (int d=0;d<vr::HandRig::kDigits;++d) for (int j=0;j<rig.digit[d].count;++j)
+                m_vr_contact_bones[side][d][j]=fitted_frames[d*vr::HandRig::kJoints+j].Then(ToFrame(object_to_arms));
+            m_vr_contact_bones_valid[side]=true;
+        }
+        if (diagnostic>=3)
+        {
+            const auto line=[&](const vr::V3& a,const vr::V3& b,u32 colour)
+            {
+                Fvector from,to;
+                m_vr_arms_transform.transform_tiny(from,F(a)); m_vr_arms_transform.transform_tiny(to,F(b));
+                vr::QueueDebugLine(from,to,colour);
+            };
+            const vr::Frame wrist_frame=ToFrame(poses[wrist]);
+            if (diagnostic==3 || diagnostic==4 || diagnostic==8)
+            {
+                line(wrist_frame.c,wrist_frame.c+wrist_frame.i*0.04f,0xffff3030);
+                line(wrist_frame.c,wrist_frame.c+wrist_frame.j*0.04f,0xff30ff30);
+                line(wrist_frame.c,wrist_frame.c+wrist_frame.k*0.04f,0xff3030ff);
+                const vr::V3 centre=wrist_frame.Apply(V(m_vr_knuckle_local[side])-V(m_vr_hand_basis[side][0])*0.035f);
+                const vr::V3 normal=wrist_frame.Rotate(V(m_vr_hand_basis[side][2]))*(side ? 1.f : -1.f);
+                const vr::V3 radial=wrist_frame.Rotate(V(m_vr_hand_basis[side][1]));
+                line(centre,centre+normal*0.045f,0xff00ffff); // palm
+                line(centre,centre-normal*0.045f,0xffff00ff); // dorsum
+                line(centre,centre+radial*0.045f,0xffffff00); // radial / thumb
+                line(centre,centre-radial*0.045f,0xffff8000); // ulnar / little
+            }
+            if (diagnostic==3 || diagnostic==8)
+                for (int d=0;d<vr::HandRig::kDigits;++d)
+                    for (int j=0;j<rig.digit[d].count;++j)
+                    {
+                        const vr::Frame bone=ToFrame(poses[m_vr_digit_bones[side][d][j]]);
+                        line(bone.c,bone.c+bone.i*0.012f,0xffff3030);
+                        line(bone.c,bone.c+bone.j*0.012f,0xff30ff30);
+                        line(bone.c,bone.c+bone.k*0.012f,0xff3030ff);
+                        const vr::V3 axis=bone.Rotate(rig.digit[d].joint[j].hinge);
+                        line(bone.c,bone.c+axis*0.025f,0xff00ffff);
+                        vr::V3 previous=vr::Normalized(bone.Rotate(rig.digit[d].joint[j].tip))*0.016f;
+                        for (int n=1;n<=6;++n)
+                        {
+                            const vr::V3 next=vr::RotateVector(vr::Normalized(bone.Rotate(rig.digit[d].joint[j].tip))*0.016f,axis,n*0.1f);
+                            line(bone.c+previous,bone.c+next,0xffffffff); previous=next;
+                        }
+                        if (!d && !j) line(bone.c,bone.c+bone.Rotate(rig.digit[0].opposition)*0.03f,0xffff00ff);
+                    }
+        }
         for (u16 id:m_vr_arm_bones[side])
             m_model->LL_GetBoneInstance(id).set_callback(bctCustom,VrArmBonePose,&poses[id],true);
         for (u16 id:m_vr_arm_order[side])
             m_model->LL_GetBoneInstance(id).set_callback(bctCustom,VrArmBonePose,&poses[id],true);
+        g_vr_arm_held[side]=true;
     }
     // Both hands drawn at one place (a duplicate hand at one controller):
     // logged with what placed each.
@@ -1195,6 +1582,28 @@ void player_legs_controller::pose_vr_arms(CActor* actor)
         }
     }
     apply_vr_arm_bones();
+    if (vr::ContactDebug()==6 || vr::ContactDebug()==8)
+    {
+        float error=0.f;
+        for (int side=0;side<2;++side) if (solved[side]) for (int d=0;d<vr::HandRig::kDigits;++d)
+            for (int j=0;j<m_vr_rig[side].digit[d].count;++j)
+            {
+                const u16 id=m_vr_digit_bones[side][d][j];
+                const Fmatrix& actual=m_model->LL_GetTransform(id);
+                // Independently convert the actual object-space collision
+                // frames, not just the matrices supplied to the callback.
+                const Fmatrix expected=m_vr_contact_bones_valid[side] ? FromFrame(m_vr_contact_bones[side][d][j]) : m_vr_bone_poses[id];
+                error=std::max(error,actual.c.distance_to(expected.c));
+                error=std::max(error,0.03f*actual.i.distance_to(expected.i));
+                error=std::max(error,0.03f*actual.j.distance_to(expected.j));
+                error=std::max(error,0.03f*actual.k.distance_to(expected.k));
+                Fvector a,b; m_vr_arms_transform.transform_tiny(a,actual.c); m_vr_arms_transform.transform_tiny(b,expected.c);
+                vr::QueueDebugLine(a,b,error>0.00025f ? 0xffff0000 : 0xff00ff00);
+            }
+        static u32 last_report=0;
+        if (Device.dwTimeGlobal-last_report>1000)
+        { last_report=Device.dwTimeGlobal; Msg("* [VR anatomy] rendered/collision bone discrepancy %.4f mm (position and 30 mm basis probes)",error*1000.f); }
+    }
 }
 
 void player_legs_controller::copy_bones_from_actor(CActor* actor)
@@ -1710,6 +2119,20 @@ void player_legs_controller::measure_vr_body_profile()
     if (m_vr_pelvis>=m_vr_body_bind.size()) return;
     const Fvector pelvis=m_vr_body_bind[m_vr_pelvis].c;
     xr_vector<Fvector> points;
+    // A bone's vertices are those of every face it bends: a torso bone's
+    // include the far corners of faces it shares with the arms. On some
+    // outfits (stalker_merc_2) the sleeves reached 55-72 cm out at the
+    // flanks and pushed the quick slots half a metre out. A vertex the arms
+    // bend too moves with them: it is no part of the torso's outline.
+    const auto before=[](const Fvector& a, const Fvector& b)
+    { return a.x!=b.x ? a.x<b.x : a.y!=b.y ? a.y<b.y : a.z<b.z; };
+    xr_vector<Fvector> arm_points;
+    {
+        BodyPointCollector arm_collector(arm_points);
+        for (u16 id=0;id<count && id<m_vr_body_bind.size();++id)
+            if (m_vr_body_hidden[id]==2 || m_vr_body_hidden[id]==3) m_vr_body->EnumBoneVertices(arm_collector,id);
+        std::sort(arm_points.begin(),arm_points.end(),before);
+    }
     for (u16 id=0;id<count && id<m_vr_body_bind.size();++id)
     {
         if (m_vr_body_hidden[id] || !vr_body_descends(id,m_vr_pelvis)) continue;
@@ -1719,6 +2142,7 @@ void player_legs_controller::measure_vr_body_profile()
         m_vr_body->EnumBoneVertices(collector,id);
         for (const Fvector& bind_point:points)
         {
+            if (std::binary_search(arm_points.begin(),arm_points.end(),bind_point,before)) continue;
             Fvector p; p.sub(bind_point,pelvis);
             const int band=int(floorf((p.y+0.30f)/0.05f));
             if (band<0 || band>=kBodyBands) continue;
@@ -1728,6 +2152,20 @@ void player_legs_controller::measure_vr_body_profile()
             float& reach=m_vr_body_profile[size_t(band)*kBodySectors+sector];
             reach=std::max(reach,_sqrt(p.x*p.x+p.z*p.z));
         }
+    }
+    // The outline where the belt and quick slots sit (20-45 cm above the
+    // pelvis), per sector from straight ahead clockwise (left side last):
+    // an outfit's pouches or tanks push the places out where it reaches far.
+    for (int band=10;band<=14;++band)
+    {
+        string256 line{};
+        for (int s=0;s<kBodySectors;++s)
+        {
+            string16 cell;
+            xr_sprintf(cell,"%s%2.0f",s ? " " : "",m_vr_body_profile[size_t(band)*kBodySectors+s]*100.f);
+            xr_strcat(line,cell);
+        }
+        Msg("* [VR body] outline %s at %2d cm: %s",m_vr_body_visual.c_str(),band*5-30,line);
     }
 }
 

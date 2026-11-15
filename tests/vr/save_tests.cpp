@@ -4,6 +4,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include "check.h"
+#include "../../src/xrGame/VrContactWorkers.h"
+#include <future>
+#include <atomic>
 
 // A cartridge: its ammo type and a serial number, so every round is traced.
 struct Round { int type; int serial; };
@@ -11,6 +14,50 @@ using Rounds=std::vector<Round>;
 
 int main()
 {
+    // Wait must cover worker completion and destruction of its captures.
+    {
+        vr::ContactWorkers workers;
+        std::atomic<int> destroyed{0};
+        auto capture=std::shared_ptr<int>(new int(1),[&](int* p){delete p; ++destroyed;});
+        workers.Start([capture]{});
+        capture.reset();
+        workers.Wait();
+        CHECK(destroyed==1);
+        for (int n=0;n<20;++n) workers.Start([&]{++destroyed;});
+        workers.Wait();
+        CHECK(destroyed==21);
+    }
+    // Returning detached rounds in the same frame as native reload queues
+    // an empty box for drop must leave that condemned box empty. A valid
+    // box receives only its available capacity; the rest needs a new box.
+    struct Box
+    {
+        unsigned m_boxCurr, m_boxSize;
+        bool dropped=false, destroyed=false;
+        bool IsInvalid() const { return dropped || destroyed; }
+    };
+    Box pending{0,30,true,false}, dead{0,30,false,true}, valid{28,30};
+    unsigned remainder=0;
+    for (int round=0;round<5;++round)
+        if (!vr::TopUpAmmoBox(&pending) && !vr::TopUpAmmoBox(&dead) && !vr::TopUpAmmoBox(&valid)) ++remainder;
+    CHECK(pending.m_boxCurr==0 && dead.m_boxCurr==0 && valid.m_boxCurr==30 && remainder==3);
+    CHECK(!vr::TopUpAmmoBox<Box>(nullptr));
+    pending.dropped=false; // native UpdateDropItem cleared it before deferred rejection
+    CHECK(!vr::TopUpAmmoBox(&pending) && pending.m_boxCurr==0);
+    for (bool chambered:{false,true})
+    {
+        Rounds live={{0,10},{0,11}};
+        const size_t before=live.size();
+        live.push_back({1,12});
+        vr::PreserveChamberAfterAppend(live,before,chambered);
+        CHECK(live.size()==3);
+        CHECK(live.back().serial==(chambered ? 11 : 12));
+        live.pop_back(); // firing/extraction uses the same native end
+        CHECK(live.back().serial==(chambered ? 12 : 11));
+    }
+    Rounds empty;
+    vr::PreserveChamberAfterAppend(empty,0,true);
+    CHECK(empty.empty());
     const auto same=[](const Round& a, const Round& b) { return a.type==b.type; };
     // Policy-only reload -> normalization -> transient reinitialization:
     // detached rounds are real owners, and the chamber is already included

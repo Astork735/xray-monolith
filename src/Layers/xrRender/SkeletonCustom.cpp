@@ -686,6 +686,15 @@ void CKinematics::EnumBoneVertices(SEnumVerticesCallback& C, u16 bone_id)
 		LL_GetChild(i)->EnumBoneVertices(C, bone_id);
 }
 
+void CKinematics::EnumChildVertices(SEnumVerticesCallback& C, u16 child)
+{
+	// Each face is filed under the bones that skin it: by every bone, once
+	// per bone it names (the caller takes the outline, not a count).
+	if (child >= children.size()) return;
+	for (u16 bone = 0; bone < LL_BoneCount(); ++bone)
+		LL_GetChild(child)->EnumBoneVertices(C, bone);
+}
+
 #include "cl_intersect.h"
 
 DEFINE_VECTOR(Fobb, OBBVec, OBBVecIt);

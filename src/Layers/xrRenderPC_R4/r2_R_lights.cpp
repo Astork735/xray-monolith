@@ -136,6 +136,8 @@ void CRender::render_lights(light_Package& LP)
 			{
 				stats.s_merged ++;
 				L_spot_s.push_back(L);
+				// VR: its shadow map only if its volume is visible this view.
+				vr_predicate(L);
 				Target->phase_smap_spot(L);
 				RCache.set_xform_world(Fidentity);
 				RCache.set_xform_view(L->X.S.view);
@@ -160,6 +162,9 @@ void CRender::render_lights(light_Package& LP)
 					PIX_EVENT(SHADOWED_LIGHTS_RENDER_SORTED);
 					r_dsgraph_render_sorted(); // strict-sorted geoms
 				}
+				// The caster occlusion test in svis.end is never predicated:
+				// a skipped test would read as a hidden caster.
+				vr_predicate(nullptr);
 			}
 			else
 			{
@@ -186,8 +191,10 @@ void CRender::render_lights(light_Package& LP)
 			L->vis_update();
 			if (L->vis.visible)
 			{
+				vr_predicate(L);
 				Target->accum_point(L);
 				render_indirect(L);
+				vr_predicate(nullptr);
 			}
 		}
 
@@ -202,8 +209,10 @@ void CRender::render_lights(light_Package& LP)
 			if (L->vis.visible)
 			{
 				LR.compute_xf_spot(L);
+				vr_predicate(L);
 				Target->accum_spot(L);
 				render_indirect(L);
+				vr_predicate(nullptr);
 			}
 		}
 
@@ -216,6 +225,7 @@ void CRender::render_lights(light_Package& LP)
 			PIX_EVENT(ACCUM_VOLUMETRIC);
 			for (u32 it = 0; it < L_spot_s.size(); it++)
 			{
+				vr_predicate(L_spot_s[it]);
 				Target->accum_spot(L_spot_s[it]);
 				render_indirect(L_spot_s[it]);
 
@@ -236,6 +246,7 @@ void CRender::render_lights(light_Package& LP)
 					if (RImplementation.o.ssfx_volumetric)
 						Target->set_viewport_size(HW.pContext, w, h);
 				}
+				vr_predicate(nullptr);
 			}
 
 			L_spot_s.clear();
@@ -253,8 +264,10 @@ void CRender::render_lights(light_Package& LP)
 			Lvec[pid]->vis_update();
 			if (Lvec[pid]->vis.visible)
 			{
+				vr_predicate(Lvec[pid]);
 				render_indirect(Lvec[pid]);
 				Target->accum_point(Lvec[pid]);
+				vr_predicate(nullptr);
 			}
 		}
 		Lvec.clear();
@@ -271,8 +284,10 @@ void CRender::render_lights(light_Package& LP)
 			if (Lvec[pid]->vis.visible)
 			{
 				LR.compute_xf_spot(Lvec[pid]);
+				vr_predicate(Lvec[pid]);
 				render_indirect(Lvec[pid]);
 				Target->accum_spot(Lvec[pid]);
+				vr_predicate(nullptr);
 			}
 		}
 		Lvec.clear();
@@ -290,6 +305,9 @@ void CRender::render_indirect(light* L)
 
 	xr_vector<light_indirect>& Lvec = L->indirect;
 	if (Lvec.empty()) return;
+	// Bounced light reaches beyond the light's own volume: never skipped with
+	// it (VR light predication).
+	VrUnpredicated unpredicated;
 	// VR capture only (vr_perf_capture); nested in LightAccum.
 	vr::PerfScope timing(vr::PerfStage::LightIndirect, true);
 	float LE = L->color.intensity();

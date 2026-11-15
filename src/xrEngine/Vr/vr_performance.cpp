@@ -16,6 +16,12 @@ namespace vr
 namespace
 {
 constexpr unsigned PacketCount = 8, EventCount = 256, NoView = 3;
+// Occlusion queries of a culling capture: enough for every light volume of
+// both eyes for several frames while earlier results arrive.
+constexpr unsigned LightQueryCount = 1024;
+// Fragments at or below which the desktop's light test calls a light hidden
+// (light_vis.cpp, cullfragments).
+constexpr std::uint64_t HiddenFragments = 4;
 constexpr unsigned TotalStage = PerfStageCount;
 static_assert(PerfStageCount <= 64, "Performance masks must cover every stage");
 const char* const names[] = {"wait_frame", "begin_frame", "tracking", "input", "ui_wait",
@@ -23,7 +29,8 @@ const char* const names[] = {"wait_frame", "begin_frame", "tracking", "input", "
     "post", "left_eye", "right_eye", "scope", "eye_wait", "depth_copy", "eye_mirror", "ui_mirror",
     "end_frame", "present", "tail", "post_ao", "post_sky", "post_combine", "post_water",
     "post_forward", "post_bloom", "post_scatter", "post_blur", "post_grade", "post_aa", "post_final",
-    "light_shadow", "light_accum", "light_volumetric", "light_indirect"};
+    "light_shadow", "light_accum", "light_volumetric", "light_indirect", "volumetric_blur", "rain_wet",
+    "post_pp", "hom_dry_run"};
 static_assert(sizeof(names) / sizeof(*names) == PerfStageCount, "Update performance column names");
 struct Event
 {
@@ -41,19 +48,28 @@ struct Packet
     std::uint64_t generation = 0;
     bool begun = false, pending = false;
 };
+struct LightQuery
+{
+    ID3D11Query* query = nullptr;
+    std::size_t sample = PerfMaxFrames;
+    std::uint64_t generation = 0;
+    bool shadowed = false, pending = false;
+};
 enum class Request { None, Start, Stop };
 struct Capture
 {
     PerfSample samples[PerfMaxFrames];
     Packet packets[PacketCount];
+    LightQuery lights[LightQueryCount];
     ID3D11Device* device = nullptr;
     ID3D11DeviceContext* context = nullptr;
     std::size_t count = 0;
     std::uint64_t generation = 0, device_generation = 0;
     std::int64_t frequency = 0, origin = 0, previous = 0, frame_start = 0;
-    unsigned cursor = 0;
+    unsigned cursor = 0, light_cursor = 0;
     int active_packet = -1;
     bool recording = false, gpu_available = false, dumped = false;
+    bool cull = false, request_cull = false, light_queries = false, legacy = false, predicate_hint = false;
     Request request = Request::None;
 } capture;
 thread_local PerfSample* frame = nullptr;
@@ -108,8 +124,35 @@ void ReleaseQueries(bool lost)
         for (auto& event : packet.events) { Release(event.begin); Release(event.end); }
         packet = {};
     }
+    for (auto& light : capture.lights) { Release(light.query); light = {}; }
     capture.active_packet = -1;
     capture.gpu_available = false;
+    capture.light_queries = false;
+}
+bool CreateLightQueries()
+{
+    if (!capture.device) return false;
+    D3D11_QUERY_DESC desc{D3D11_QUERY_OCCLUSION, 0};
+    for (auto& light : capture.lights)
+        if (FAILED(capture.device->CreateQuery(&desc, &light.query))) return false;
+    return true;
+}
+void PollLight(LightQuery& light)
+{
+    if (!light.pending || !capture.context) return;
+    UINT64 fragments = 0;
+    const HRESULT result = capture.context->GetData(light.query, &fragments, sizeof(fragments),
+        D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    if (result == S_FALSE) return;
+    light.pending = false;
+    if (FAILED(result) || light.generation != capture.generation || light.sample >= capture.count) return;
+    auto& sample = capture.samples[light.sample];
+    ++sample.light_tested;
+    if (fragments <= HiddenFragments)
+    {
+        ++sample.light_hidden;
+        if (light.shadowed) ++sample.shadowed_hidden;
+    }
 }
 bool CreateQueries()
 {
@@ -175,6 +218,8 @@ void PollPacket(Packet& packet)
 void PollQueries()
 {
     for (auto& packet : capture.packets) PollPacket(packet);
+    if (capture.light_queries)
+        for (auto& light : capture.lights) PollLight(light);
 }
 void Append(char* line, std::size_t size, std::size_t& used, const char* format, ...)
 {
@@ -186,21 +231,53 @@ void Append(char* line, std::size_t size, std::size_t& used, const char* format,
     if (count < 0 || std::size_t(count) >= size - used) used = size;
     else used += std::size_t(count);
 }
+// The dump goes to the engine log and, in the game, to a file of its own
+// that the next launch does not overwrite.
+FILE* OpenDumpFile()
+{
+#ifdef XR_VR_TEST
+    return nullptr;
+#else
+    SYSTEMTIME time{};
+    GetLocalTime(&time);
+    string64 name;
+    xr_sprintf(name, "vr_perf_%04u%02u%02u_%02u%02u%02u.log", time.wYear, time.wMonth, time.wDay, time.wHour,
+        time.wMinute, time.wSecond);
+    string_path path;
+    if (FS.path_exist("$logs$")) FS.update_path(path, "$logs$", name);
+    else xr_strcpy(path, name);
+    FILE* file = std::fopen(path, "w");
+    if (file) Msg("* [VR perf] writing the capture to %s", path);
+    else Msg("! [VR perf] cannot write %s; the capture is in this log only", path);
+    return file;
+#endif
+}
+void Emit(FILE* file, const char* text)
+{
+    Msg("* [VR perf] %s", text);
+    if (file) std::fprintf(file, "* [VR perf] %s\n", text);
+}
 void Dump()
 {
     if (capture.dumped) return;
     // Explicit stop only: never perform log I/O during a captured interval.
     PollQueries();
-    Msg("* [VR perf] capture,%llu,frames,%u,version,4", static_cast<unsigned long long>(capture.generation),
-        static_cast<unsigned>(capture.count));
-    char line[2000];
+    FILE* file = OpenDumpFile();
+    // Msg holds 2048 characters including the prefix.
+    char line[2030];
     std::size_t used = 0;
+    Append(line, sizeof(line), used, "capture,%llu,frames,%u,version,5",
+        static_cast<unsigned long long>(capture.generation), static_cast<unsigned>(capture.count));
+    Emit(file, line);
+    used = 0;
     Append(line, sizeof(line), used, "columns,sequence,engine_frame,start_ms,interval_ms,elapsed_ms,period_ms,"
         "predicted_time,width,height,should_render,scene_rendered,desktop_active,aborted,wait_result,begin_result,"
-        "end_result,gpu_state,gpu_total_ms,cpu_mask,gpu_mask,draws_left,draws_right,draws_scope,shadow_lights");
+        "end_result,gpu_state,gpu_total_ms,cpu_mask,gpu_mask,draws_left,draws_right,draws_scope,shadow_lights,"
+        "legacy,cull,lights_point,lights_spot,lights_shadowed,lights_volumetric,hom_tested,hom_hidden,"
+        "light_issued,light_tested,light_hidden,shadowed_hidden");
     for (unsigned stage = 0; stage < PerfStageCount; ++stage) Append(line, sizeof(line), used, ",cpu_%s_ms", names[stage]);
     for (unsigned stage = 0; stage < PerfStageCount; ++stage) Append(line, sizeof(line), used, ",gpu_%s_ms", names[stage]);
-    if (used < sizeof(line)) Msg("* [VR perf] %s", line);
+    if (used < sizeof(line)) Emit(file, line);
     for (std::size_t i = 0; i < capture.count; ++i)
     {
         const auto& s = capture.samples[i];
@@ -212,13 +289,19 @@ void Dump()
             unsigned(s.scene_rendered), unsigned(s.desktop_active), unsigned(s.aborted), s.wait_result,
             s.begin_result, s.end_result, unsigned(s.gpu_state), s.gpu_total_ms,
             static_cast<unsigned long long>(s.cpu_mask), static_cast<unsigned long long>(s.gpu_mask), s.draws[0], s.draws[1], s.draws[2], s.shadow_lights);
+        Append(line, sizeof(line), used, ",%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u", unsigned(s.legacy), unsigned(s.cull),
+            s.lights_point, s.lights_spot, s.lights_shadowed, s.lights_volumetric, s.hom_tested, s.hom_hidden,
+            s.light_issued, s.light_tested, s.light_hidden, s.shadowed_hidden);
         for (unsigned stage = 0; stage < PerfStageCount; ++stage)
             Append(line, sizeof(line), used, ",%.6f", s.cpu_ms[stage]);
         for (unsigned stage = 0; stage < PerfStageCount; ++stage)
             Append(line, sizeof(line), used, ",%.6f", s.gpu_mask & (std::uint64_t(1) << stage) ? s.gpu_ms[stage] : -1.0);
-        if (used < sizeof(line)) Msg("* [VR perf] %s", line);
+        if (used < sizeof(line)) Emit(file, line);
     }
-    Msg("* [VR perf] end,%llu", static_cast<unsigned long long>(capture.generation));
+    used = 0;
+    Append(line, sizeof(line), used, "end,%llu", static_cast<unsigned long long>(capture.generation));
+    Emit(file, line);
+    if (file) std::fclose(file);
     capture.dumped = true;
 }
 void FinishFrame(bool aborted)
@@ -248,10 +331,11 @@ void PerfDetach()
     if (frame) frame->aborted = true;
     capture.recording = false;
 }
-void PerfRequestStart()
+void PerfRequestStart(bool cull)
 {
     if (capture.recording || capture.request == Request::Start) return;
     capture.request = Request::Start;
+    capture.request_cull = cull;
 }
 void PerfRequestStop() { capture.request = Request::Stop; }
 void PerfPrintStatus()
@@ -259,8 +343,9 @@ void PerfPrintStatus()
     const char* state = capture.request == Request::Start ? "start requested" :
         capture.recording ? "recording" :
         capture.count && !capture.dumped ? "stopped, not dumped (stop writes it to the log)" : "idle/ready";
-    Msg("* [VR perf] %s: %u/%u frames; vr_perf_capture start|stop|status", state,
-        static_cast<unsigned>(capture.count), static_cast<unsigned>(PerfMaxFrames));
+    Msg("* [VR perf] %s%s: %u/%u frames; legacy %u; hint %u; vr_perf_capture start [cull]|stop|status|legacy 0/1|hint 0/1",
+        state, capture.recording && capture.cull ? " (culling counters)" : "", static_cast<unsigned>(capture.count),
+        static_cast<unsigned>(PerfMaxFrames), unsigned(capture.legacy), unsigned(capture.predicate_hint));
 }
 void PerfBeginFrame(unsigned engine_frame)
 {
@@ -281,6 +366,14 @@ void PerfBeginFrame(unsigned engine_frame)
         capture.dumped = false;
         capture.gpu_available = CreateQueries();
         if (!capture.gpu_available) ReleaseQueries(false);
+        capture.cull = capture.request_cull;
+        capture.light_cursor = 0;
+        capture.light_queries = capture.cull && CreateLightQueries();
+        if (capture.cull && !capture.light_queries)
+        {
+            for (auto& light : capture.lights) { Release(light.query); light = {}; }
+            Msg("! [VR perf] no occlusion queries for the light counters");
+        }
         capture.origin = Ticks();
         capture.recording = capture.frequency > 0;
         capture.request = Request::None;
@@ -295,6 +388,8 @@ void PerfBeginFrame(unsigned engine_frame)
     frame->engine_frame = engine_frame;
     frame->start_ms = Milliseconds(now - capture.origin);
     frame->interval_ms = capture.previous ? Milliseconds(now - capture.previous) : -1;
+    frame->legacy = capture.legacy;
+    frame->cull = capture.cull;
     capture.previous = capture.frame_start = now;
     view = NoView;
 }
@@ -350,6 +445,46 @@ void PerfEndFrame()
 void PerfAddDraws(unsigned value) { if (frame && view < 3) frame->draws[view] += value; }
 void PerfAddShadowLights(unsigned value) { if (frame) frame->shadow_lights += value; }
 bool PerfFrameActive() { return frame != nullptr; }
+void PerfAddLights(unsigned point, unsigned spot, unsigned shadowed)
+{
+    if (!frame || view >= 2) return;
+    frame->lights_point += point; frame->lights_spot += spot; frame->lights_shadowed += shadowed;
+}
+void PerfAddVolumetricLight() { if (frame && view < 2) ++frame->lights_volumetric; }
+bool PerfCullActive() { return frame && capture.cull && view < 2; }
+void PerfAddHom(bool hidden)
+{
+    if (!PerfCullActive()) return;
+    ++frame->hom_tested;
+    if (hidden) ++frame->hom_hidden;
+}
+int PerfLightQueryBegin(bool shadowed)
+{
+    if (!PerfCullActive()) return -1;
+    ++frame->light_issued;
+    if (!capture.light_queries || !capture.context) return -1;
+    const unsigned index = capture.light_cursor++ % LightQueryCount;
+    auto& light = capture.lights[index];
+    PollLight(light);
+    if (light.pending) return -1; // its result has not arrived: this light goes untested
+    light.sample = std::size_t(frame - capture.samples);
+    light.generation = capture.generation;
+    light.shadowed = shadowed;
+    capture.context->Begin(light.query);
+    return int(index);
+}
+void PerfLightQueryEnd(int index)
+{
+    if (index < 0 || unsigned(index) >= LightQueryCount || !capture.light_queries || !capture.context) return;
+    auto& light = capture.lights[index];
+    if (light.pending || light.generation != capture.generation) return;
+    capture.context->End(light.query);
+    light.pending = true;
+}
+void PerfSetLegacy(bool value) { capture.legacy = value; }
+bool PerfLegacy() { return capture.legacy; }
+void PerfSetPredicateHint(bool value) { capture.predicate_hint = value; }
+bool PerfPredicateHint() { return capture.predicate_hint; }
 
 PerfScope::PerfScope(PerfStage stage, bool gpu) : m_stage(static_cast<unsigned>(stage))
 {
@@ -417,7 +552,7 @@ namespace vr
 {
 void PerfAttach(ID3D11Device*, ID3D11DeviceContext*) {}
 void PerfDetach() {}
-void PerfRequestStart() {}
+void PerfRequestStart(bool) {}
 void PerfRequestStop() {}
 void PerfPrintStatus() {}
 void PerfBeginFrame(unsigned) {}
@@ -431,6 +566,16 @@ void PerfEndFrame() {}
 void PerfAddDraws(unsigned) {}
 void PerfAddShadowLights(unsigned) {}
 bool PerfFrameActive() { return false; }
+void PerfAddLights(unsigned, unsigned, unsigned) {}
+void PerfAddVolumetricLight() {}
+bool PerfCullActive() { return false; }
+void PerfAddHom(bool) {}
+int PerfLightQueryBegin(bool) { return -1; }
+void PerfLightQueryEnd(int) {}
+void PerfSetLegacy(bool) {}
+bool PerfLegacy() { return false; }
+void PerfSetPredicateHint(bool) {}
+bool PerfPredicateHint() { return false; }
 PerfScope::PerfScope(PerfStage, bool) {}
 PerfScope::~PerfScope() {}
 PerfViewScope::PerfViewScope(unsigned) {}

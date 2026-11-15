@@ -590,6 +590,7 @@ void CRender::destroy()
 	_RELEASE(q_sync_point[i]);
 
 	HWOCC.occq_destroy();
+	vr_predicates_release();
 	xr_delete(Models);
 	xr_delete(Target);
 	PSLibrary.OnDestroy();
@@ -629,6 +630,7 @@ void CRender::reset_begin()
 
 	xr_delete(Target);
 	HWOCC.occq_destroy();
+	vr_predicates_release();
 	//_RELEASE					(q_sync_point[1]);
 	//_RELEASE					(q_sync_point[0]);
 	for (u32 i = 0; i < HW.Caps.iGPUNum; ++i)

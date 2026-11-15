@@ -723,6 +723,8 @@ namespace crash_saving {
 
 void CActor::net_Destroy()
 {
+    WaitVrContactJobs();
+	ReleaseVrPickup(*this);
 	vr::ForgetGameplayBody(this);
 	ReleaseVrHandBodies(*this);
 	ReleaseVrFloorMagazines();
@@ -786,6 +788,7 @@ void CActor::net_Destroy()
 void CActor::net_Relcase(CObject* O)
 {
 	VERIFY(O);
+	ForgetVrPickupObject(*this,O);
 	CGameObject* GO = smart_cast<CGameObject*>(O);
 	if (GO && m_pObjectWeLookingAt == GO)
 	{

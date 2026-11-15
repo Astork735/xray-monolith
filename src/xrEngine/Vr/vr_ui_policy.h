@@ -139,9 +139,14 @@ inline bool CancelUiClickOnPointerChange(bool surface_changed, bool hand_changed
 struct UiScrollRepeat
 {
     float accumulated = 0.f;
-    int Step(float axis, float dt)
+    bool wait_for_neutral = false;
+    int Step(float axis, float dt, bool selecting = false)
     {
-        if (std::fabs(axis) < 0.3f) { accumulated = 0.f; return 0; }
+        // A trigger click must not also wheel the list. Require a neutral
+        // stick after selection so a held deflection cannot jump on release.
+        if (selecting) { accumulated = 0.f; wait_for_neutral = true; return 0; }
+        if (std::fabs(axis) < 0.3f) { accumulated = 0.f; wait_for_neutral = false; return 0; }
+        if (wait_for_neutral) return 0;
         if (accumulated == 0.f) accumulated = axis > 0.f ? 1.f : -1.f;
         else accumulated += axis*std::min(dt, 0.1f)*12.f;
         int steps = 0;

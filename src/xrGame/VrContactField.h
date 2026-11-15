@@ -96,7 +96,7 @@ public:
     void Build(const std::vector<Tri>& tris, float cell=0.0025f, float band=0.012f, int threads=1)
     {
         *this=ContactField();
-        m_cell=cell; m_band=band; m_scale=255.f/band;
+        m_cell=cell; m_band=band; m_scale=255.f/band; m_inv_side=1.f/(cell*kBrick); m_inv_scale=band/255.f;
         if (tris.empty()) return;
         V3 lo=tris[0].a, hi=lo;
         for (const Tri& t:tris) { lo=Min(lo,Min(t.a,Min(t.b,t.c))); hi=Max(hi,Max(t.a,Max(t.b,t.c))); }
@@ -153,9 +153,8 @@ public:
     float Distance(const V3& p) const
     {
         if (!m_bricks) return m_band;
-        const float side=m_cell*kBrick;
         const V3 local=p-m_origin;
-        const float bx=local.x/side, by=local.y/side, bz=local.z/side;
+        const float bx=local.x*m_inv_side, by=local.y*m_inv_side, bz=local.z*m_inv_side;
         if (bx<0 || by<0 || bz<0) return m_band;
         const int x=int(bx), y=int(by), z=int(bz);
         if (x>=m_dims[0] || y>=m_dims[1] || z>=m_dims[2]) return m_band;
@@ -170,7 +169,7 @@ public:
         const float c00=c[0]+(c[1]-c[0])*fx, c10=c[sy]+(c[sy+1]-c[sy])*fx;
         const float c01=c[sz]+(c[sz+1]-c[sz])*fx, c11=c[sz+sy]+(c[sz+sy+1]-c[sz+sy])*fx;
         const float c0=c00+(c10-c00)*fy, c1=c01+(c11-c01)*fy;
-        return (c0+(c1-c0)*fz)/m_scale;
+        return (c0+(c1-c0)*fz)*m_inv_scale;
     }
     // Direction of increasing clearance (unit, or zero far from surfaces).
     V3 Gradient(const V3& p) const
@@ -253,6 +252,7 @@ private:
     V3 m_origin;
     int m_dims[3]={0,0,0};
     float m_cell=0.0025f, m_band=0.012f, m_scale=255.f/0.012f;
+    float m_inv_side=1.f/(0.0025f*kBrick), m_inv_scale=0.012f/255.f;
     size_t m_bricks=0;
     std::vector<uint16_t> m_index;
     std::vector<uint8_t> m_data;

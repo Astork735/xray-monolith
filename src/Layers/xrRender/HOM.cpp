@@ -8,6 +8,7 @@
 #include "../../xrEngine/GameFont.h"
 
 #include "dxRenderDeviceRender.h"
+#include "../../xrEngine/Vr/vr_performance.h"
 
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
@@ -259,7 +260,17 @@ void CHOM::Render_DB(CFrustum& base)
 
 void CHOM::Render(CFrustum& base)
 {
-	if (g_vr_rendering_eye || !bEnabled) return;
+	if (g_vr_rendering_eye)
+	{
+		vr_dry = bEnabled && vr::PerfCullActive();
+		if (!vr_dry) return;
+		vr::PerfScope timing(vr::PerfStage::HomDryRun);
+		Raster.clear();
+		Render_DB(base);
+		Raster.propagade();
+		return;
+	}
+	if (!bEnabled) return;
 
 	Device.Statistic->RenderCALC_HOM.Begin();
 	Raster.clear();
@@ -373,6 +384,12 @@ BOOL CHOM::visible(sPoly& P)
 	for (u32 it = 1; it < P.size(); it++)
 		if (xform_b1(min, max, z, m_xform_01, P[it].x, P[it].y, P[it].z)) return TRUE;
 	return Raster.test(min.x, min.y, max.x, max.y, z);
+}
+
+void CHOM::vr_dry_count(Fbox& box)
+{
+	if (!vr_dry || !bEnabled || !g_vr_rendering_eye) return;
+	vr::PerfAddHom(!box.contains(Device.vCameraPosition) && !_visible(box, m_xform_01));
 }
 
 void CHOM::Disable()

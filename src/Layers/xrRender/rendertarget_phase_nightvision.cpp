@@ -1,4 +1,11 @@
 #include "stdafx.h"
+#if defined(USE_DX11)
+#include "../../xrEngine/Vr/vr_night_vision.h"
+extern Fvector4 ps_dev_param_7, ps_dev_param_8;
+// dxRenderDeviceRender.cpp: an eye's night-vision tubes by angle.
+void vr_night_vision_tubes(ID3D11RenderTargetView* target, ID3D11ShaderResourceView* image,
+	ID3D11ShaderResourceView* blur, const vr::NightVisionParams& params);
+#endif
 
 void CRenderTarget::phase_nightvision()
 {
@@ -40,6 +47,16 @@ void CRenderTarget::phase_nightvision()
 	pv->set(float(w), 0, d_Z, d_W, C, p1.x, p0.y); pv++;
 	RCache.Vertex.Unlock(4, g_combine->vb_stride);
 
+#if defined(USE_DX11)
+	// A VR eye (vr_night_vision.h): Beef's shader would mask to tubes of
+	// half the image's height, nearly all of an eye's field. It processes
+	// the whole image here and the tubes are masked by angle after it. The
+	// scope's view keeps it whole (it is seen through the tube).
+	const bool vr_eye = g_vr_rendering_eye;
+	const Fvector4 vr_saved_7 = ps_dev_param_7, vr_saved_8 = ps_dev_param_8;
+	if (vr_eye) vr::NightVisionWholeImage(&ps_dev_param_7.x, &ps_dev_param_8.x);
+#endif
+
 	//Set pass
 	RCache.set_Element(s_nightvision->E[ps_r2_nightvision]);
 
@@ -47,6 +64,17 @@ void CRenderTarget::phase_nightvision()
 	RCache.set_Geometry(g_combine);
 	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
 	
+#if defined(USE_DX11)
+	if (vr_eye)
+	{
+		ps_dev_param_7 = vr_saved_7; ps_dev_param_8 = vr_saved_8;
+		CRT* blur = rt_blur_2._get();
+		if (g_vr_eye_index >= 0)
+			vr_night_vision_tubes(dest_rt->pRT, rt_Generic_0->pTexture->get_SRView(),
+				blur && blur->pTexture._get() ? blur->pTexture->get_SRView() : nullptr,
+				vr::NightVisionFromShaderParams(&vr_saved_7.x, &vr_saved_8.x));
+	}
+#endif
 #if defined(USE_DX10) || defined(USE_DX11)
 	HW.pContext->CopyResource(rt_Generic_0->pTexture->surface_get(), dest_rt->pTexture->surface_get());
 #endif

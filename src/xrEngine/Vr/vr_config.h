@@ -61,12 +61,18 @@ extern float vr_ui_distance;        // metres from the eyes to the menu and inve
 extern float vr_hud_distance;       // metres from the eyes to the in-game HUD (ammo, messages)
 extern float vr_hud_scale;          // in-game HUD size: its panel's width over the menu's 1.5 m
 extern float vr_message_text_size;  // PDA message text on the HUD, times the usual size (1 = as on desktop)
-extern int vr_body_tracking;        // 1 = Meta body tracking (via VDXR) shapes elbows, shoulders and torso
+extern int vr_body_tracking;        // 1 = Meta body tracking (via VDXR); effective only with vr_body 1
 extern float vr_body_tracking_min_confidence; // the tracker's confidence (0..1) it needs to be used
 extern int vr_body_tracking_debug;  // 1 = log the tracked joints once a second
 extern int vr_seated_reach;         // 0 off, 1 when seated (auto), 2 whenever the real floor is nearer
 extern float vr_shoulder_width;     // m between the shoulder joints; 0 = measured by body tracking
 extern float vr_arm_length;         // m from shoulder joint to wrist; 0 = measured by body tracking
+
+namespace vr
+{
+// Preserve both saved settings; hiding the body only suspends tracking.
+inline bool BodyTrackingEnabled() { return vr_body != 0 && vr_body_tracking != 0; }
+}
 
 // Result of parsing "-vr" / "-novr" plus the saved preference.
 extern EVrLaunchMode g_vr_launch_mode;

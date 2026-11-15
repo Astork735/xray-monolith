@@ -587,6 +587,11 @@ namespace crash_saving {
     extern void _save_impl();
 }
 
+// When the VR loading prompt appeared, and how long it shows before a
+// controller may continue (VrLoadingPrompt).
+static u32 g_vr_loading_prompt_shown=0;
+static constexpr u32 vr_loading_prompt_min_ms=500;
+
 void CGamePersistent::game_loaded()
 {
 	if (Device.dwPrecacheFrame <= 2)
@@ -601,6 +606,7 @@ void CGamePersistent::game_loaded()
 			m_intro = xr_new<CUISequencer>();
 			m_intro->Start("game_loaded");
             m_vr_loading_prompt=true;
+            g_vr_loading_prompt_shown=Device.dwTimeContinual;
 			Msg("intro_start game_loaded");
 			m_intro->m_on_destroy_event.bind(this, &CGamePersistent::update_game_loaded);
 
@@ -651,7 +657,21 @@ bool CGamePersistent::VrLoadingPrompt(bool confirm)
 {
     if (!m_vr_loading_prompt || !m_intro || !m_intro->IsActive() ||
         !g_pGameLevel || !g_pGameLevel->bReady || !pInput || pInput->CurrentIR()!=m_intro) return false;
-    if (confirm) m_intro->Stop(); // existing unpause, intro and script callbacks
+    if (confirm)
+    {
+        // Not before the player exists and the prompt has been seen: its
+        // dismissal runs scripts that use the actor (OnLoadingScreenDismissed).
+        // A reload after death showed the prompt before the actor spawned; a
+        // grip resting near its threshold confirmed it at once, and a mod's
+        // callback crashed on a nil db.actor. The press is taken; another
+        // one continues.
+        if (!Actor() || Device.dwTimeContinual-g_vr_loading_prompt_shown<vr_loading_prompt_min_ms)
+        {
+            Msg("* [VR] loading prompt: not yet (%s)",Actor() ? "just shown" : "the actor has not spawned");
+            return true;
+        }
+        m_intro->Stop(); // existing unpause, intro and script callbacks
+    }
     return true;
 }
 

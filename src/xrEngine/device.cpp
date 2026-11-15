@@ -39,6 +39,7 @@
 #ifdef VR_ENABLED
 #include "Vr/vr_stereo.h"
 #include "Vr/vr_system.h"
+#include <thread>
 #endif
 
 #pragma comment( lib, "d3dx9.lib" )
@@ -480,6 +481,19 @@ void CRenderDevice::on_idle()
 	}
 
 #ifdef VR_ENABLED
+    // Cap VR frame starts before xrWaitFrame predicts tracking, never between
+    // sampling the poses and submitting the eyes. Runtime pacing still applies.
+    using FrameClock = std::chrono::steady_clock;
+    static FrameClock::time_point last_vr_frame{};
+    if (CVrSystem::Get().IsActive() && ps_framelimiter > 0)
+    {
+        const auto interval = std::chrono::duration_cast<FrameClock::duration>(
+            std::chrono::duration<double>(1.0 / ps_framelimiter));
+        if (last_vr_frame != FrameClock::time_point{})
+            std::this_thread::sleep_until(last_vr_frame + interval);
+        last_vr_frame = FrameClock::now();
+    }
+    else last_vr_frame = FrameClock::time_point{};
     vr::PrepareStereoSimulation();
 #endif
     {

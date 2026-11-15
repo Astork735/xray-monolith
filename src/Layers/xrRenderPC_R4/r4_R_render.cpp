@@ -118,6 +118,7 @@ void CRender::render_main(Fmatrix& m_ViewProjection, bool _fportals)
 				if (lod > EPS_L)
 				{
 					vis_data& vis = L->get_homdata();
+					if (phase == PHASE_NORMAL) HOM.vr_dry_count(vis.box);
 					if (HOM.visible(vis)) Lights.add_light(L);
 				}
 				continue ;
@@ -140,6 +141,7 @@ void CRender::render_main(Fmatrix& m_ViewProjection, bool _fportals)
 					vis_data& v_orig = ((dxRender_Visual*)renderable->renderable.visual)->vis;
 					vis_data v_copy = v_orig;
 					v_copy.box.xform(renderable->renderable.xform);
+					if (phase == PHASE_NORMAL) HOM.vr_dry_count(v_copy.box);
 					BOOL bVisible = HOM.visible(v_copy);
 					v_orig.marker = v_copy.marker;
 					v_orig.accept_frame = v_copy.accept_frame;
@@ -175,6 +177,71 @@ void CRender::render_main(Fmatrix& m_ViewProjection, bool _fportals)
 			if (!g_vr_rendering_eye && g_hud->RenderCamAttachedUIQuery())
 				r_dsgraph_render_cam_ui();
 		}
+	}
+}
+
+VrUnpredicated::VrUnpredicated() : predicate(RImplementation.vr_predicate_on)
+{
+	if (predicate) HW.pContext->SetPredication(nullptr, FALSE);
+}
+VrUnpredicated::~VrUnpredicated()
+{
+	if (predicate) HW.pContext->SetPredication(predicate, FALSE);
+}
+
+void CRender::vr_light_predicate(light* L)
+{
+	L->vr_predicate = nullptr;
+	// Lights drawn in HUD space and lights the camera is inside are always
+	// drawn, as the desktop's test treats them.
+	if (!g_vr_rendering_eye || vr::PerfLegacy() || o.dx10_msaa || L->get_hud_mode() || !L->vr_testable()) return;
+	const u32 slot = Target->vr_view_slot();
+	xr_vector<ID3D11Predicate*>& pool = vr_predicates[slot];
+	u32& used = vr_predicates_used[slot];
+	if (used == pool.size())
+	{
+		D3D11_QUERY_DESC desc{D3D11_QUERY_OCCLUSION_PREDICATE,
+			vr_predicate_hint ? UINT(D3D11_QUERY_MISC_PREDICATEHINT) : 0u};
+		ID3D11Predicate* predicate = nullptr;
+		if (FAILED(HW.pDevice->CreatePredicate(&desc, &predicate)) || !predicate) return;
+		pool.push_back(predicate);
+	}
+	ID3D11Predicate* predicate = pool[used++];
+	L->xform_calc();
+	RCache.set_xform_world(L->m_xform);
+	// A shadowed light can draw light shafts in the air, in front of the sky
+	// or a far wall: depth only. Other lights light geometry only (stencil).
+	if (L->flags.bShadow)
+		RCache.set_Stencil(FALSE);
+	else
+		RCache.set_Stencil(TRUE, D3DCMP_LESSEQUAL, 0x01, 0xff, 0x00);
+	HW.pContext->Begin(predicate);
+	Target->draw_volume(L);
+	HW.pContext->End(predicate);
+	L->vr_predicate = predicate;
+	L->vr_predicate_view = vr_predicate_view;
+}
+
+void CRender::vr_predicate(light* L)
+{
+	ID3D11Predicate* predicate = L && L->vr_predicate && L->vr_predicate_view == vr_predicate_view ?
+		L->vr_predicate : nullptr;
+	if (predicate == vr_predicate_on) return;
+	// FALSE: draws are skipped when the predicate's result is false (no
+	// sample of the light's volume passed).
+	HW.pContext->SetPredication(predicate, FALSE);
+	vr_predicate_on = predicate;
+}
+
+void CRender::vr_predicates_release()
+{
+	if (vr_predicate_on && HW.pContext) HW.pContext->SetPredication(nullptr, FALSE);
+	vr_predicate_on = nullptr;
+	for (u32 slot = 0; slot < 4; ++slot)
+	{
+		for (ID3D11Predicate*& predicate : vr_predicates[slot]) _RELEASE(predicate);
+		vr_predicates[slot].clear();
+		vr_predicates_used[slot] = 0;
 	}
 }
 
@@ -466,6 +533,18 @@ void CRender::Render()
 	Target->phase_occq();
 	LP_normal.clear();
 	LP_pending.clear();
+	// VR light predication: this view's predicates start over. Nothing is
+	// predicated outside render_lights (the device state was cleared for
+	// this view, too).
+	++vr_predicate_view;
+	vr_predicate_on = nullptr;
+	// A changed kind (vr_perf_capture hint) makes new pools.
+	if (vr_predicate_hint != vr::PerfPredicateHint())
+	{
+		vr_predicates_release();
+		vr_predicate_hint = vr::PerfPredicateHint();
+	}
+	if (g_vr_rendering_eye) vr_predicates_used[Target->vr_view_slot()] = 0;
 	if (RImplementation.o.dx10_msaa)
 		RCache.set_ZB(RImplementation.Target->rt_MSAADepth->pZRT);
 	{
@@ -478,6 +557,7 @@ void CRender::Render()
 		stats.l_shadowed = LP.v_shadowed.size();
 		stats.l_unshadowed = LP.v_point.size() + LP.v_spot.size();
 		stats.l_total = stats.l_shadowed + stats.l_unshadowed;
+		vr::PerfAddLights(unsigned(LP.v_point.size()), unsigned(LP.v_spot.size()), unsigned(LP.v_shadowed.size()));
 
 		// perform tests
 		count = _max(count, LP.v_point.size());
@@ -488,6 +568,7 @@ void CRender::Render()
 			if (it < LP.v_point.size())
 			{
 				light* L = LP.v_point[it];
+				vr_light_predicate(L);
 				L->vis_prepare();
 				if (L->vis.pending) LP_pending.v_point.push_back(L);
 				else LP_normal.v_point.push_back(L);
@@ -495,6 +576,7 @@ void CRender::Render()
 			if (it < LP.v_spot.size())
 			{
 				light* L = LP.v_spot[it];
+				vr_light_predicate(L);
 				L->vis_prepare();
 				if (L->vis.pending) LP_pending.v_spot.push_back(L);
 				else LP_normal.v_spot.push_back(L);
@@ -502,6 +584,7 @@ void CRender::Render()
 			if (it < LP.v_shadowed.size())
 			{
 				light* L = LP.v_shadowed[it];
+				vr_light_predicate(L);
 				L->vis_prepare();
 				if (L->vis.pending) LP_pending.v_shadowed.push_back(L);
 				else LP_normal.v_shadowed.push_back(L);
@@ -586,6 +669,7 @@ void CRender::Render()
 	//	TODO: DX10: Implement DX10 rain.
 	if (ps_r2_ls_flags.test(R3FLAG_DYN_WET_SURF))
 	{
+		vr::PerfScope timing(vr::PerfStage::RainWet, true);
 		PIX_EVENT(DEFER_RAIN);
 		render_rain();
 	}
@@ -708,6 +792,7 @@ void CRender::Render()
 	}
 
 	{
+		vr::PerfScope timing(vr::PerfStage::VolumetricBlur, true);
 		if (RImplementation.o.ssfx_volumetric)
 			Target->phase_ssfx_volumetric_blur();
 	}

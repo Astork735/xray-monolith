@@ -551,14 +551,36 @@ extern ENGINE_API bool vr_scope_target(unsigned width, unsigned height);
 // smaller ones. False when that is not possible (render at eye size).
 extern ENGINE_API bool vr_scope_resize_begin(unsigned size);
 extern ENGINE_API void vr_scope_resize_end();
-// Draws the scope's view on a disc into the current eye: clip holds the four
-// corners in clip space (top-left, top-right, bottom-left, bottom-right);
-// params: brightness, offset x/y, unused, and mode (0 lens, 1 red dot).
-extern ENGINE_API void vr_scope_lens(const float* clip, const float* params);
+// Draws the scope's view on its lens into the current eye: clip holds the
+// four corners in clip space (top-left, top-right, bottom-left,
+// bottom-right); params: brightness, unused x2, depth test, and mode (0
+// lens, 1 red dot). geometry (12 floats, the lens' frame: x right, y up, z
+// along the scope, metres): the eye x, y, z and the eye relief; the lens'
+// half width and height, its field's half-angle tangent, 1 for a screen;
+// the exit pupil's full and dark radii, 2 unused. Null: a screen.
+extern ENGINE_API void vr_scope_lens(const float* clip, const float* params, const float* geometry = nullptr);
 // The reticle texture the next scope lens draws over its view (a game
 // texture file; null for the plain duplex crosshair) and the part of it to
 // use (texels x1, y1, x2, y2; null for all of it).
-extern ENGINE_API void vr_scope_reticle(const char* texture, const float* rect = nullptr);
+// optics (12 floats, null for none): the reticle's source (vr::ReticleSource),
+// the part of its height the lens shows (vr::ReticleCrop), its 3D-scope type,
+// the image (vr::ScopeImage), the lens colour (r, g, b), a time in seconds
+// (night vision grain), the lens' width and height as parts of the larger,
+// 1 for a rectangular lens, 1 for a red dot's reticle (source 3) that is an
+// atlas of marks (the mark switch's cell is shown).
+extern ENGINE_API void vr_scope_reticle(const char* texture, const float* rect = nullptr,
+    const float* optics = nullptr);
+// The texture the next red dot (vr_scope_lens mode 1) draws, filling its
+// quad, added over the scene; null for the plain dot. window (4 floats, null
+// for none): the sight's glass in the quad (centre x, y, half width, height
+// in its -1..1 coordinates); the texture is seen only through it.
+// atlas: the texture holds several marks; the one markswitch_current names
+// (of markswitch_count) is drawn, as 3DSS's mark_adjust does.
+extern ENGINE_API void vr_reflex_reticle(const char* texture, const float* window = nullptr, bool atlas = false);
+// After the scope's view rendered: turns it into a thermal image (image 2
+// white-hot, 3 colour) from that view's heat and depth. False when it could
+// not (the view is left as rendered).
+extern ENGINE_API bool vr_scope_thermal(int image);
 // Darkens the current eye beyond a view angle: params are the projection's
 // _11, _22, _31, _32, the strength (0..1), and a uniform fade to black over
 // the whole eye (0..1; a head inside a wall).

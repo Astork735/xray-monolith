@@ -117,19 +117,40 @@ inline bool ClaimHolds(bool active, bool in_queued_slot, bool wield_pending)
 // --- Choosing what a hand takes ---------------------------------------------
 
 constexpr float grab_touch = 0.12f;        // on an item: within this of its box
+// The use pointer's range (F on doors, characters, stashes).
 constexpr float pointer_range = 2.f;
 constexpr float pointer_min = 0.05f;
 constexpr float pointer_tolerance = 0.07f; // aside per metre along (about 4 degrees)
+
+// One reach for the item names and the pointer that pulls items: an item is
+// named exactly when the pointer can take it. Within `reach` of the head
+// across the floor (the Item Name Range, vr_label_range), from 2 m below the
+// eyes to 0.5 m above them; measured at the item's origin, as the names are.
+constexpr float item_reach_below = 2.f, item_reach_above = 0.5f;
+inline bool ItemInReach(const V3& head, const V3& item, float reach)
+{
+    const float dy = item.y - head.y;
+    if (dy < -item_reach_below || dy > item_reach_above) return false;
+    const float dx = item.x - head.x, dz = item.z - head.z;
+    return dx*dx + dz*dz <= reach*reach;
+}
+// How far a hand's ray looks for items: far enough to meet any item in
+// reach (down at the feet, the hand half a metre from the head); ItemInReach
+// then decides.
+inline float ItemRayRange(float reach)
+{
+    return std::sqrt(reach*reach + item_reach_below*item_reach_below) + 0.5f;
+}
 
 // An item centre within the pointer's cone: along the ray within range, and
 // aside of it by no more than its radius plus the tolerance. angle (aside per
 // along) ranks candidates, smallest first. dir must be unit length.
 inline bool PointerCone(const V3& origin, const V3& dir, const V3& centre, float radius,
-    float& along, float& angle)
+    float& along, float& angle, float range = pointer_range)
 {
     const V3 to = (centre - origin);
     along = Dot(to, dir);
-    if (along < pointer_min || along > pointer_range) return false;
+    if (along < pointer_min || along > range) return false;
     const V3 on_ray = {origin.x + dir.x*along, origin.y + dir.y*along, origin.z + dir.z*along};
     const float aside = Length((centre - on_ray));
     if (aside > radius + along*pointer_tolerance) return false;

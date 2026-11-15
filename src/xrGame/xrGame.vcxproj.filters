@@ -9444,6 +9444,9 @@
     <ClCompile Include="VrPickup.cpp">
       <Filter>Core\Client\Objects\items &amp; weapons\Weapons</Filter>
     </ClCompile>
+    <ClCompile Include="VrItemContact.cpp">
+      <Filter>Core\Client\Objects\items &amp; weapons\Weapons</Filter>
+    </ClCompile>
     <ClCompile Include="VrHandBodies.cpp">
       <Filter>Core\Client\Objects\items &amp; weapons\Weapons</Filter>
     </ClCompile>

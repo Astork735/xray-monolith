@@ -2,19 +2,14 @@
 #include "VrVec.h"
 #include <cmath>
 #include <cfloat>
+#include <cstdint>
 
 namespace vr
 {
-// Places on the player's body a hand reaches to for an item. Offsets are in
-// a yaw-only frame at the tracked head (x right, y up, z forward, metres).
-// Items ride the belt 16 cm above the holster height, on the body rather than
-// out in front of it, spread around the waist between the pistol holster
-// (right hip) and the ammunition pouch (left hip); the sideways spread follows
-// the configured hip width. The PDA rides flat on the chest on the off-hand
-// side and the binoculars hang from their strap on the other. Four pockets
-// hold the quick-use items (quick slots 1-4, left to right), around the front
-// of the stomach above the belt. Every place is at least 14 cm from the next
-// one, the holster and the pouch, so a hand is clearly at one of them.
+// Body equipment positions: x right, y up, z forward, in metres.
+// The visible-body and fallback layouts share the same angles and heights.
+// Quick slots stay left-to-right; the PDA and ammo supply keep their belt
+// positions for either hand. The remaining role equipment mirrors.
 enum BodySlotKind
 {
     BodyKnife, BodyGrenade, BodyBolt, BodyBinoculars, BodyDetector, BodyInventory, BodyPda,
@@ -22,6 +17,35 @@ enum BodySlotKind
     BodySlotCount
 };
 inline bool IsPocket(int kind) { return kind >= BodyPocket1 && kind <= BodyPocket4; }
+
+// Belt draws already claim a hand. A knife drawn by inventory, key or save
+// gains the same hold only once its tracked holding hand grips it. Keep a
+// queued draw's claim until activation lands, and never adopt a knife that
+// is already being put away or replaced. Returns true when that hand opens.
+inline bool UpdateBeltGrip(int& hand, uint16_t& item, uint16_t active, uint16_t queued,
+    uint16_t knife, int knife_hand, const bool* tracked, const bool* grip)
+{
+    constexpr uint16_t none=uint16_t(-1);
+    if (hand>=0 && item!=active && item!=queued) hand=-1;
+    if (hand<0 && knife!=none && knife==active && active==queued &&
+        knife_hand>=0 && knife_hand<2 && tracked[knife_hand] && grip[knife_hand])
+    {
+        hand=knife_hand;
+        item=knife;
+    }
+    return hand>=0 && tracked[hand] && !grip[hand];
+}
+
+// Place a model with an arbitrary authored origin at its actual box centre.
+// The basis may already include scale and a mirrored body's yaw.
+template<class Matrix, class Vector>
+inline void CenterBodyModel(Matrix& pose, const Vector& centre, const Vector& target)
+{
+    const V3 world{pose.i.x*centre.x+pose.j.x*centre.y+pose.k.x*centre.z,
+        pose.i.y*centre.x+pose.j.y*centre.y+pose.k.y*centre.z,
+        pose.i.z*centre.x+pose.j.z*centre.y+pose.k.z*centre.z};
+    pose.c.x=target.x-world.x; pose.c.y=target.y-world.y; pose.c.z=target.z-world.z;
+}
 
 // Head position plus a local offset in the yaw frame whose forward is the
 // horizontal direction (fx, fz). X-Ray is left-handed: right = up x forward.
@@ -34,75 +58,52 @@ inline V3 BodyToWorld(const V3& head, float fx, float fz, const V3& local)
     return {head.x + rx*local.x + fx*local.z, head.y + local.y, head.z + rz*local.x + fz*local.z};
 }
 
-// How far the belt sits above the holster height.
-constexpr float belt_raise = 0.16f;
-
-// Laid out for a right-handed player; mirrored left to right for a
-// left-handed one (holster and pouch swap hips too).
-inline V3 BodySlotLocal(int kind, float hip_height, float hip_width = 0.22f, bool mirrored = false)
-{
-    // The chest places do not widen with the hips.
-    const float hand = mirrored ? -1.f : 1.f, belt = -hip_height + belt_raise, side = hand*hip_width/0.22f;
-    const float chest = -0.28f*hip_height/0.72f;
-    switch (kind)
-    {
-    // Around the waist, hugging it: 12 cm to each side at the front (with
-    // the hip width), 2 cm in front of the eyes; 21 cm at the sides, 16 cm
-    // behind the eyes there (the knife and the device, well back on the
-    // hips), so a hand reaching out in front of the stomach is at none of them.
-    case BodyGrenade:    return {-0.12f*side, belt, 0.02f};       // front left
-    case BodyBolt:       return {0.12f*side, belt, 0.02f};        // front right
-    case BodyDetector:   return {-0.21f*side, belt, -0.16f};      // above and behind the pouch
-    case BodyKnife:      return {0.21f*side, belt, -0.16f};       // above and behind the holster
-    case BodyBinoculars: return {0.12f*hand, chest, -0.01f};      // on the chest, weapon-hand side
-    case BodyInventory:  return {-0.18f*hand, -0.10f, -0.17f};    // over the off-hand shoulder
-    case BodyPda:        return {-0.12f*hand, chest, -0.01f};     // on the chest, off-hand side
-    case BodyPocket1: case BodyPocket2: case BodyPocket3: case BodyPocket4:
-    {
-        // On an arc around the stomach 13 cm above the belt, quick slot 1
-        // on the left for either hand: two at the sides, two to the front.
-        static const V3 arc[4] = {{-0.20f, 0.f, -0.05f}, {-0.07f, 0.f, 0.02f},
-                                       {0.07f, 0.f, 0.02f}, {0.20f, 0.f, -0.05f}};
-        const V3& place = arc[kind - BodyPocket1];
-        return {place.x, belt + 0.13f, place.z};
-    }
-    default:             return {0.f, 0.f, 0.f};
-    }
-}
-
-// With the full body shown the places sit on it, where looking down past
-// the belly sees them: each a direction round the pelvis (radians, 0
-// forward, + toward the weapon hand) and a height above it, all within 75
-// degrees of forward. The slot code puts each body_slot_margin outside
-// the measured body. The belt carries the grenade and bolt at the front,
-// the detector and knife at the sides; the binoculars ride the lower chest,
-// the PDA higher and nearer the middle, on the flat of the chest where its
-// bottom edge clears the pockets (stomach) below it; the ammunition pouch
-// the off-hand hip. False for a place that keeps its head-relative spot
-// (the inventory, over the shoulder).
+// Heights above the pelvis and angles around it: zero is forward, positive
+// is right. Models rest against the measured outfit; no added forward offset.
 struct BodyPlace { float angle, height; };
 constexpr float body_slot_margin = 0.07f;
-constexpr int BodyPouch = BodySlotCount;  // the pouch, for BodySlotOnBody only
+constexpr int BodyPouch = BodySlotCount;
+// How far in from its place a slot sits: the PDA lies on the belt, the bolt
+// pouch 2 cm closer to the body (its grab point and its pouch).
+inline float BodySlotInset(int kind) { return kind==BodyPda ? 0.03f : kind==BodyBolt ? 0.02f : 0.f; }
 inline bool BodySlotOnBody(int kind, bool mirrored, BodyPlace& place)
 {
     constexpr float deg = 3.14159265f/180.f;
     const float hand = mirrored ? -1.f : 1.f;
     switch (kind)
     {
-    case BodyGrenade:    place = {-30.f*deg*hand, 0.16f}; return true;
-    case BodyBolt:       place = {30.f*deg*hand, 0.16f}; return true;
-    case BodyDetector:   place = {-70.f*deg*hand, 0.16f}; return true;
-    case BodyKnife:      place = {70.f*deg*hand, 0.16f}; return true;
-    case BodyPda:        place = {-28.f*deg*hand, 0.45f}; return true;
-    case BodyBinoculars: place = {40.f*deg*hand, 0.40f}; return true;
-    // Quick slot 1 on the left for either hand.
-    case BodyPocket1:    place = {-60.f*deg, 0.29f}; return true;
-    case BodyPocket2:    place = {-20.f*deg, 0.29f}; return true;
-    case BodyPocket3:    place = {20.f*deg, 0.29f}; return true;
-    case BodyPocket4:    place = {60.f*deg, 0.29f}; return true;
-    case BodyPouch:      place = {-60.f*deg*hand, 0.f}; return true;
+    case BodyGrenade:    place = {-35.f*deg*hand, 0.20f}; return true;
+    case BodyBolt:       place = {35.f*deg*hand, 0.20f}; return true;
+    case BodyDetector:   place = {-90.f*deg*hand, 0.24f}; return true;
+    case BodyKnife:      place = {90.f*deg*hand, 0.24f}; return true;
+    case BodyPda:        place = {0.f, 0.10f}; return true;
+    case BodyBinoculars: place = {45.f*deg*hand, 0.48f}; return true;
+    // Quick slot numbering stays left-to-right, regardless of weapon hand.
+    case BodyPocket1:    place = {-68.f*deg, 0.32f}; return true;
+    case BodyPocket2:    place = {-30.f*deg, 0.34f}; return true;
+    case BodyPocket3:    place = {30.f*deg, 0.34f}; return true;
+    case BodyPocket4:    place = {68.f*deg, 0.32f}; return true;
+    // Above the physical left thigh, beside the central belt PDA. Keeping
+    // this station fixed makes it reachable with either weapon hand.
+    case BodyPouch:      place = {-55.f*deg, 0.02f}; return true;
     default:             return false;
     }
+}
+
+// Without a body mesh, approximate its cross-section around an axis 20 cm
+// behind the eyes. Chest width stays fixed; belt width follows hip_width.
+// BodySlotAnchor applies shoulder-width scaling to chest and pocket places.
+inline V3 BodySlotLocal(int kind, float hip_height, float hip_width = 0.22f, bool mirrored = false)
+{
+    const float hand=mirrored ? -1.f : 1.f;
+    if (kind==BodyInventory) return {-0.18f*hand,-0.10f,-0.17f};
+    BodyPlace place;
+    if (!BodySlotOnBody(kind,mirrored,place)) return {0.f,0.f,0.f};
+    const bool chest=kind==BodyBinoculars;
+    const float width=chest ? 0.22f : hip_width;
+    const float inset=BodySlotInset(kind);
+    return {std::sin(place.angle)*(width-inset),place.height-hip_height,
+        std::cos(place.angle)*(0.18f-inset)-0.20f};
 }
 
 // Where a held item meets the mouth: the hand's grip centre a little in
@@ -110,6 +111,14 @@ inline bool BodySlotOnBody(int kind, bool mirrored, BodyPlace& place)
 // for mouth_dwell_ms is eaten, drunk or applied.
 constexpr float mouth_reach = 0.12f;
 constexpr unsigned mouth_dwell_ms = 300;
+// Zero means outside the mouth zone. Encode the start as (now + 1),
+// decoding before subtraction so an even clock tick cannot underflow.
+inline bool MouthDwell(unsigned now, bool inside, unsigned& since)
+{
+    if (!inside) { since = 0; return false; }
+    if (!since) { since = now + 1u; return false; }
+    return now - (since - 1u) >= mouth_dwell_ms;
+}
 inline V3 MouthPoint(const V3& head, float fx, float fz)
 {
     return BodyToWorld(head, fx, fz, {0.f, -0.08f, 0.08f});

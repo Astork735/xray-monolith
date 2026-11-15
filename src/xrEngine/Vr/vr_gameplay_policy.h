@@ -1,5 +1,6 @@
 #pragma once
 #include <cmath>
+#include <cstdint>
 #include <algorithm>
 
 namespace vr
@@ -12,6 +13,26 @@ inline void FilterStick(float& x, float& y, float deadzone)
     const float amount = (std::min(length, 1.f) - deadzone) / (1.f - deadzone);
     x *= amount / length; y *= amount / length;
 }
+struct StanceState
+{
+    bool armed=false, timing=false;
+    uint32_t since=0;
+    void Reset() { armed=timing=false; }
+    int Step(bool active, float x, float y, uint32_t now)
+    {
+        if (!active || !std::isfinite(x) || !std::isfinite(y)) { Reset(); return 0; }
+        if (std::abs(y)<0.35f)
+        {
+            if (!timing) { since=now; timing=true; }
+            if (uint32_t(now-since)>=150) armed=true;
+            return 0;
+        }
+        timing=false;
+        if (!armed || std::abs(y)<0.75f || std::abs(y)<1.5f*std::abs(x)) return 0;
+        armed=false;
+        return y>0 ? 1 : -1;
+    }
+};
 struct TurnState
 {
     bool armed = false;

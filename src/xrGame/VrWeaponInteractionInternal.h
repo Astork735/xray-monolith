@@ -1,11 +1,12 @@
 #pragma once
 // Shared by the VR weapon and hands translation units split from
-// VrWeaponInteraction.cpp (VrPickup, VrHandBodies, VrFloorMagazines,
+// VrWeaponInteraction.cpp (VrPickup, VrItemContact, VrHandBodies, VrFloorMagazines,
 // VrBodyAnchors, VrWeaponUpdate): their small helpers (namespace vrwi) and the
 // per-frame steps UpdateVrWeapons runs. Not for use outside them.
 #include "VrWeaponInteraction.h"
 #include "VrPickupPolicy.h"
 #include "VrWeaponModel.h"
+#include "VrContactWorkers.h"
 
 class CPhysicsShellHolder;
 class CPhysicsShell;
@@ -14,11 +15,11 @@ namespace collide { struct rq_result; }
 
 namespace vrwi
 {
-// The contact surface of a weapon's world model (held without a measured
-// HUD model), named `name`: built on a worker thread once per model for the
-// session, null until it is ready. Built on the game thread, a first grab of
-// each GAMMA weapon froze the game for a moment.
-std::shared_ptr<const VrWeaponContact> WorldModelContact(IRenderVisual* visual, const shared_str& name);
+vr::ContactWorkers& ContactJobs();
+// Prepare a carried item's transient palm-placement target when its surface
+// is ready. Geometry/caching lives in VrItemContact.cpp; pickup keeps ownership.
+void PlaceCarriedItem(CActor& actor, int side, CPhysicsShellHolder& object);
+
 inline Fvector Point(const Fmatrix& transform, const Fvector& local)
 {
     Fvector result=local;
@@ -75,6 +76,10 @@ void ReturnRoundsToActor(CActor& actor, const xr_vector<CCartridge>& rounds);
 // Every weapon interaction in existence: claims that are no longer on their
 // way lapse (CVrWeaponInteraction::UpdateHandClaim).
 void VrUpdateHandClaims(CActor& actor);
+// Every weapon with VR state (each the player has held, in the inventory or
+// dropped) services its props (thrown cases, dropped magazines, the eject
+// slide) and its belt and handle easing. Once per frame.
+void VrUpdateWeaponProps();
 
 // --- VrPickup.cpp -----------------------------------------------------------
 // The active item is being put away (its hide runs, or another is queued).
@@ -85,25 +90,30 @@ bool VrWeaponComing(CActor& actor, const CObject* except=nullptr);
 // What the hands have out, seen by a weapon taken by hand (`self`).
 vr::ActiveItem VrActiveItemState(CActor& actor, const CObject* self);
 inline vr::V3 Pick(const Fvector& v) { return {v.x,v.y,v.z}; }
-// The eyes see the hand: within 2 m, nothing of the static world between.
-bool VrHandReachable(CActor& actor, const Fvector& hand);
-// An item a free hand can take: loose in the world, active physics, not the
-// other hand's.
-bool VrTakeable(CActor& actor, int side, CPhysicsShellHolder* object);
+// VrHandReachable: declared in VrWeaponInteraction.h.
+// A loose world item with active physics. Either hand may join the other's hold.
+bool VrTakeable(CPhysicsShellHolder* object);
+// Something the use key works on (a character, a body, a stash, a vehicle, a
+// door or a scripted object with a prompt), not a loose item: a pointer on it
+// uses it rather than pulling an item beside it.
+bool VrUsableTarget(CObject* object);
 // How far a point (in the box's frame) is outside the box; 0 inside.
 float BoxDistance(const Fvector& local, const Fbox& box);
 // What a free hand takes on a squeeze, and what its pointer names (see the
 // definition for the order they are tried in).
 // hand_pose/aim_pose: the hand's grip and aim this frame when the caller
-// already has them (otherwise they are read here).
+// already has them (otherwise they are read here). range (optional): how far
+// along the pointer the item was found, measured as the pick that names it
+// measures (the name shows within vr::pointer_range, the same range the
+// pointer takes from).
 CPhysicsShellHolder* VrGrabTarget(CActor& actor, int side, bool near_only, bool& touching, const char*& why,
-    bool pointer_missed=false, const Fmatrix* hand_pose=nullptr, const Fmatrix* aim_pose=nullptr);
+    bool pointer_missed=false, const Fmatrix* hand_pose=nullptr, const Fmatrix* aim_pose=nullptr,
+    float* range=nullptr);
 void UpdateVrPickup(CActor& actor, int side, bool available, bool grip, bool trigger, bool may_grab,
     bool at_weapon);
 
 // --- VrHandBodies.cpp -------------------------------------------------------
-// The desktop pick along a hand's pointer, through foliage and grates.
-bool VrPointerPick(CActor& actor, int side, collide::rq_result& hit);
+// VrPointerPick: declared in VrWeaponInteraction.h.
 void UpdateVrHandBodies(CActor& actor, const bool tracked[2], const Fmatrix hands[2]);
 void UpdateVrClimb(CActor& actor, const bool available[2], const bool grip[2], const bool grip_edge[2]);
 

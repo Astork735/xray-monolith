@@ -11,6 +11,9 @@
 #include "CustomRocket.h"
 #include "Grenade.h"
 
+// Transient pickup callbacks must leave the old shell before it is destroyed.
+void ReleaseVrPickupShell(CPhysicsShellHolder& object);
+
 //#include "phactivationshape.h"
 #include "../xrphysics/iphworld.h"
 #include "../xrphysics/iActivationShape.h"
@@ -322,6 +325,7 @@ void CPhysicsShellHolder::setup_physic_shell()
 
 void CPhysicsShellHolder::deactivate_physics_shell()
 {
+	ReleaseVrPickupShell(*this);
 	if (!character_physics_support())
 	{
 		for (auto& pair : *GetAttachments())

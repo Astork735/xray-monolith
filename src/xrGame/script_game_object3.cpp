@@ -19,6 +19,8 @@
 #include "stalker_planner.h"
 #include "weapon.h"
 #include "inventory.h"
+#include "alife_simulator.h"
+#include "alife_object_registry.h"
 #include "customzone.h"
 #include "patrol_path_manager.h"
 #include "object_handler_planner.h"
@@ -1639,8 +1641,17 @@ CScriptGameObject* CScriptGameObject::GetActiveItem()
 {
 	CInventoryOwner* l_tpInventoryOwner = smart_cast<CInventoryOwner*>(&object());
 	if (l_tpInventoryOwner)
-		if (l_tpInventoryOwner->inventory().ActiveItem())
-			return (l_tpInventoryOwner->inventory().ActiveItem()->object().lua_game_object());
+		if (CInventoryItem* active = l_tpInventoryOwner->inventory().ActiveItem())
+		{
+			// Released on the server and not yet destroyed here (a weapon a
+			// script swapped for a clone, as GAMMA's scope attachment does):
+			// no item. Its server data is gone, and scripts reading it for
+			// the weapon in the hands crashed (arti_jamming's saved parts).
+			if (active->object().getDestroy() ||
+				(ai().get_alife() && !ai().alife().objects().object(active->object().ID(), true)))
+				return (0);
+			return (active->object().lua_game_object());
+		}
 		else
 			return (0);
 	else

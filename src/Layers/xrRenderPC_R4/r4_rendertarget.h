@@ -28,9 +28,15 @@ public:
 
 	u32 dwLightMarkerID;
 	// VR: each sun cascade's shadow map, kept by the first eye for the second
-	// (g_vr_shadow_share). Made on first use from rt_smap_depth's description,
-	// so they always match it; freed with the target (a reset recreates it).
-	ID3DTexture2D* vr_sun_maps[3] = {};
+	// (g_vr_shadow_share). The first eye exchanges rt_smap_depth's surface
+	// with the cascade's spare after accumulating it (vr_sun_keep); the
+	// second puts it in for its own accumulation and takes it out again
+	// (vr_sun_put). No copies. The spares are made on first use as twins of
+	// rt_smap_depth, so they always match it; freed with the target (a reset
+	// recreates it). With vr_perf_capture legacy 1 the maps are copied as
+	// before.
+	bool vr_sun_keep(u32 cascade);
+	bool vr_sun_put(u32 cascade, bool in);
 	Fmatrix vr_sun_combine[3];
 	u32 vr_sun_frame[3] = {u32(-1), u32(-1), u32(-1)};
 	// VR: the magnified scope's view renders at size x size. Between begin
@@ -68,6 +74,12 @@ public:
 	// made on first use per texture and kept with the target.
 	ShaderElement* vr_water_element(ShaderElement* material);
 	xr_map<xr_string, ref_shader> vr_water_shaders;
+	// VR: exchanges two targets' surfaces and views, so what one holds the
+	// other now holds, instead of copying one into the other. Both keep
+	// their names and shader bindings. Only for targets whose descriptions
+	// match (false, nothing exchanged, otherwise), and only where the
+	// source's old contents are not read afterwards.
+	bool vr_exchange(ref_rt& a, ref_rt& b);
 	// Whether this view's quarter and eighth blurs (rt_blur_4, rt_blur_8)
 	// have a reader: phase_blur skips them when not. Always true on desktop.
 	bool vr_blur_small_needed();
@@ -91,6 +103,9 @@ private:
 	u32 vr_saved_size[2] = {};
 	float vr_saved_half[2] = {};
 	VrScreenTarget vr_water_history{&rt_ssfx_water, 1};
+	VrScreenTarget vr_sun_maps[3]{{&rt_smap_depth, 1}, {&rt_smap_depth, 1}, {&rt_smap_depth, 1}};
+	bool vr_sun_failed = false;
+	bool vr_sun_spare(u32 cascade);
 	bool vr_water_history_in = false, vr_water_history_failed = false;
 	void vr_register_screen_target(ref_rt& rt, u32 divisor);
 	bool vr_make_twins(u32 size);

@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "../../xrEngine/Vr/vr_performance.h"
 #include "../xrRender/resourcemanager.h"
 #include "blender_light_occq.h"
 #include "blender_light_mask.h"
@@ -1431,6 +1432,82 @@ void CRenderTarget::vr_swap_twin(VrScreenTarget& target)
 	if (rt->pTexture._get()) rt->pTexture->surface_swap(target.texture_surface, target.srv);
 }
 
+bool CRenderTarget::vr_exchange(ref_rt& a, ref_rt& b)
+{
+	CRT* x = a._get();
+	CRT* y = b._get();
+	if (!x || !y || x == y || !x->pSurface || !y->pSurface || !x->pTexture._get() || !y->pTexture._get())
+		return false;
+	D3D11_TEXTURE2D_DESC dx, dy;
+	x->pSurface->GetDesc(&dx);
+	y->pSurface->GetDesc(&dy);
+	if (x->fmt != y->fmt || memcmp(&dx, &dy, sizeof(dx))) return false;
+	std::swap(x->pSurface, y->pSurface);
+	std::swap(x->pRT, y->pRT);
+	std::swap(x->pZRT, y->pZRT);
+	std::swap(x->pUAView, y->pUAView);
+	// The shader-side surfaces and views, references and all, through an
+	// empty pair.
+	ID3DBaseTexture* surface = nullptr;
+	ID3DShaderResourceView* view = nullptr;
+	x->pTexture->surface_swap(surface, view);
+	y->pTexture->surface_swap(surface, view);
+	x->pTexture->surface_swap(surface, view);
+	// Nothing cached may keep either one's old views bound.
+	RCache.ResetExternalState();
+	return true;
+}
+
+bool CRenderTarget::vr_sun_spare(u32 cascade)
+{
+	if (cascade >= 3) return false;
+	VrScreenTarget& spare = vr_sun_maps[cascade];
+	CRT* rt = rt_smap_depth._get();
+	if (!rt || !rt->pSurface) return false;
+	if (spare.surface && (spare.width != rt->dwWidth || spare.height != rt->dwHeight)) vr_release_twin(spare);
+	if (spare.surface) return true;
+	if (vr_sun_failed) return false;
+	if (!vr_create_twin(spare, rt->dwWidth, rt->dwHeight))
+	{
+		Msg("! [VR] no %ux%u sun shadow map to share; each eye renders its own", rt->dwWidth, rt->dwHeight);
+		vr_sun_failed = true;
+		return false;
+	}
+	return true;
+}
+
+bool CRenderTarget::vr_sun_keep(u32 cascade)
+{
+	if (!vr_sun_spare(cascade)) return false;
+	VrScreenTarget& kept = vr_sun_maps[cascade];
+	if (vr::PerfLegacy())
+		HW.pContext->CopyResource(kept.surface, rt_smap_depth->pSurface);
+	else
+	{
+		// The cascade's map stays in the spare; rt_smap_depth renders the
+		// next cascade into the spare's old surface.
+		vr_swap_twin(kept);
+		RCache.ResetExternalState();
+	}
+	return true;
+}
+
+bool CRenderTarget::vr_sun_put(u32 cascade, bool in)
+{
+	if (cascade >= 3 || !vr_sun_maps[cascade].surface) return false;
+	VrScreenTarget& kept = vr_sun_maps[cascade];
+	if (vr::PerfLegacy())
+	{
+		if (in) HW.pContext->CopyResource(rt_smap_depth->pSurface, kept.surface);
+		return true;
+	}
+	// In: rt_smap_depth holds the kept map; out: the spare holds it again,
+	// for a later view this frame (the scope).
+	vr_swap_twin(kept);
+	RCache.ResetExternalState();
+	return true;
+}
+
 bool CRenderTarget::vr_make_twins(u32 size)
 {
 	if (vr_twin_size == size) return true;
@@ -1593,7 +1670,7 @@ CRenderTarget::~CRenderTarget()
 	vr_release_twins();
 	vr_water_history_end();
 	vr_release_twin(vr_water_history);
-	for (auto& map : vr_sun_maps) _RELEASE(map);
+	for (auto& map : vr_sun_maps) vr_release_twin(map);
 	_RELEASE(t_ss_async);
 
 	// Textures
@@ -1739,6 +1816,8 @@ void CRenderTarget::reset_light_marker(bool bResetStencil)
 	dwLightMarkerID = 5;
 	if (bResetStencil)
 	{
+		// Every later light relies on this reset (VR light predication).
+		VrUnpredicated unpredicated;
 		u32 Offset;
 		float _w = float(Device.dwWidth);
 		float _h = float(Device.dwHeight);

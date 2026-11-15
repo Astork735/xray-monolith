@@ -395,7 +395,14 @@ void CRenderTarget::phase_combine()
 
 	//Copy previous rt
 	perf.Next(vr::PerfStage::PostWater);
-	if (!RImplementation.o.dx10_msaa)
+	// VR: this copy of the scene ($user$generic_temp) is read by SSR, SSFX
+	// rain and the water, and by SSFX glass after its own copy below. A view
+	// with no water and the others off skips it. (3DSS scope reticles read
+	// it too, but the eyes never draw them.)
+	const bool vr_scene_copy_unread = g_vr_rendering_eye && !vr::PerfLegacy() && !RImplementation.o.dx10_msaa &&
+		!RImplementation.o.ssfx_ssr && !RImplementation.o.ssfx_rain && RImplementation.mapWater.size() == 0;
+	if (vr_scene_copy_unread) {}
+	else if (!RImplementation.o.dx10_msaa)
 		HW.pContext->CopyResource(rt_Generic_temp->pTexture->surface_get(), rt_Generic_0->pTexture->surface_get());
 	else
 		HW.pContext->CopyResource(rt_Generic_temp->pTexture->surface_get(), rt_Generic_0_r->pTexture->surface_get());
@@ -888,6 +895,7 @@ void CRenderTarget::phase_combine()
 		g_pGamePersistent->Environment().RenderFlares(); // lens-flares
 
 	//	PP-if required
+	perf.Next(vr::PerfStage::PostPp);
 	if (PP_Complex)
 	{
 		PIX_EVENT(phase_pp);

@@ -53,6 +53,8 @@
 ;                    when no animation moves one
 ; charging_handle_bones  bone names of a charging handle (not a bare
 ;                    "handle": that also names carry handles)
+; trigger_bones      bone names of the trigger; the grip, the bore's centre
+;                    line and the magazine well are found from it
 ; loose_rounds       ammunition : mesh : half length (m). A clip-fed model
 ;                    with no single live round shows this mesh in the hand
 ;                    for ammunition whose section contains the part (the
@@ -61,20 +63,34 @@
 ; red_dot_shaders, red_dot_textures    a sight's glass is a red dot
 ; soft_lens_shaders  a magnified scope's soft black lens (exit-pupil shadow)
 ; glass_shaders, glass_textures        any other sight glass
+; reticle_shaders    a scope's glass whose texture is its reticle (3D shader
+;                    scopes); the VR lens draws that texture with the sight's
+;                    s3ds_* settings instead of the flat-screen scope texture
+; sight_bones        bone names of sights: left out of a hinged part's grab
+;                    shape (a scope on a machine gun's top cover)
+; sight_textures     texture names of sight meshes: left out of that shape too
+;                    (sights skinned to the cover itself)
 ; Shader and texture parts match exactly; bone and ammunition parts ignore case.
 
 [vr_derivation]
 spent_case_bones   = gilza, casing
 bolt_bones         = zatvor, bolt, carrier
 charging_handle_bones = charg, cocking, rukoyat
+trigger_bones      = trigger, spust, spusk
 loose_rounds       = 7.62x39:vr\round_762x39.ogf:0.028
 red_dot_shaders    = light_dot, reflex
 red_dot_textures   = red_lens, crosshair_dot
 soft_lens_shaders  = black_soft, scope_reticle
 glass_shaders      = lfo_, scope_color, scope_lens
 glass_textures     = crosshair, _lense
+reticle_shaders    = scope_reticle
+sight_bones        = scope, lens, sight, reticle, collim
+sight_textures     = scope, sight, reticle, crosshair, collim, eotech, acog
+; A laser's beam mesh (GAMMA's models\laserbeam): the support trigger at its
+; rear switches an integrated laser or light, as holding the torch key does.
+laser_shaders      = laserbeam
 ; Devices a script tunes with the mouse buttons (GAMMA's RF receiver): the
-; trigger tunes up, the upper face button down.
+; trigger tunes up, the upper face button down; held, 10 then 50 at a time.
 mouse_tuned_devices = detector_radio
 ; A grenade's pin (its ring under it): pulled out by the other hand's trigger.
 grenade_pin_bones  = eka, pin, ring

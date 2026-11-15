@@ -38,6 +38,9 @@
 #include "../xrEngine/EnnumerateVertices.h"
 #include "../xrEngine/Fmesh.h"
 #include "../xrEngine/SkeletonMotions.h"
+#include "../xrEngine/CameraManager.h"
+#include "PostprocessAnimator.h"
+#include "ActorEffector.h"
 #include "WeaponShotgun.h"
 #include "WeaponBM16.h"
 #include "WeaponRG6.h"
@@ -51,6 +54,9 @@
 #include "xrServer_Objects_ALife_Items.h"
 
 #include "VrWeaponInteractionInternal.h"
+#include <array>
+// The desktop wheel zoom's step count when a weapon names none (console_commands.cpp).
+extern float n_zoom_step_count;
 using namespace vrwi;
 
 namespace vrwi
@@ -80,8 +86,8 @@ void TopUpBoxes(CInventoryOwner* owner, const xr_vector<CCartridge>& rounds,
         if (owner)
             for (auto* item:owner->inventory().m_all)
                 if (auto* box=smart_cast<CWeaponAmmo*>(item);
-                    box && box->cNameSect()==cartridge.m_ammoSect && box->m_boxCurr<box->m_boxSize)
-                { ++box->m_boxCurr; placed=true; break; }
+                    box && box->cNameSect()==cartridge.m_ammoSect && vr::TopUpAmmoBox(box))
+                { placed=true; break; }
         if (placed) continue;
         auto it=std::find_if(left.begin(),left.end(),[&](const auto& entry) { return entry.first==cartridge.m_ammoSect; });
         if (it!=left.end()) ++it->second;
@@ -129,9 +135,21 @@ bool VrHandgun(CWeapon& weapon)
     // kind w_rifle) is a long gun. Any other kind keeps the class: GAMMA's
     // pistol-class Kedr, PPSh and SR-2M are w_pistol, a machine pistol may be
     // w_smg.
+    // Asked many times a frame (holster reach for both slot weapons and both
+    // hands, rings and holster drawing per eye): remembered per section,
+    // which fixes both the class and the kind. Keyed by the interned name's
+    // address (the system config holds every section name for the session),
+    // not by a shared_str: a static one would outlive the string container.
+    static xr_map<const void*,bool> known;
+    const void* key=weapon.cNameSect()._get();
+    if (key)
+        if (const auto found=known.find(key); found!=known.end()) return found->second;
     LPCSTR kind=READ_IF_EXISTS(pSettings,r_string,weapon.cNameSect(),"kind","");
     const bool long_kind=!xr_strcmp(kind,"w_rifle") || !xr_strcmp(kind,"w_sniper") || !xr_strcmp(kind,"w_shotgun");
-    return !long_kind && (smart_cast<CWeaponPistol*>(&weapon)!=nullptr || smart_cast<CWeaponRevolver*>(&weapon)!=nullptr);
+    const bool handgun=!long_kind &&
+        (smart_cast<CWeaponPistol*>(&weapon)!=nullptr || smart_cast<CWeaponRevolver*>(&weapon)!=nullptr);
+    if (key) known[key]=handgun;
+    return handgun;
 }
 
 namespace
@@ -156,10 +174,68 @@ CVrWeaponInteraction::~CVrWeaponInteraction()
     auto& all=Interactions();
     all.erase(std::remove(all.begin(),all.end(),this),all.end());
     Destroy();
+    ReleaseScopePost();
+}
+namespace
+{
+// A weapon a script is about to make from the one in a hand (GAMMA's
+// magnifier switch clones the weapon as another section): once it is in a
+// weapon slot, it is put in that hand, from the slot the old one had.
+struct VrExpectedWeapon { shared_str section; int hand=-1; u32 until=0; u16 slot=NO_ACTIVE_SLOT; } g_vr_expected_weapon;
+}
+void VrExpectWeapon(const shared_str& section, int hand, u16 slot)
+{
+    g_vr_expected_weapon.section=section;
+    g_vr_expected_weapon.hand=hand;
+    g_vr_expected_weapon.slot=slot;
+    g_vr_expected_weapon.until=Device.dwTimeGlobal+3000;
 }
 void VrUpdateHandClaims(CActor& actor)
 {
     for (CVrWeaponInteraction* interaction:Interactions()) interaction->UpdateHandClaim(actor);
+    auto& expected=g_vr_expected_weapon;
+    if (expected.hand<0) return;
+    if (int(Device.dwTimeGlobal-expected.until)>0)
+    {
+        Msg("! [VR weapon] %s did not arrive in 3 s; the magnifier was not flipped",expected.section.c_str());
+        expected.hand=-1;
+        return;
+    }
+    CInventory& inventory=actor.inventory();
+    CWeapon* found=nullptr;
+    u16 at=NO_ACTIVE_SLOT;
+    for (u16 slot:{INV_SLOT_2,INV_SLOT_3})
+        if (auto* weapon=smart_cast<CWeapon*>(inventory.ItemFromSlot(slot)))
+            if (weapon->cNameSect()==expected.section && !weapon->getDestroy()) { found=weapon; at=slot; break; }
+    // Arrived in the backpack (its slot still held by the old one as it
+    // came; GAMMA puts it back only when slot 3 holds something): into the
+    // old one's slot once that is free.
+    if (!found)
+        for (PIItem item:inventory.m_ruck)
+            if (auto* weapon=smart_cast<CWeapon*>(item))
+                if (weapon->cNameSect()==expected.section && !weapon->getDestroy())
+                {
+                    const u16 slot=expected.slot;
+                    if (slot!=INV_SLOT_2 && slot!=INV_SLOT_3) break;
+                    if (inventory.ItemFromSlot(slot) || !inventory.CanPutInSlot(weapon,slot)) return;
+                    if (!inventory.Slot(slot,weapon,true)) return;
+                    found=weapon; at=slot;
+                    break;
+                }
+    if (!found) return;
+    found->VrSetWeaponHand(expected.hand);
+    // In the hand that held the old one: drawn now, as the old one was.
+    if (!inventory.ActiveItem() && inventory.GetNextActiveSlot()!=at) inventory.Activate(at);
+    Msg("* [VR weapon] %s: in the %s hand from slot %u",expected.section.c_str(),expected.hand ? "right" : "left",
+        unsigned(at));
+    expected.hand=-1;
+}
+void VrUpdateWeaponProps()
+{
+    // Only weapons with VR state have props; a weapon without it has none.
+    // The whole inventory (hundreds of items in GAMMA) was walked for them
+    // every frame, and a dropped weapon's cases were never retired.
+    for (CVrWeaponInteraction* interaction:Interactions()) interaction->UpdateProps();
 }
 // Drawn for each eye. What weapons draw beside the one in the hand: thrown
 // shells and dropped magazines (only a weapon the player has held has VR
@@ -479,9 +555,19 @@ void CVrWeaponInteraction::OnShot()
     const float scale=1.2f*vr::Recoil();
     if (!Mode() || scale<=0.f) return;
     DecayRecoil();
-    // The kick follows the cartridge's momentum (the square root of its
-    // energy, against 5.45x39) and the weapon's weight (against the AK74's
-    // 3.3 kg): an AK74 kicks 1.2 degrees, a PM about 1.5, an SVD 1.8, a
+    // The kick is the free-recoil velocity of the weapon and the hand moving
+    // with it, against an AK74's: the shot's impulse over their mass.
+    // - Impulse: the bullet's momentum plus the propellant gas's (leaving at
+    //   about 1.6 times the muzzle velocity) is 0.55-0.8 of the cartridge's
+    //   mass times the muzzle velocity; that share is taken as constant and
+    //   cancels against the reference. Both come from the game's data, for
+    //   any ammo and weapon pack: the cartridge's mass is its box's weight
+    //   over the box size, the muzzle velocity the weapon's bullet_speed
+    //   (not × the ammo's k_bullet_speed, which GBOOBS uses as a gameplay
+    //   speed-up of 1.5-1.9). Reference 5.45x39: 10.2 g at 880 m/s.
+    // - Mass: the weapon's weight plus about 1 kg of hand and forearm that
+    //   recoil with it; reference 3.3 + 1 kg.
+    // Supported: an AK74 kicks 1.2 degrees, a PM about 1.3, an SVD 2.0, a
     // 12-gauge 2.1. Without the support hand on it a weapon kicks harder, the
     // more so the longer it is (the lever on the wrist): a pistol 20% more,
     // a 0.6 m SMG 2 times its supported kick, a 0.9 m rifle 2.5 times, a
@@ -490,8 +576,17 @@ void CVrWeaponInteraction::OnShot()
     // slowly in one hand. A suppressor takes 15% off.
     const char* ammo=m_weapon.m_ammoTypes.empty() ? "" :
         m_weapon.m_ammoTypes[std::min<size_t>(m_weapon.m_ammoType,m_weapon.m_ammoTypes.size()-1)].c_str();
-    const float calibre=clampr(_sqrt(CartridgeEnergy(ammo)/1350.f),0.4f,3.f);
-    const float mass=clampr(_sqrt(3.3f/_max(m_weapon.Weight(),0.3f)),0.55f,2.f);
+    constexpr float ref_cartridge=0.0102f, ref_velocity=880.f, ref_mass=3.3f, coupled_mass=1.f;
+    float cartridge=ref_cartridge;
+    if (*ammo && pSettings->section_exist(ammo))
+    {
+        const float box=READ_IF_EXISTS(pSettings,r_float,ammo,"box_size",0.f);
+        const float weight=READ_IF_EXISTS(pSettings,r_float,ammo,"inv_weight",0.f);
+        if (box>=1.f && weight>0.f) cartridge=clampr(weight/box,0.002f,0.25f);
+    }
+    const float velocity=m_weapon.GetBulletSpeed()>1.f ? clampr(m_weapon.GetBulletSpeed(),100.f,2000.f) : ref_velocity;
+    const float calibre=cartridge*velocity/(ref_cartridge*ref_velocity);
+    const float mass=(ref_mass+coupled_mass)/(_max(m_weapon.Weight(),0.3f)+coupled_mass);
     const bool two_handed=!Handgun();
     float length=0.f;
     if (IRenderVisual* visual=m_weapon.Visual())
@@ -503,12 +598,15 @@ void CVrWeaponInteraction::OnShot()
     // A two-handed weapon held in both hands kicks as before the stronger
     // base (two thirds of it); held in one hand it takes the full base.
     const float hands=m_supporting ? (two_handed ? 0.67f : 0.87f) : (two_handed ? one_hand : 0.87f*one_hand);
-    const float kick=calibre*mass*hands*(m_weapon.IsSilencerAttached() ? 0.85f : 1.f);
+    // Extreme data (a mod's box weights, an anti-materiel rifle) within
+    // 0.15 to 5 AK74s; the climb caps below still apply.
+    const float kick=clampr(calibre*mass,0.15f,5.f)*hands*(m_weapon.IsSilencerAttached() ? 0.85f : 1.f);
     const float up=scale*deg2rad(1.5f)*kick;
     if (vr::ContactDebug()>0)
-        Msg("* [VR recoil] %s: %s, %s, length %.2f m, hands x%.2f, kick %.2f, climb %.1f deg",
+        Msg("* [VR recoil] %s: %s, %s, length %.2f m, cartridge %.1f g at %.0f m/s (impulse x%.2f), "
+            "weight x%.2f, hands x%.2f, kick %.2f, climb %.1f deg",
             m_profile.section.c_str(),two_handed ? "two-handed" : "one-handed",
-            m_supporting ? "supported" : "one hand",length,hands,kick,rad2deg(up));
+            m_supporting ? "supported" : "one hand",length,cartridge*1000.f,velocity,calibre,mass,hands,kick,rad2deg(up));
     const bool unsteady=!m_supporting && two_handed;
     const float aside=scale*deg2rad(unsteady ? 0.7f : 0.4f)*kick*::Random.randF(-1.f,1.f);
     m_recoil_settle=unsteady ? 5.f : m_supporting ? 14.f : 12.f;
@@ -922,10 +1020,20 @@ void CVrWeaponInteraction::RefreshAuthoredHands()
     // The sight does not depend on the hands, only on the scope fitted (and
     // the hands' aiming line as its last fallback).
     const bool scope_now=m_weapon.IsScopeAttached();
-    if (sampled || !m_sight_measured || m_sight_scope!=scope_now)
+    // What the game shows changes on every shot of a GAMMA gun hiding its
+    // rounds: measured again only when that changes which glass it shows.
+    const u64 shown_now=HudBonesShown();
+    bool glass_changed=false;
+    if (m_sight_measured && m_sight_shown!=shown_now)
+    {
+        m_sight_shown=shown_now;
+        glass_changed=ShownGlass()!=m_sight_glass_shown;
+    }
+    if (sampled || !m_sight_measured || m_sight_scope!=scope_now || glass_changed)
     {
         m_sight_measured=true;
         m_sight_scope=scope_now;
+        m_sight_shown=shown_now;
         MeasureSight();
     }
 }
@@ -1548,29 +1656,14 @@ void CVrWeaponInteraction::CaptureLiveHands()
     const float moved_left=has_left && sampled.authored[0].valid ?
         sampled.hand_in_item[0].c.distance_to(m_hands.hand_in_item[0].c) : -1.f;
     JudgeAuthoredHand(true,tip);
-    // Its index finger 3-12 cm off the trigger (GAMMA's Thompson M1A1: 62
-    // mm, the grip 6 cm low and 4 cm forward in the hand): the animation was
-    // made for another model. The hand is moved onto the trigger, if it is
-    // still on the weapon's mesh there.
-    // Only along the gun's centre plane (up and along the bore), and only
-    // 4.5 cm or more off: the finger wraps the trigger, its estimated tip
-    // beside and ahead of the trigger's middle (a UDP-9's 26 mm aside and
-    // 30 mm ahead on a right hold, moved aside onto the grip's side).
-    Fvector shift; shift.sub(m_profile.trigger_point ? *m_profile.trigger_point : tip,tip);
-    shift.x=0.f;
-    if (m_profile.trigger_point && shift.magnitude()>0.045f && m_hands.index_trigger<=0.12f)
-    {
-        Fvector knuckles=m_hands.authored[1].knuckles; knuckles.add(shift);
-        if (CloudDistanceSq(knuckles)<=0.03f*0.03f)
-        {
-            Note("the game's hand has its index finger %.0f mm from the trigger: moved onto it (%.3f %.3f %.3f)",
-                m_hands.index_trigger*1000.f,shift.x,shift.y,shift.z);
-            m_hands.hand_in_item[1].c.add(shift);
-            m_hands.authored[1].knuckles=knuckles;
-            m_hands.authored[1].palm.add(shift);
-            m_hands.index_trigger=0.f;
-        }
-    }
+    // The game's own hand is taken as it is: the first-person animation is
+    // the truth for where the hand holds the weapon. It was once moved onto
+    // a trigger point derived from bone names; on a Type 63 that point lay
+    // 64 mm above the real trigger and lifted the hand off the grip. The
+    // derived trigger is only a diagnostic here.
+    if (m_profile.trigger_point && m_hands.index_trigger>0.045f)
+        Note("the game's hand has its index finger %.0f mm from the derived trigger point; the hand is kept as the game holds it",
+            m_hands.index_trigger*1000.f);
     // The game holds the weapon so: the hand is on it by definition.
     m_hands.palm_trusted=true;
     m_hands.live=true;
@@ -1606,6 +1699,100 @@ bool SightGlass(LPCSTR shader, LPCSTR texture, bool& dot, bool& soft)
     // scopelense 3); their scope_back and scope_zwrite meshes are not glass.
     soft=ContainsAny(shader,names.soft_lens_shaders);
     return dot || soft || ContainsAny(shader,names.glass_shaders) || ContainsAny(texture,names.glass_textures);
+}
+// The glass meshes of one sight, when a weapon has more than one (a red dot
+// over a scope, a canted dot beside one): grouped by where they sit across
+// the bore, not along it, so a scope's lenses stay one sight however long
+// its tube. Glass within 2 cm across is one sight; the sight is the group
+// nearest the bore's centre plane (centre_x: not x = 0 on every model; the
+// SIG 550 Custom's bore is 8 cm aside), the lower of two there (a scope
+// under its piggyback dot).
+// roles (optional, per box): 1 a red dot's glass (dot or reflex reticle), 2 a
+// scope's (its reticle eyepiece or soft lens), 0 either. A dot whose glass
+// sits off the line of a scope's eyepiece in the same group (a Leupold
+// D-EVO's red dot, 1.1 cm over its periscope's eyepiece) is a sight of its
+// own: within 2 cm of each other, both were one scope and the dot was never
+// shown. A dot on the eyepiece's line (an EOTech behind its G33 magnifier)
+// stays with it.
+xr_vector<xr_vector<size_t>> SightGlassGroups(const xr_vector<Fbox>& boxes, float centre_x,
+    const xr_vector<int>* roles=nullptr)
+{
+    const size_t count=boxes.size();
+    xr_vector<xr_vector<size_t>> groups;
+    if (count<2)
+    {
+        if (count) { groups.emplace_back(); groups.back().push_back(0); }
+        return groups;
+    }
+    xr_vector<size_t> group(count);
+    for (size_t i=0;i<count;++i) group[i]=i;
+    const auto root=[&](size_t i){ while (group[i]!=i) i=group[i]=group[group[i]]; return i; };
+    for (size_t i=0;i<count;++i)
+        for (size_t j=i+1;j<count;++j)
+        {
+            Fvector a, b;
+            boxes[i].getcenter(a); boxes[j].getcenter(b);
+            if (_abs(a.x-b.x)<=0.02f && _abs(a.y-b.y)<=0.02f) group[root(i)]=root(j);
+        }
+    xr_vector<xr_vector<size_t>> found;
+    for (size_t i=0;i<count;++i)
+    {
+        if (root(i)!=i) continue;
+        found.emplace_back();
+        for (size_t j=0;j<count;++j) if (root(j)==i) found.back().push_back(j);
+    }
+    if (roles && roles->size()==count)
+    {
+        const size_t original=found.size();
+        for (size_t g=0;g<original;++g)
+        {
+            // The scope's eyepiece (its rearmost scope glass) and the dot's
+            // glass together.
+            const Fbox* eyepiece=nullptr;
+            Fbox dots; dots.invalidate();
+            for (size_t i:found[g])
+            {
+                if ((*roles)[i]==2 && (!eyepiece || boxes[i].min.z<eyepiece->min.z)) eyepiece=&boxes[i];
+                if ((*roles)[i]==1) dots.merge(boxes[i]);
+            }
+            if (!eyepiece || !dots.is_valid()) continue;
+            Fvector eye_centre, dot_centre;
+            eyepiece->getcenter(eye_centre); dots.getcenter(dot_centre);
+            const float half=0.5f*std::min(eyepiece->max.x-eyepiece->min.x,eyepiece->max.y-eyepiece->min.y);
+            const float across=_sqrt(_sqr(dot_centre.x-eye_centre.x)+_sqr(dot_centre.y-eye_centre.y));
+            if (across<=std::max(0.5f*half,0.003f)) continue;
+            // Apart: the dot's glass, and glass of either kind nearer it.
+            xr_vector<size_t> scope_part, dot_part;
+            for (size_t i:found[g])
+            {
+                Fvector c; boxes[i].getcenter(c);
+                const float to_dot=_sqr(c.x-dot_centre.x)+_sqr(c.y-dot_centre.y);
+                const float to_eye=_sqr(c.x-eye_centre.x)+_sqr(c.y-eye_centre.y);
+                const bool dot=(*roles)[i]==1 || ((*roles)[i]==0 && to_dot<to_eye);
+                (dot ? dot_part : scope_part).push_back(i);
+            }
+            found[g]=scope_part;
+            found.push_back(dot_part);
+        }
+    }
+    // In order: the nearest the centre plane first, the lower of two there.
+    xr_vector<std::pair<size_t,Fvector>> roots;
+    for (size_t g=0;g<found.size();++g)
+    {
+        Fbox merged; merged.invalidate();
+        for (size_t j:found[g]) merged.merge(boxes[j]);
+        Fvector centre; merged.getcenter(centre);
+        centre.x-=centre_x;
+        roots.emplace_back(g,centre);
+    }
+    std::stable_sort(roots.begin(),roots.end(),[](const std::pair<size_t,Fvector>& a, const std::pair<size_t,Fvector>& b)
+    {
+        if (_abs(a.second.x)<_abs(b.second.x)-0.01f) return true;
+        if (_abs(b.second.x)<_abs(a.second.x)-0.01f) return false;
+        return a.second.y<b.second.y;
+    });
+    for (const auto& r:roots) groups.push_back(found[r.first]);
+    return groups;
 }
 // A scope part's eyepiece: the rear 4 cm of its mesh, the upper 5 cm of
 // each 1 cm slice (a mount hangs below the tube), the median slice centre.
@@ -1648,7 +1835,9 @@ void CVrWeaponInteraction::MeasureOptics(IKinematics& model)
     // and the scope parts' mesh (wpn_scope bones, left out of the grip
     // cloud). VR leaves the glass meshes out of the picture (they are
     // drawn for the flat-screen camera) and draws its own lens and dot.
-    m_model_data.glass.clear(); m_model_data.lens_meshes.clear(); m_model_data.glass_dot=m_model_data.glass_soft=false;
+    m_model_data.glass.clear(); m_model_data.glass_kind.clear(); m_model_data.glass_reticle.clear(); m_model_data.lens_meshes.clear();
+    m_model_data.glass_dot=m_model_data.glass_soft=false;
+    m_model_data.laser.clear();
     m_model_data.optic_cloud.clear();
     CloudCollector collector(m_model_data.optic_cloud);
     xr_vector<u16> fittings;
@@ -1696,14 +1885,21 @@ void CVrWeaponInteraction::MeasureOptics(IKinematics& model)
     xr_vector<IRenderVisual*>* children=visual ? visual->get_children() : nullptr;
     if (!children) return;
     string512 shaders="";
-    for (IRenderVisual* child:*children)
+    for (u16 child_index=0;child_index<children->size();++child_index)
     {
+        IRenderVisual* child=(*children)[child_index];
         LPCSTR shader=child ? child->getDebugShader() : nullptr;
         if (!shader || !*shader) continue;
         if (!strstr(shaders,shader) && xr_strlen(shaders)+xr_strlen(shader)+3<sizeof(shaders))
         {
             if (*shaders) xr_strcat(shaders,", ");
             xr_strcat(shaders,shader);
+        }
+        // A laser's beam (drawn by its own shader when the laser is on).
+        if (ContainsAny(shader,VrNames().laser_shaders))
+        {
+            m_model_data.laser.push_back(child->getVisData().box);
+            continue;
         }
         bool dot=false, soft=false;
         LPCSTR texture=child->getDebugTexture();
@@ -1715,14 +1911,240 @@ void CVrWeaponInteraction::MeasureOptics(IKinematics& model)
             if (texture && strstr(texture,"lens")) m_model_data.lens_meshes.push_back(child->getVisData().box);
             continue;
         }
-        m_model_data.glass.push_back(child->getVisData().box);
+        const Fbox& glass_box=child->getVisData().box;
+        m_model_data.glass.push_back(glass_box);
+        // A reflex reticle projected at infinity, and the angle it spans.
+        const float reflex=vr::ReflexSpan(shader);
+        // Its outline from its own vertices across its box (the glass faces
+        // along the bore): a rectangle (a digital sight's screen) or a disc
+        // or ellipse. By its box's proportions alone, a near-square screen
+        // was drawn as a disc inside its rectangle.
+        bool rectangular=false;
+        {
+            xr_vector<Fvector> points;
+            PointCollector outline(points);
+            model.EnumChildVertices(outline,child_index);
+            Fvector middle, size; glass_box.getcenter(middle); glass_box.getsize(size);
+            if (size.x>1e-4f && size.y>1e-4f && points.size())
+            {
+                xr_vector<std::array<float,2>> across(points.size());
+                for (size_t i=0;i<points.size();++i)
+                    across[i]={2.f*(points[i].x-middle.x)/size.x,2.f*(points[i].y-middle.y)/size.y};
+                rectangular=vr::OutlineRectangular(across,int(across.size()));
+            }
+        }
+        m_model_data.glass_kind.push_back(u8((dot ? 1 : 0) | (soft ? 2 : 0) | (reflex>0.f ? 4 : 0) |
+            (reflex>0.f && reflex<0.18f ? 8 : 0) | (vr::ReflexAtlas(shader) ? 16 : 0) | (rectangular ? 32 : 0)));
+        // A 3D shader scope's eyepiece or a reflex sight's reticle mesh: its
+        // texture is the reticle.
+        const bool reticle=ContainsAny(shader,VrNames().reticle_shaders) || reflex>0.f;
+        m_model_data.glass_reticle.push_back(texture && *texture && reticle ? shared_str(texture) : shared_str());
         m_model_data.glass_dot=m_model_data.glass_dot || dot;
         m_model_data.glass_soft=m_model_data.glass_soft || soft;
     }
     m_model_data.mesh_shaders=shaders;
 }
 
+u64 CVrWeaponInteraction::HudBonesShown() const
+{
+    // Only a weapon with sight glass: what the game hides or shows of it
+    // (GAMMA's scripts hide parts by upgrade) changes the sight.
+    if (m_model_data.glass.empty()) return 0;
+    attachable_hud_item* item=m_weapon.IsAttachedToHUD() ? m_weapon.HudItemData() : nullptr;
+    IKinematics* hud=item ? item->m_model : nullptr;
+    if (!hud) return 0;
+    u64 hash=0xcbf29ce484222325ull;
+    for (u16 id=0;id<hud->LL_BoneCount();++id)
+    {
+        hash^=hud->LL_GetBoneVisible(id) ? 1u : 0u;
+        hash*=0x100000001b3ull;
+    }
+    return hash;
+}
+
+xr_vector<size_t> CVrWeaponInteraction::ShownGlass() const
+{
+    // VR measures its own copy of the HUD model with every part shown; the
+    // game's copy hides the parts it does not show (a sight on a launcher
+    // bone with no launcher: GAMMA's SIG 550 Custom has an RMR there, beside
+    // the dot it shows). Its meshes with no shown bone are its invisible
+    // children: the glass among them is left out. Meshes are matched by
+    // their bounds (the same model in both copies).
+    xr_vector<size_t> glass;
+    for (size_t i=0;i<m_model_data.glass.size();++i) glass.push_back(i);
+    attachable_hud_item* item=m_weapon.IsAttachedToHUD() ? m_weapon.HudItemData() : nullptr;
+    IKinematics* hud=item ? item->m_model : nullptr;
+    IRenderVisual* visual=hud ? hud->dcast_RenderVisual() : nullptr;
+    if (!visual || glass.empty()) return glass;
+    // The lists are sorted when the bones are next calculated.
+    hud->CalculateBones_Invalidate();
+    hud->CalculateBones(TRUE);
+    xr_vector<IRenderVisual*>* hidden=visual->get_children_invisible();
+    if (!hidden || hidden->empty()) return glass;
+    const auto same=[](const Fbox& a, const Fbox& b)
+    { return a.min.similar(b.min,0.0005f) && a.max.similar(b.max,0.0005f); };
+    glass.erase(std::remove_if(glass.begin(),glass.end(),[&](size_t index)
+    {
+        for (IRenderVisual* child:*hidden)
+            if (child && same(child->getVisData().box,m_model_data.glass[index])) return true;
+        return false;
+    }),glass.end());
+    return glass;
+}
+
 void CVrWeaponInteraction::MeasureSight()
+{
+    // Each sight the weapon shows: one per group of glass (SightGlassGroups,
+    // the main one first), and a sight with a dot and a magnifying lens on
+    // one line twice, magnified and with the magnifier aside.
+    m_sight_options.clear();
+    const xr_vector<size_t> shown=ShownGlass();
+    m_sight_glass_shown=shown;
+    if (shown.size()<m_model_data.glass.size())
+        Note("%u of %u sight glass meshes are on parts the game hides; left out",
+            unsigned(m_model_data.glass.size()-shown.size()),unsigned(m_model_data.glass.size()));
+    xr_vector<Fbox> shown_glass;
+    xr_vector<int> roles;
+    const bool kinds=m_model_data.glass_kind.size()==m_model_data.glass.size() &&
+        m_model_data.glass_reticle.size()==m_model_data.glass.size();
+    for (size_t index:shown)
+    {
+        shown_glass.push_back(m_model_data.glass[index]);
+        if (!kinds) continue;
+        // A red dot's glass (dot lens or reflex reticle), a scope's (a soft
+        // lens, or an eyepiece whose texture is its reticle), or either.
+        const u8 kind=m_model_data.glass_kind[index];
+        roles.push_back((kind & (1|4)) ? 1 : ((kind & 2) || m_model_data.glass_reticle[index].size()) ? 2 : 0);
+    }
+    const xr_vector<xr_vector<size_t>> groups=SightGlassGroups(shown_glass,BoreX(),kinds ? &roles : nullptr);
+    if (groups.size()>1)
+        Note("glass in %u sights; the main one is nearest the bore's centre (x %.3f); the eye's line picks one",
+            unsigned(groups.size()),BoreX());
+    for (size_t g=0;g<std::max<size_t>(groups.size(),1) && g<3;++g)
+    {
+        const xr_vector<size_t> none;
+        const xr_vector<size_t>& chosen=g<groups.size() ? groups[g] : none;
+        MeasureSightOption(shown,chosen,0);
+        if (!m_sight.valid) continue;
+        m_sight.group=int(g);
+        if (!m_sight_dual) { m_sight_options.push_back(m_sight); continue; }
+        // Magnified first (the game's own aim), then the dot alone.
+        const SightInfo plain=m_sight;
+        MeasureSightOption(shown,chosen,1);
+        if (m_sight.valid) { m_sight.group=int(g); m_sight.mode=1; m_sight_options.push_back(m_sight); }
+        m_sight_options.push_back(plain);
+        m_sight_options.back().mode=2;
+    }
+    m_sight=SightInfo();
+    m_sight.type=SightIron;
+    m_sight_group=0;
+    if (m_sight_options.size()) m_sight=m_sight_options.front();
+    ChooseSight();
+}
+
+void CVrWeaponInteraction::ChooseSight()
+{
+    // The group whose line the head is on (a G36's dot is 4 cm over its
+    // scope: the head rises to it), 5 mm in favour of the one in use; in
+    // it, the magnified or plain mode last chosen (SwitchSightMode).
+    if (m_sight_options.size()<2) return;
+    Fmatrix head, world;
+    if (vr::HeadTransform(head) && Transform(world))
+    {
+        float best=flt_max;
+        int chosen=m_sight_group;
+        for (const SightInfo& sight:m_sight_options)
+        {
+            if (sight.mode==2) continue;
+            Fvector direction; world.transform_dir(direction,sight.dir);
+            Fvector to; to.sub(Point(world,sight.window),head.c);
+            const float behind=to.dotproduct(direction);
+            if (behind<-0.02f) continue;
+            Fvector offset; offset.mul(direction,behind).sub(to);
+            const float score=offset.magnitude()-(sight.group==m_sight_group ? 0.005f : 0.f);
+            if (score<best) { best=score; chosen=sight.group; }
+        }
+        m_sight_group=chosen;
+    }
+    for (const SightInfo& sight:m_sight_options)
+        if (sight.group==m_sight_group && (sight.mode==0 || (sight.mode==1)==m_sight_magnified))
+        {
+            m_sight=sight;
+            return;
+        }
+}
+
+bool CVrWeaponInteraction::SightSwitchPoint(Fvector& local, float* reach) const
+{
+    // A magnifier with its dot: the support trigger at the sight (the
+    // magnifier's place, behind the dot's glass) flips it aside or back.
+    if (reach) *reach=0.06f;
+    for (const SightInfo& sight:m_sight_options)
+        if (sight.mode && sight.group==m_sight_group) { local=sight.window; return true; }
+    // GAMMA's magnifiers (EOTech with G33...) are another weapon section
+    // each way (wpn_x_e0t2_magd and _off): the sight in use is the
+    // magnifier, or the dot it was flipped from beside. Taken anywhere on
+    // it, a little more than its glass.
+    if (m_sight.valid && m_sight.type!=SightIron && MagnifierSection().size())
+    {
+        local=m_sight.window;
+        if (reach) *reach=0.08f;
+        return true;
+    }
+    return false;
+}
+
+shared_str CVrWeaponInteraction::MagnifierSection() const
+{
+    const shared_str& section=m_weapon.cNameSect();
+    if (m_magnifier_checked==section) return m_magnifier_target;
+    m_magnifier_checked=section;
+    m_magnifier_target=nullptr;
+    ::luabind::functor<::luabind::object> next;
+    if (ai().script_engine().functor("magnifier_switch.get_new_section",next))
+    {
+        const ::luabind::object result=next(section.c_str());
+        if (result && result.type()==LUA_TSTRING) m_magnifier_target=::luabind::object_cast<LPCSTR>(result);
+    }
+    if (m_magnifier_target.size())
+        Msg("* [VR weapon] %s: magnifier flips to %s (support trigger at the sight)",section.c_str(),
+            m_magnifier_target.c_str());
+    return m_magnifier_target;
+}
+
+void CVrWeaponInteraction::SwitchSightMode()
+{
+    // GAMMA's magnifier: its own switch replaces the weapon with the other
+    // section, as its key does; the new weapon is put in this hand.
+    const shared_str target=MagnifierSection();
+    bool dual=false;
+    for (const SightInfo& sight:m_sight_options) dual=dual || sight.mode;
+    if (!dual && target.size())
+    {
+        CActor* actor=smart_cast<CActor*>(m_weapon.H_Parent());
+        ::luabind::functor<::luabind::object> flip;
+        if (!actor || actor->inventory().ActiveItem()!=&m_weapon ||
+            !ai().script_engine().functor("magnifier_switch.switch_magnifier",flip)) return;
+        // One flip at a time: the clone replaces this weapon a few frames on.
+        if (Device.dwTimeGlobal-m_magnifier_flipped<1000) return;
+        m_magnifier_flipped=Device.dwTimeGlobal;
+        VrExpectWeapon(target,HandOf(1),m_weapon.CurrSlot());
+        // This weapon, its section and the one to make, as its key does
+        // through the active item. It returns nothing either way (the log
+        // called every working flip refused): the new weapon's arrival, or
+        // VrExpectWeapon's timeout, tells.
+        flip(m_weapon.lua_game_object(),m_weapon.cNameSect().c_str(),target.c_str());
+        vr::HandHaptic(HandOf(0),0.1f);
+        Note("magnifier flip asked of GAMMA's switch by the support trigger: %s",target.c_str());
+        return;
+    }
+    m_sight_magnified=!m_sight_magnified;
+    ChooseSight();
+    vr::HandHaptic(HandOf(0),0.1f);
+    Note("sight %s (the support trigger at the sight)",m_sight_magnified ? "magnified" : "with the magnifier aside");
+}
+
+void CVrWeaponInteraction::MeasureSightOption(const xr_vector<size_t>& shown, const xr_vector<size_t>& chosen, int mode)
 {
     // What sight the weapon has and where. Anomaly builds most scoped and
     // red-dot weapons as their own sections (wpn_ak74m_ps01, wpn_ak74m_pka,
@@ -1760,13 +2182,34 @@ void CVrWeaponInteraction::MeasureSight()
         zoom=READ_IF_EXISTS(pSettings,r_float,addon,"scope_zoom_factor",0.f);
     const bool lens=m_weapon.IsSecondVPZoomPresent();
     const bool fixed=m_weapon.get_ScopeStatus()==ALife::eAddonPermanent;
-    // The glass: all of it, and the rearmost mesh (a scope's eyepiece).
+    // The glass of this sight (chosen: indices into shown, the glass the
+    // game shows) and its rearmost mesh (a scope's eyepiece).
+    m_sight_dual=false;
+    // A red dot or a scope by this sight's own glass (an ACOG with a hidden
+    // red dot beside it was taken for a red dot).
+    xr_vector<Fbox> sight_glass;
+    xr_vector<u8> sight_kind;
+    bool glass_dot=false, glass_soft=false, all_dot=true;
+    const bool kinds=m_model_data.glass_kind.size()==m_model_data.glass.size();
+    for (size_t index:chosen)
+    {
+        const size_t mesh=shown[index];
+        sight_glass.push_back(m_model_data.glass[mesh]);
+        const u8 kind=kinds ? m_model_data.glass_kind[mesh] :
+            u8((m_model_data.glass_dot ? 1 : 0) | (m_model_data.glass_soft ? 2 : 0));
+        sight_kind.push_back(kind);
+        glass_dot=glass_dot || (kind & 1);
+        glass_soft=glass_soft || (kind & 2);
+        all_dot=all_dot && (kind & 1);
+    }
     Fbox glass; glass.invalidate();
     const Fbox* rear_glass=nullptr;
-    for (const Fbox& box:m_model_data.glass)
+    bool rear_rectangular=false;
+    for (size_t i=0;i<sight_glass.size();++i)
     {
+        const Fbox& box=sight_glass[i];
         glass.merge(box);
-        if (!rear_glass || box.min.z<rear_glass->min.z) rear_glass=&box;
+        if (!rear_glass || box.min.z<rear_glass->min.z) { rear_glass=&box; rear_rectangular=(sight_kind[i]&32)!=0; }
     }
     const float span=rear_glass ? glass.max.z-glass.min.z : 0.f;
     Fvector cup; float cup_radius=0.f, part_front=0.f;
@@ -1776,7 +2219,13 @@ void CVrWeaponInteraction::MeasureSight()
     // 5 cm or more is a scope tube, and a soft black lens a scope's exit
     // pupil (the G36's has no zoom in its config); a red dot otherwise.
     const bool zoomed=lens || (zoom>0.f && zoom<60.f);
-    const bool scope=rear_glass ? span>=0.05f || m_model_data.glass_soft || (zoomed && !m_model_data.glass_dot) : zoomed;
+    // Glass that is all red dot and reflex lens is a collimator however long:
+    // a PK-A's lens and reticle sit 5 cm apart and it was taken for a scope.
+    bool scope=rear_glass ? (span>=0.05f && !all_dot) || glass_soft || (zoomed && !glass_dot) : zoomed;
+    // A dot and a 3D magnifying lens on one short line (GAMMA's SCAR with
+    // its holographic sight and G33 magnifier): both, by the mode.
+    m_sight_dual=rear_glass && glass_dot && lens && !glass_soft && span<0.05f;
+    if (m_sight_dual && mode==1) scope=true;
     // A scope built into the model: its lens-textured glass, the rearmost.
     const Fbox* lens_mesh=nullptr;
     for (const Fbox& box:m_model_data.lens_meshes)
@@ -1786,6 +2235,22 @@ void CVrWeaponInteraction::MeasureSight()
         m_sight.type=SightScope;
         m_sight.lens_fov=lens ? m_weapon.GetSecondVPFov() : (zoom>0.f ? zoom*0.75f : g_fov/4.f);
         m_sight.magnification=std::max(1.f,g_fov/std::max(m_sight.lens_fov,1.f));
+        // A variable scope (scope_dynamic_zoom): the desktop's wheel range,
+        // from the widest zoomed field it allows (the engine's own
+        // GetEffectiveMinScopeZoomFactor) to scope_zoom_factor's, in its
+        // zoom_step_count steps. Turned on its ring (TurnZoomRing).
+        const float base=m_weapon.GetScopeZoomFactor();
+        if (!lens && zoom>0.f && m_weapon.m_bHandleZoomParameters && m_weapon.IsDynamicZoom() && base>0.f)
+        {
+            const float widest=m_weapon.GetEffectiveMinScopeZoomFactor();
+            if (widest>base*1.05f)
+            {
+                m_sight.zoom_low=std::max(1.f,m_sight.magnification*base/widest);
+                const float steps=m_weapon.GetZoomStepCount()>0.f ? m_weapon.GetZoomStepCount() : n_zoom_step_count;
+                m_sight.zoom_steps=std::max(1,int(steps+0.5f));
+                if (m_sight.zoom_low>=m_sight.magnification*0.97f) m_sight.zoom_low=0.f;
+            }
+        }
     }
     else if (rear_glass || reflex_named || addon.size() || fixed || zoom>=60.f)
     {
@@ -1807,6 +2272,7 @@ void CVrWeaponInteraction::MeasureSight()
         m_sight.dir.set(0.f,0.f,1.f);
         m_sight.radius=clampr(cup_radius*0.8f,0.008f,0.025f);
         front=std::max(glass.max.z,part_front);
+        m_sight.half[0]=m_sight.half[1]=cup_radius*0.8f;
         source="scope part (its glass is a small inset plane)";
     }
     else if (rear_glass)
@@ -1821,6 +2287,8 @@ void CVrWeaponInteraction::MeasureSight()
         m_sight.radius=clampr(half,scope ? 0.008f : 0.012f,0.03f);
         front=glass.max.z;
         if (part) front=std::max(front,part_front);
+        m_sight.half[0]=0.5f*(box.max.x-box.min.x);
+        m_sight.half[1]=0.5f*(box.max.y-box.min.y);
         source="glass meshes";
     }
     else if (lens_mesh && scope)
@@ -1832,6 +2300,8 @@ void CVrWeaponInteraction::MeasureSight()
         m_sight.radius=clampr(half,0.008f,0.025f);
         front=lens_mesh->max.z;
         if (part) front=std::max(front,part_front);
+        m_sight.half[0]=0.5f*(lens_mesh->max.x-lens_mesh->min.x);
+        m_sight.half[1]=0.5f*(lens_mesh->max.y-lens_mesh->min.y);
         source="lens mesh";
     }
     else if (part && scope)
@@ -1840,6 +2310,7 @@ void CVrWeaponInteraction::MeasureSight()
         m_sight.dir.set(0.f,0.f,1.f);
         m_sight.radius=clampr(cup_radius*0.8f,0.008f,0.025f);
         front=part_front;
+        m_sight.half[0]=m_sight.half[1]=cup_radius*0.8f;
         source="scope part";
     }
     else if (m_hands.aim_valid)
@@ -1847,6 +2318,7 @@ void CVrWeaponInteraction::MeasureSight()
         m_sight.dir=m_hands.aim_dir;
         m_sight.window=m_hands.aim_eye; m_sight.window.mad(m_sight.dir,m_sight.rear);
         m_sight.radius=scope ? 0.016f : 0.015f;
+        m_sight.half[0]=m_sight.half[1]=m_sight.radius;
         source="flat-screen aiming line";
         // A scope built into the model with no glass, lens or scope part
         // (G43, SIG 550 sniper, TRG, TOZ-34 Mark 4): its tube lies round the
@@ -1883,11 +2355,35 @@ void CVrWeaponInteraction::MeasureSight()
                 m_sight.window.mad(m_hands.aim_dir,(back-m_hands.aim_eye.z)/m_hands.aim_dir.z);
                 m_sight.radius=clampr(radius*0.8f,0.008f,0.025f);
                 front=front_z;
+                m_sight.half[0]=m_sight.half[1]=m_sight.radius;
                 source="scope tube round the flat-screen aiming line";
             }
         }
     }
     else { m_sight.type=SightIron; return; }
+    // The lens covers the window: its own width and height (a rectangular
+    // digital sight's screen is drawn as one, not as the disc of its
+    // narrower side).
+    for (float& half:m_sight.half) half=clampr(half,0.008f,0.06f);
+    // Its shape: a scope's eyepiece glass by its own outline (a rectangle or
+    // a disc or ellipse, OutlineRectangular), at its own width and height;
+    // without glass, by its proportions (one side 25% longer: a rectangle).
+    float shape[2];
+    vr::LensShape(m_sight.half[0],m_sight.half[1],shape,m_sight.rect);
+    if (rear_glass && kinds && !xr_strcmp(source,"glass meshes")) m_sight.rect=rear_rectangular;
+    // A reflex sight's own reticle mesh (an EOTech's ring and dot).
+    if (!scope && kinds && m_model_data.glass_reticle.size()==m_model_data.glass.size())
+        for (size_t index:chosen)
+        {
+            const size_t mesh=shown[index];
+            if (!(m_model_data.glass_kind[mesh]&4) || !m_model_data.glass_reticle[mesh].size()) continue;
+            m_sight.reflex=m_model_data.glass_reticle[mesh];
+            m_sight.reflex_span=(m_model_data.glass_kind[mesh]&8) ? 0.16f : 0.2f;
+            m_sight.reflex_atlas=(m_model_data.glass_kind[mesh]&16)!=0;
+            Msg("* [VR weapon] %s: reflex reticle %s, %.0f mrad across",section.c_str(),m_sight.reflex.c_str(),
+                m_sight.reflex_span*1000.f);
+            break;
+        }
     m_sight.eye=m_sight.window; m_sight.eye.mad(m_sight.dir,-m_sight.rear);
     m_sight.valid=true;
     // How far the weapon reaches along the line (the scope's camera sits
@@ -1901,9 +2397,17 @@ void CVrWeaponInteraction::MeasureSight()
         if (to.magnitude()<0.05f) reach=std::max(reach,along);
     }
     m_sight.front=std::max(reach,m_sight.rear+0.15f);
-    Msg("* [VR weapon] %s: sight %s (%s), zoom %.0f, %.1fx, glass %.1f cm wide at %.3f %.3f %.3f, from the %s",
-        section.c_str(),scope ? "scope" : "collimator",addon.size() ? addon.c_str() : "built in",
-        zoom,m_sight.magnification,m_sight.radius*200.f,m_sight.window.x,m_sight.window.y,m_sight.window.z,source);
+    if (scope) MeasureScopeOptics(shown,chosen);
+    string64 power;
+    if (m_sight.zoom_low>0.f)
+        xr_sprintf(power,"%.1f-%.1fx (%d steps, %s focal plane)",m_sight.zoom_low,m_sight.magnification,m_sight.zoom_steps,
+            m_sight.ffp ? "first" : "second");
+    else xr_sprintf(power,"%.1fx",m_sight.magnification);
+    Msg("* [VR weapon] %s: sight %s%s (%s), zoom %.0f, %s, glass %.1f cm wide, lens %.1f x %.1f cm%s at %.3f %.3f %.3f, from the %s",
+        section.c_str(),scope ? "scope" : "collimator",m_sight_dual ? (mode==1 ? " (magnifier)" : " (dot, magnifier aside)") : "",
+        addon.size() ? addon.c_str() : "built in",
+        zoom,power,m_sight.radius*200.f,m_sight.half[0]*200.f,m_sight.half[1]*200.f,m_sight.rect ? " (screen)" : "",
+        m_sight.window.x,m_sight.window.y,m_sight.window.z,source);
     if (!rear_glass && !part && !lens_mesh)
         Msg("* [VR weapon] %s: no sight glass or scope part found; mesh shaders: %s",section.c_str(),
             m_model_data.mesh_shaders.size() ? m_model_data.mesh_shaders.c_str() : "none");
@@ -1933,9 +2437,12 @@ void CVrWeaponInteraction::RenderSight()
     // handguard or barrel (a tactical one) is easily 0.6 m or more from the
     // eye at arm's length, where its dot was not drawn. A scope's image is
     // too small to use that far back.
-    const float reach=m_sight.type==SightCollimator ? 2.f : 0.6f;
+    // A scope's eyepiece is drawn from as far too: without its view (the
+    // head off its axis, or too far back for the view), as dark glass, as a
+    // real scope looks from there; it was left see-through.
+    const float reach=2.f;
     if (!EyeOnSight(eye,world,direction,window,offset,behind) || behind>reach) return;
-    if (Device.vCameraDirection.dotproduct(direction)<0.8f) return;
+    if (m_sight.type==SightCollimator && Device.vCameraDirection.dotproduct(direction)<0.8f) return;
     Fvector right, up;
     right.crossproduct(world.j,direction).normalize_safe();
     up.crossproduct(direction,right);
@@ -1950,9 +2457,14 @@ void CVrWeaponInteraction::RenderSight()
         // Anywhere behind the weapon's front: the glass position along the
         // sight does not change what a collimator shows. The window gets
         // 4 mm of slack for tracking and the headset's eye position.
-        const float window_radius=m_sight.radius+0.004f;
+        const float window_radius=std::max(m_sight.half[0],m_sight.half[1])+0.004f;
         if (lateral>window_radius || behind<m_sight.rear-m_sight.front+0.05f) return;
         const float edge=clampr((window_radius-lateral)/0.004f,0.f,1.f);
+        // Its own reticle at the angle it spans, seen only through the
+        // window; else the plain 4 mrad dot.
+        const bool textured=m_sight.reflex.size() && m_sight.reflex_span>0.f;
+        const float spread=textured ? 0.5f*m_sight.reflex_span : 0.004f;
+        LPCSTR texture=textured ? m_sight.reflex.c_str() : nullptr;
         // Drawn where this eye's view along the sight crosses the glass,
         // at the same 4 mrad size, and depth tested there: the frame or a
         // hand in front of the glass hides it (the glass meshes themselves
@@ -1961,13 +2473,22 @@ void CVrWeaponInteraction::RenderSight()
         if (behind>0.035f)
         {
             Fvector dot=eye; dot.mad(direction,behind-0.002f);
-            const float half=0.004f*(behind-0.002f);
-            vr::DrawReflexDot(dot,Fvector().mul(right,half),Fvector().mul(up,half),edge,true);
+            const float half=spread*(behind-0.002f);
+            // The window in the quad's own coordinates (x right, y down,
+            // -1..1), clipping a textured reticle to the glass: its own size
+            // and outline (an ellipse given as a negative width). With 4 mm
+            // spare and a squarish outline it spread over a small round
+            // window's frame (a 1P63's).
+            const float clip[4]={-offset.dotproduct(right)/half,offset.dotproduct(up)/half,
+                (m_sight.rect ? 1.f : -1.f)*m_sight.half[0]/half,m_sight.half[1]/half};
+            vr::DrawReflexDot(dot,Fvector().mul(right,half),Fvector().mul(up,half),edge,true,texture,
+                textured ? clip : nullptr,m_sight.reflex_atlas);
         }
         else
         {
             Fvector dot=eye; dot.mad(direction,10.f);
-            vr::DrawReflexDot(dot,Fvector().mul(right,0.04f),Fvector().mul(up,0.04f),edge,false);
+            vr::DrawReflexDot(dot,Fvector().mul(right,10.f*spread),Fvector().mul(up,10.f*spread),edge,false,texture,
+                nullptr,m_sight.reflex_atlas);
         }
         return;
     }
@@ -1982,9 +2503,9 @@ void CVrWeaponInteraction::RenderSight()
     const float brightness=clampr((behind-0.015f)/0.015f,0.f,1.f);
     // The image is drawn vr_scope_size times the glass (a headset keeps
     // the eye further back than a cheek weld would).
-    const float radius=m_sight.radius*vr::ScopeLensScale();
-    vr::DrawScopeLens(window,Fvector().mul(right,radius),Fvector().mul(up,radius),
-        brightness,offset.dotproduct(right)/0.025f,-offset.dotproduct(up)/0.025f);
+    const float scale=vr::ScopeLensScale();
+    vr::DrawScopeLens(window,Fvector().mul(right,m_sight.half[0]*scale),Fvector().mul(up,m_sight.half[1]*scale),
+        brightness,0.f,0.f,m_sight.rect);
 }
 
 void CVrWeaponInteraction::RequestScopeView() const
@@ -2010,19 +2531,349 @@ void CVrWeaponInteraction::RequestScopeView() const
         }
         return;
     }
-    const float radius=m_sight.radius*vr::ScopeLensScale();
-    const float apparent=rad2deg(2.f*atanf(radius/std::max(behind,0.03f)));
-    const float magnification=std::max(m_sight.magnification*vr::ScopeZoomScale(),1.f);
+    // The lens as drawn (RenderSight) and how it shows the picture: a
+    // digital sight's display (its glass a rectangle, or a 3DSS screen
+    // reticle) on its surface; an optical scope's image and reticle at
+    // infinity, in a field of a fixed angle (its eyepiece at its eye relief,
+    // vr::ScopeFieldTan), seen through its exit pupil (vr_scope_lens traces
+    // each eye's rays to it). Nothing in it depends on where the head is: the
+    // head only decides how much of the field it sees. Sized from the head's
+    // distance, the reticle grew and shrank as the head moved.
+    const float half_width=m_sight.half[0]*vr::ScopeLensScale(), half_height=m_sight.half[1]*vr::ScopeLensScale();
+    const bool screen=m_sight.rect || (m_sight.reticle.size() &&
+        (m_sight.reticle_type==vr::ReticleScreen || m_sight.reticle_type==vr::ReticleFlatScreen));
+    const float field=vr::ScopeFieldTan(half_width,half_height,screen);
+    // A variable scope at its ring's power (ScopePower).
+    const float magnification=std::max(ScopePower()*vr::ScopeZoomScale(),1.f);
+    const float highest=std::max(m_sight.magnification*vr::ScopeZoomScale(),1.f);
     Fmatrix camera; camera.identity();
     camera.k=direction;
     camera.i.crossproduct(world.j,direction).normalize_safe();
     camera.j.crossproduct(direction,camera.i);
     camera.c=window; camera.c.mad(direction,m_sight.front-m_sight.rear+0.03f);
-    Frect part;
-    const shared_str reticle=m_weapon.VrScopeReticle(&part);
-    const float rect[4]={part.x1,part.y1,part.x2,part.y2};
-    vr::SetScopeView(camera,apparent/magnification,apparent,reticle.size() ? reticle.c_str() : nullptr,
-        part.width()>0.f ? rect : nullptr);
+    // The scope's own reticle and image: a 3D shader scope's eyepiece
+    // (MeasureScopeOptics), else the flat-screen scope texture, through the
+    // flat-screen scope's night-vision effector when it has one.
+    vr::ScopeOptics optics;
+    shared_str flat;
+    SPPInfo post, eyes;
+    bool has_post=false;
+    if (m_sight.magnifier && m_sight.reflex.size())
+    {
+        // The red dot's reticle through the magnifier (MeasureScopeOptics).
+        optics.reticle=m_sight.reflex.c_str();
+        optics.source=vr::ReticleSource::Reflex;
+        optics.atlas=m_sight.reflex_atlas;
+        for (int i=0;i<3;++i) optics.lens_color[i]=m_sight.lens_color[i];
+        optics.image=m_sight.image;
+        ReleaseScopePost();
+    }
+    else if (m_sight.reticle.size())
+    {
+        optics.reticle=m_sight.reticle.c_str();
+        optics.source=vr::ReticleSource::Mesh;
+        optics.reticle_size=m_sight.reticle_size;
+        optics.reticle_type=m_sight.reticle_type;
+        for (int i=0;i<3;++i) optics.lens_color[i]=m_sight.lens_color[i];
+        optics.image=m_sight.image;
+        ReleaseScopePost();
+    }
+    else
+    {
+        Frect part;
+        flat=m_weapon.VrScopeReticle(&part);
+        if (flat.size())
+        {
+            optics.reticle=flat.c_str();
+            optics.source=vr::ReticleSource::Flat;
+            optics.part=part.width()>0.f && part.height()>0.f;
+            optics.rect[0]=part.x1; optics.rect[1]=part.y1; optics.rect[2]=part.x2; optics.rect[3]=part.y2;
+        }
+        // Its effector runs with its flat-screen texture, as on the desktop.
+        has_post=flat.size() && ScopePostProcess(post,eyes);
+        if (!flat.size()) ReleaseScopePost();
+    }
+    // The reticle at the angle it has on the desktop, as the part of its
+    // texture's height across the field (both as half-angle tangents):
+    // - a 3DSS eyepiece's projected at infinity, size / (10 x attach_scale)
+    //   radians as the eye sees it (vr::S3dsReticleSpan), at every power in
+    //   the second focal plane, growing with the power in the first (a 3DSS
+    //   screen's fills its screen instead);
+    // - a flat-screen texture spans the sight's zoomed field at its highest
+    //   power, and keeps that size in the field at every power.
+    const float field_true=field/highest;
+    // - a red dot's reticle through a magnifier spans its own angle of the
+    //   scene, so the power it is seen at (the view's) makes it larger.
+    if (optics.source==vr::ReticleSource::Reflex)
+        optics.reticle_crop=vr::MagnifiedReflexCrop(field,magnification,m_sight.reflex_span);
+    else if (optics.source==vr::ReticleSource::Mesh)
+    {
+        const float span=deg2rad(vr::S3dsReticleSpan(m_sight.reticle_size,m_sight.attach_scale,m_sight.ffp ?
+            vr::S3dsFfpGrowth(ScopePower(),m_sight.zoom_low>0.f ? m_sight.zoom_low : m_sight.magnification) : 1.f));
+        optics.reticle_crop=field/std::max(tanf(0.5f*span),1e-4f);
+    }
+    else optics.reticle_crop=field_true/std::max(tanf(deg2rad(0.5f*m_sight.lens_fov)),1e-4f);
+    vr::LensShape(m_sight.half[0],m_sight.half[1],optics.lens_shape,optics.rect_lens);
+    optics.rect_lens=m_sight.rect;
+    optics.screen=screen;
+    optics.field_tan=field;
+    optics.eye_relief=vr::scope_eye_relief;
+    vr::ExitPupil(magnification,optics.pupil);
+    // The view: the field at the power; the lens' detail for the field's
+    // angle as the eye sees it.
+    const float view_fov=vr::ScopeViewFov(field,magnification);
+    const float seen=rad2deg(2.f*atanf(field));
+    // What the lens shows, once per change.
+    string512 shown;
+    xr_sprintf(shown,"reticle %s%s%s, image %s%s%s",vr::ReticleSourceName(optics.source),
+        optics.reticle ? " " : "",optics.reticle ? optics.reticle : "",vr::ScopeImageName(optics.image),
+        has_post ? ", night-vision effector " : "",has_post ? m_scope_post_section.c_str() : "");
+    if (m_scope_optics_logged!=shown)
+    {
+        m_scope_optics_logged=shown;
+        Msg("* [VR weapon] %s: scope optics: %s",m_weapon.cNameSect().c_str(),shown);
+    }
+    vr::SetScopeView(camera,view_fov,seen,&optics,has_post ? &post : nullptr,has_post ? &eyes : nullptr);
+}
+
+void CVrWeaponInteraction::SyncZoomRing() const
+{
+    if (m_sight.zoom_low<=0.f) return;
+    if (m_zoom_t>=0.f && m_zoom_for==m_weapon.cNameSect() && m_zoom_low_for==m_sight.zoom_low) return;
+    m_zoom_for=m_weapon.cNameSect();
+    m_zoom_low_for=m_sight.zoom_low;
+    // From the weapon's own zoom: the desktop's last, else its lowest power
+    // (where the desktop starts a variable scope).
+    const float base=m_weapon.GetScopeZoomFactor(), current=m_weapon.GetZoomFactor();
+    const float power=base>0.f && current>=base*0.99f ? m_sight.magnification*base/current : m_sight.zoom_low;
+    m_zoom_t=vr::ZoomFraction(power,m_sight.zoom_low,m_sight.magnification);
+}
+float CVrWeaponInteraction::ScopePower() const
+{
+    if (m_sight.zoom_low<=0.f) return m_sight.magnification;
+    SyncZoomRing();
+    return vr::ZoomPower(m_zoom_t,m_sight.zoom_low,m_sight.magnification);
+}
+float CVrWeaponInteraction::ZoomRingDistance(const Fvector& local) const
+{
+    if (m_sight.type!=SightScope || m_sight.zoom_low<=0.f) return FLT_MAX;
+    // A real scope's power ring sits just ahead of its eyepiece: its surface
+    // from 1 cm behind the eyepiece glass to 10 cm ahead of it.
+    Fvector to; to.sub(local,m_sight.window);
+    const float along=to.dotproduct(m_sight.dir);
+    Fvector across; across.mad(to,m_sight.dir,-along);
+    const float tube=std::max(m_sight.half[0],m_sight.half[1])*1.2f;
+    const float outside=along<-0.01f ? -0.01f-along : (along>0.1f ? along-0.1f : 0.f);
+    const float radial=std::max(0.f,across.magnitude()-tube);
+    return _sqrt(radial*radial+outside*outside);
+}
+void CVrWeaponInteraction::StartZoomRing(const Handling& h)
+{
+    if (m_sight.type!=SightScope || m_sight.zoom_low<=0.f || !h.left_valid) return;
+    SyncZoomRing();
+    // The ring turns with the hand about the scope: followed by the hand's
+    // axis most square to the scope's, in the weapon's frame (turning the
+    // weapon itself turns no ring).
+    Fmatrix inverse; inverse.invert(h.world);
+    const Fvector* axes[3]={&h.left.i,&h.left.j,&h.left.k};
+    float best=2.f;
+    for (int a=0;a<3;++a)
+    {
+        Fvector local; inverse.transform_dir(local,*axes[a]); local.normalize_safe();
+        const float along=_abs(local.dotproduct(m_sight.dir));
+        if (along<best) { best=along; m_zoom_axis=a; m_zoom_from=local; }
+    }
+    m_zoom_turning=true;
+    m_zoom_detent=vr::ZoomDetent(m_zoom_t,m_sight.zoom_steps);
+    // The hand stays where it took the ring, its palm just off the tube
+    // (it drifted with the controller, and there was no telling whether it
+    // held the ring).
+    {
+        Fvector to; to.sub(Local(h.world,h.left.c),m_sight.window);
+        const float along=clampr(to.dotproduct(m_sight.dir),-0.01f,0.1f);
+        Fvector across; across.mad(to,m_sight.dir,-to.dotproduct(m_sight.dir));
+        const float tube=std::max(m_sight.half[0],m_sight.half[1])*1.2f;
+        const float distance=across.magnitude();
+        if (distance<1e-4f) across.set(0.f,1.f,0.f); else across.div(distance);
+        m_zoom_hand_local.mad(m_sight.window,m_sight.dir,along).mad(across,clampr(distance,tube+0.015f,tube+0.04f));
+        m_zoom_hand_t=m_zoom_t;
+    }
+    // The hand is on the scope, off the fore-end.
+    m_supporting=m_support_cup=false;
+    vr::HandHaptic(HandOf(0),0.1f);
+    m_fire_mode_feedback.ShowPower(ScopePower(),Device.dwTimeGlobal);
+    if (vr::ContactDebug()>0)
+        Note("scope ring taken at %.1fx (%.1f-%.1fx)",ScopePower(),m_sight.zoom_low,m_sight.magnification);
+}
+void CVrWeaponInteraction::TurnZoomRing(const Handling& h)
+{
+    if (!m_zoom_turning) return;
+    // Let go: the trigger released, the sight changed, the hand on another task.
+    if (!h.left_valid || !h.mag_trigger || m_sight.type!=SightScope || m_sight.zoom_low<=0.f ||
+        m_mechanism.held>=0 || m_racking)
+    {
+        m_zoom_turning=false;
+        return;
+    }
+    Fmatrix inverse; inverse.invert(h.world);
+    const Fvector* axes[3]={&h.left.i,&h.left.j,&h.left.k};
+    Fvector now; inverse.transform_dir(now,*axes[m_zoom_axis]); now.normalize_safe();
+    const float axis[3]={m_sight.dir.x,m_sight.dir.y,m_sight.dir.z};
+    const float from[3]={m_zoom_from.x,m_zoom_from.y,m_zoom_from.z}, to[3]={now.x,now.y,now.z};
+    // Clockwise seen from behind raises the power.
+    const float turn=vr::TurnAbout(axis,from,to);
+    m_zoom_from=now;
+    const float was=m_zoom_t;
+    m_zoom_t=clampr(m_zoom_t+turn/vr::zoom_ring_travel,0.f,1.f);
+    if (m_zoom_t==was) return;
+    // Felt: a click at each of the desktop's wheel steps, a stop at either end.
+    const int detent=vr::ZoomDetent(m_zoom_t,m_sight.zoom_steps);
+    if (m_zoom_t<=0.f || m_zoom_t>=1.f) vr::HandHaptic(HandOf(0),0.25f);
+    else if (detent!=m_zoom_detent) vr::HandHaptic(HandOf(0),0.08f);
+    m_zoom_detent=detent;
+    // The weapon's own zoom follows: the desktop, scripts and the next draw
+    // start from it.
+    const float power=ScopePower();
+    const float base=m_weapon.GetScopeZoomFactor();
+    if (base>0.f) m_weapon.SetZoomFactor(base*m_sight.magnification/power);
+    m_fire_mode_feedback.ShowPower(power,Device.dwTimeGlobal);
+}
+
+namespace
+{
+// The camera's post-process as it applies it (protected in CCameraManager),
+// read through a pointer to the member.
+struct VrCameraPost : CCameraManager
+{
+    static const SPPInfo& Of(const CCameraManager& cameras) { return cameras.*(&VrCameraPost::pp_affected); }
+};
+}
+
+bool CVrWeaponInteraction::ScopePostProcess(SPPInfo& post, SPPInfo& eyes) const
+{
+    // A flat-screen scope with scope_nightvision (GAMMA: scope_nightvision_1gen
+    // .. 3gen, scope_contrast) gets that effector while zoomed, over the
+    // whole screen (CWeapon::UpdateCL: only with its scope texture showing;
+    // the caller checks that it has one).
+    // VR never zooms the game's camera: the effector runs here, privately,
+    // and colours the scope's view alone, mixed with the camera's own as
+    // the camera mixes effectors (CCameraManager::UpdatePPEffectors).
+    LPCSTR section=m_weapon.GetZoomPostprocess();
+    CActor* actor=smart_cast<CActor*>(m_weapon.H_Parent());
+    if (!section || !*section || !actor || !pSettings->section_exist(section) ||
+        !pSettings->line_exist(section,"pp_eff_name"))
+    {
+        ReleaseScopePost();
+        return false;
+    }
+    if (!m_scope_post || m_scope_post_section!=section)
+    {
+        ReleaseScopePost();
+        m_scope_post=xr_new<CPostprocessAnimator>();
+        m_scope_post->SetCyclic(READ_IF_EXISTS(pSettings,r_bool,section,"pp_eff_cyclic",true));
+        m_scope_post->bOverlap=READ_IF_EXISTS(pSettings,r_bool,section,"pp_eff_overlap",false);
+        m_scope_post->Load(pSettings->r_string(section,"pp_eff_name"));
+        m_scope_post_section=section;
+    }
+    SPPInfo own=pp_zero;
+    m_scope_post->Process(own);
+    eyes=VrCameraPost::Of(actor->Cameras());
+    if (m_scope_post->bOverlap)
+    {
+        post=eyes;
+        post.add(own);
+        post.sub(pp_identity);
+        post.normalize();
+    }
+    else post=own;
+    if (!positive(post.noise.grain)) post.noise.grain=pp_identity.noise.grain;
+    return true;
+}
+
+void CVrWeaponInteraction::ReleaseScopePost() const
+{
+    xr_delete(m_scope_post);
+    m_scope_post_section=nullptr;
+}
+
+void CVrWeaponInteraction::MeasureScopeOptics(const xr_vector<size_t>& shown, const xr_vector<size_t>& chosen)
+{
+    // A 3D shader scope (GAMMA's 3DSS) draws its reticle and its image on
+    // its eyepiece mesh (models\scope_reticle), which VR leaves out of the
+    // picture. The mesh's texture is the reticle; its s3ds_* keys, read
+    // where z_3d_scopes.script reads them, give the reticle's size and
+    // processor, the image (night vision, thermal) and the lens' colour.
+    if (m_model_data.glass_reticle.size()!=m_model_data.glass.size()) return;
+    const Fbox* rear=nullptr;
+    for (size_t index:chosen)
+    {
+        if (index>=shown.size()) continue;
+        const size_t mesh=shown[index];
+        if (mesh>=m_model_data.glass.size() || !m_model_data.glass_reticle[mesh].size()) continue;
+        if (mesh<m_model_data.glass_kind.size() && (m_model_data.glass_kind[mesh]&4)) continue;
+        const Fbox& box=m_model_data.glass[mesh];
+        if (!rear || box.min.z<rear->min.z) { rear=&box; m_sight.reticle=m_model_data.glass_reticle[mesh]; }
+    }
+    if (!m_sight.reticle.size()) return;
+    // A magnifier behind a red dot (GAMMA's EOTech with its G33): 3DSS gives
+    // its eyepiece the blank texture, and on the desktop the dot's reticle is
+    // seen magnified through it with the screen. VR's view is rendered
+    // without the weapon, so the lens showed no reticle at all: the dot's
+    // own reticle is drawn in it (RequestScopeView).
+    if (vr::BlankReticle(m_sight.reticle.c_str()) && m_model_data.glass_kind.size()==m_model_data.glass.size())
+        for (size_t index:chosen)
+        {
+            if (index>=shown.size()) continue;
+            const size_t mesh=shown[index];
+            if (mesh>=m_model_data.glass.size() || !(m_model_data.glass_kind[mesh]&4) ||
+                !m_model_data.glass_reticle[mesh].size()) continue;
+            m_sight.reflex=m_model_data.glass_reticle[mesh];
+            m_sight.reflex_span=(m_model_data.glass_kind[mesh]&8) ? 0.16f : 0.2f;
+            m_sight.reflex_atlas=(m_model_data.glass_kind[mesh]&16)!=0;
+            m_sight.magnifier=true;
+            Msg("* [VR weapon] %s: magnifier: the red dot's reticle %s (%.0f mrad) is seen through it",
+                m_weapon.cNameSect().c_str(),m_sight.reflex.c_str(),m_sight.reflex_span*1000.f);
+            break;
+        }
+    const shared_str section=m_weapon.cNameSect();
+    // The last installed upgrade (the script keeps only its values), the
+    // weapon (not with modular attachments), its sight, then the defaults.
+    shared_str upgrade;
+    for (const shared_str& item:m_weapon.get_upgrades()) upgrade=item;
+    const bool modular=READ_IF_EXISTS(pSettings,r_bool,section,"modular_attachments",false);
+    string128 sight="";
+    if (modular)
+    {
+        if (m_weapon.IsScopeAttached()) xr_strcpy(sight,m_weapon.GetScopeName().c_str());
+    }
+    else
+        vr::S3dsSightSection(section.c_str(),READ_IF_EXISTS(pSettings,r_string,section,"parent_section",nullptr),
+            sight,sizeof(sight));
+    const char* layers[4]={upgrade.c_str(),modular ? nullptr : section.c_str(),sight,"s3ds_defaults"};
+    const auto has=[](const char* name, const char* key)
+    { return pSettings->section_exist(name) && pSettings->line_exist(name,key); };
+    const auto value=[&](const char* key) -> LPCSTR
+    {
+        const int at=vr::S3dsLayer(key,layers,4,has);
+        return at<0 ? nullptr : pSettings->r_string(layers[at],key);
+    };
+    // 3DSS's own default size is 4 (s3ds_defaults).
+    m_sight.reticle_size=4.f;
+    if (LPCSTR size=value("s3ds_reticle_size")) m_sight.reticle_size=std::max(0.1f,float(atof(size)));
+    if (LPCSTR type=value("s3ds_reticle_type")) m_sight.reticle_type=atoi(type);
+    if (LPCSTR image=value("s3ds_image_type")) m_sight.image=vr::ScopeImageFromType(atoi(image));
+    if (LPCSTR ffp=value("s3ds_ffp")) m_sight.ffp=atof(ffp)>0.5;
+    // As z_3d_scopes.script reads it (MAS_SCALE).
+    m_sight.attach_scale=std::max(0.05f,READ_IF_EXISTS(pSettings,r_float,m_weapon.HudSection(),"attach_scale",1.f));
+    if (LPCSTR color=value("s3ds_lens_color"))
+    {
+        float rgb[3];
+        if (pSettings->line_exist("s3ds_colors",color) && vr::ParseColor3(pSettings->r_string("s3ds_colors",color),rgb))
+            for (int i=0;i<3;++i) m_sight.lens_color[i]=rgb[i];
+    }
+    Msg("* [VR weapon] %s: 3D scope eyepiece: reticle %s, size %.2f, type %d, image %s, lens colour %.2f %.2f %.2f",
+        section.c_str(),m_sight.reticle.c_str(),m_sight.reticle_size,m_sight.reticle_type,
+        vr::ScopeImageName(m_sight.image),m_sight.lens_color[0],m_sight.lens_color[1],m_sight.lens_color[2]);
 }
 
 bool CVrWeaponInteraction::MagazineInHand(Fmatrix& root) const
@@ -2258,6 +3109,29 @@ bool CVrWeaponInteraction::RuleAllows(const vr::GateList& gates, LPCSTR what)
     }
     return false;
 }
+template<class F> void CVrWeaponInteraction::ForListedBelt(IKinematics& model, F f) const
+{
+    // A belt of rounds each hung from the box (a GAMMA PKM's), not a chain:
+    // its loose end is every round from the free one to the tray, each with
+    // what hangs from it. A chained belt's is the free link's subtree.
+    const xr_vector<u16>& links=m_profile.belt_chain_ids;
+    const u16 count=model.LL_BoneCount();
+    const u16 free=m_profile.belt_free_bone.size() ? model.LL_BoneID(m_profile.belt_free_bone.c_str()) : u16(BI_NONE);
+    if (!m_profile.belt.used || links.size()<2 || free>=count || m_profile.belt_link_of.size()!=count) return;
+    if (links[1]>=count || model.LL_GetData(links[1]).GetParentID()==links[0]) return;
+    const s16 from=m_profile.belt_link_of[free];
+    if (from<0) return;
+    for (size_t n=size_t(from);n<links.size();++n)
+        if (links[n]<count) f(links[n]);
+}
+bool CVrWeaponInteraction::BeltFeeds() const
+{
+    // A belt laid on the tray and let go; a belt in its box (no tray to lay
+    // it on) while the box is in.
+    if (m_profile.belt_chain_ids.size()<2) return false;
+    if (m_profile.belt.used) return m_belt.seated && m_belt.hand<0;
+    return m_mechanism.inserted>=0 && !m_inserting;
+}
 bool CVrWeaponInteraction::BeltHidden() const
 {
     // The loose end hangs out of sight in the box until it is laid on the
@@ -2265,7 +3139,7 @@ bool CVrWeaponInteraction::BeltHidden() const
     return m_profile.belt.used && m_profile.belt_free_bone.size() && !m_belt.seated && m_belt.hand<0;
 }
 bool CVrWeaponInteraction::UpdateParts(const Fmatrix& world, bool left_valid, const Fmatrix& left,
-    bool grip, bool grip_edge)
+    bool grip, bool grip_edge, float rack_distance)
 {
     if (!m_profile.part_count && !m_profile.belt.used) return false;
     const int hand=HandOf(0);
@@ -2273,18 +3147,55 @@ bool CVrWeaponInteraction::UpdateParts(const Fmatrix& world, bool left_valid, co
     Fvector local; inverse.transform_tiny(local,left.c);
     vr::PartInput in;
     in.tracked=left_valid; in.grip=grip;
-    // A hand holding a magazine, racking or steadying the weapon takes nothing.
-    in.grip_edge=grip_edge && m_mechanism.held<0 && !m_racking && !m_supporting && !m_shell_held;
+    // A hand holding a magazine or racking takes nothing. One steadying the
+    // weapon does: on a PKM its fore-end hold reaches back over the
+    // receiver, and a pull there on the cover did nothing.
+    in.grip_edge=grip_edge && m_mechanism.held<0 && !m_racking && !m_shell_held;
     in.hand={local.x,local.y,local.z};
     in.dt=clampr(Device.fTimeDelta,0.f,0.1f);
+    // Of the parts in reach, a part the reload needs (a cover gating the
+    // magazine) before one it does not, then the nearest: a PKM's
+    // ejection-port cover took every pull from its top cover.
+    int nearest=-1;
+    if (in.grip_edge)
+    {
+        const auto gating=[&](int part)
+        {
+            for (const vr::GateList* list:{&m_profile.rules.magazine,&m_profile.rules.belt,
+                &m_profile.rules.fire,&m_profile.rules.chamber})
+                for (int g=0;g<list->count;++g)
+                    if (list->gates[g].part==part &&
+                        (list->gates[g].kind==vr::GatePartOpen || list->gates[g].kind==vr::GatePartClosed)) return true;
+            return false;
+        };
+        float best=FLT_MAX;
+        bool best_gates=false;
+        for (int i=0;i<m_profile.part_count;++i)
+        {
+            if (m_parts[i].hand>=0) continue;
+            const float reach=vr::PartReach(m_profile.parts[i],m_parts[i],in.hand);
+            if (reach>m_profile.parts[i].grab_radius) continue;
+            // The charging handle nearer the hand than this part: the pull is
+            // for the handle. An RPK's top cover spans the receiver, and its
+            // reach around it took every pull meant for the handle beside it.
+            if (rack_distance<reach) continue;
+            const bool gates=gating(i);
+            if ((gates && !best_gates) || (gates==best_gates && reach<best))
+            { best=reach; best_gates=gates; nearest=i; }
+        }
+    }
     bool holding=false;
     for (int i=0;i<m_profile.part_count;++i)
     {
         const vr::PartDef& def=m_profile.parts[i];
         vr::PartState& state=m_parts[i];
+        vr::PartInput part_in=in;
+        part_in.grip_edge=in.grip_edge && i==nearest;
         // The hand first, then the part settles (in that order).
-        unsigned events=vr::StepPart(def,state,hand,in);
+        unsigned events=vr::StepPart(def,state,hand,part_in);
         events|=vr::SettlePart(def,state,in.dt);
+        // Taken by a hand that held the fore-end: it leaves the fore-end.
+        if (events&vr::PartGrabbed) m_supporting=m_support_cup=false;
         const vr::V3 a=vr::PartAnchor(def,state);
         const Fvector at=Point(world,Fvector().set(a.x,a.y,a.z));
         if (events&vr::PartGrabbed) vr::HandHaptic(hand,0.12f);
@@ -2301,7 +3212,7 @@ bool CVrWeaponInteraction::UpdateParts(const Fmatrix& world, bool left_valid, co
         const bool may=vr::GatesPass(m_profile.rules.belt,Facts());
         const unsigned events=vr::StepBelt(m_profile.belt,m_belt,hand,in,may,may);
         const Fvector tray=Point(world,Fvector().set(m_profile.belt.tray.x,m_profile.belt.tray.y,m_profile.belt.tray.z));
-        if (events&vr::BeltTaken) vr::HandHaptic(hand,0.12f);
+        if (events&vr::BeltTaken) { vr::HandHaptic(hand,0.12f); m_supporting=m_support_cup=false; }
         if (events&vr::BeltDropped) vr::HandHaptic(hand,0.06f);
         if (events&vr::BeltSeated)
         {
@@ -2366,7 +3277,11 @@ bool CVrWeaponInteraction::PoseParts(IKinematics& model, xr_vector<Fmatrix>& pos
                 swing.axis={axis.x,axis.y,axis.z};
                 const vr::V3 test=vr::PartMove(swing,angle,{joint.x+from.x,joint.y+from.y,joint.z+from.z});
                 Fvector reached; reached.set(test.x,test.y,test.z).sub(joint);
-                apply(swing,reached.dotproduct(to)>0.99f ? angle : -angle,free);
+                const float turn=reached.dotproduct(to)>0.99f ? angle : -angle;
+                // Every loose round of a belt of rounds; a chain's subtree.
+                bool listed=false;
+                ForListedBelt(model,[&](u16 id) { apply(swing,turn,id); listed=true; });
+                if (!listed) apply(swing,turn,free);
             }
         }
     }
@@ -2480,7 +3395,7 @@ Fvector CVrWeaponInteraction::ChamberWorld(const Fmatrix& world, int chamber) co
 }
 struct CVrWeaponInteraction::HeldRound
 {
-    vr::ContactField field;
+    vr::TriMesh mesh;
     Fvector centre{};
 };
 bool CVrWeaponInteraction::ShellHandPose(Fmatrix& pose) const
@@ -2539,7 +3454,7 @@ void CVrWeaponInteraction::MeasureHeldRound(IRenderVisual* visual, const shared_
     {
         box.getcenter(round->centre);
         size.sub(box.max,box.min);
-        round->field.Build(tris,0.0025f,0.012f);
+        round->mesh.Build(tris,0.005f);
     }
     else round->centre=m_profile.shell_center[1];
     if (vr::ContactDebug()>0)
@@ -2772,7 +3687,7 @@ bool CVrWeaponInteraction::ValidateModel(IKinematics& model)
 }
 
 void CVrWeaponInteraction::Pose(IKinematics& model, xr_vector<Fmatrix>& poses,
-    bool magazine_only, bool rounds, PoseCache* storage)
+    bool magazine_only, bool rounds, PoseCache* storage, unsigned round_count)
 {
     PoseCache local;
     auto& cache=storage ? *storage : local;
@@ -2816,6 +3731,10 @@ void CVrWeaponInteraction::Pose(IKinematics& model, xr_vector<Fmatrix>& poses,
     // launcher grenade, a round or shell its reload took away) is hidden on
     // this copy too: it kept showing them, as it never sees native changes.
     if (!magazine_only) CopyNativeVisibility(model,cache.counted);
+    // A belt of rounds' loose end hidden in the box with its free round
+    // (the hidden names above take only that round's subtree).
+    if (!magazine_only && BeltHidden())
+        ForListedBelt(model,[&](u16 id) { if (model.LL_GetBoneVisible(id)) model.LL_SetBoneVisible(id,FALSE,TRUE); });
     // The case a hand-worked action shows in its chamber leaves when the
     // hand opens it (DropCase throws it); kept, it sat still in an open
     // GAMMA TOZ-106.
@@ -2824,6 +3743,40 @@ void CVrWeaponInteraction::Pose(IKinematics& model, xr_vector<Fmatrix>& poses,
         for (u16 id=0;id<bones;++id)
             if (m_profile.thrown_mask[id] && model.LL_GetBoneVisible(id))
                 model.LL_SetBoneVisible(id,FALSE,TRUE);
+    // A belt shows the rounds left: with fewer than its visible links, the
+    // links nearest the box are gone (the belt's tail has fed toward the
+    // tray), down to none. Each link's round is its own mesh, with no
+    // rounds bone to hide (an M249's jointNN links showed a full belt on an
+    // empty gun and an empty box). Not where the game hides them itself
+    // (bullet_bones, copied above), and only on the weapon's own skeleton.
+    const xr_vector<u16>& links=m_profile.belt_chain_ids;
+    const u16 free_link=m_profile.belt_free_bone.size() ? model.LL_BoneID(m_profile.belt_free_bone.c_str()) : u16(BI_NONE);
+    // Rounds the game counts itself (bullet_bones: GAMMA's PKM, M249, HK21):
+    // VR shows the count it holds, on the weapon and on a magazine or box in
+    // the hand alike, as the game's rule does: with n rounds the last n of
+    // the list show. Copied from the game's model, which updates them only
+    // from its ammunition panel and on its next state change, a PKM's last
+    // round stayed on the tray after the last shot; and a box taken out showed
+    // full, its links being an empty tail with no rounds on them.
+    if (round_count!=~0u && m_weapon.bHasBulletsToHide && m_weapon.bullets_bones.size())
+    {
+        const size_t listed=m_weapon.bullets_bones.size();
+        const size_t shown=std::min<size_t>(listed,round_count);
+        for (size_t b=0;b+shown<listed;++b)
+        {
+            const shared_str& name=m_weapon.bullets_bones[b];
+            const u16 id=name.size() ? model.LL_BoneID(name.c_str()) : u16(BI_NONE);
+            if (id<bones && model.LL_GetBoneVisible(id)) model.LL_SetBoneVisible(id,FALSE,TRUE);
+        }
+    }
+    else if (round_count!=~0u && m_profile.belt.used && round_count<links.size() &&
+        m_profile.belt_link_of.size()==bones && free_link<bones && m_profile.belt_link_of[free_link]>=0)
+    {
+        const size_t spent=links.size()-round_count;
+        for (u16 id=0;id<bones;++id)
+            if (const s16 link=m_profile.belt_link_of[id]; link>=0 && size_t(link)<spent && model.LL_GetBoneVisible(id))
+                model.LL_SetBoneVisible(id,FALSE,FALSE);
+    }
     if (!magazine_only) AnimateParts(model,poses);
     const u16 hinge_bone=magazine_only || !m_profile.break_action || m_break_angle<=0.f ?
         BI_NONE : model.LL_BoneID(m_profile.hinge_bone.c_str());
@@ -2835,9 +3788,13 @@ void CVrWeaponInteraction::Pose(IKinematics& model, xr_vector<Fmatrix>& poses,
         // Rounds not on the barrels' bone move with them too.
         const u16 round0=m_profile.shell_bones[0].size() ? model.LL_BoneID(m_profile.shell_bones[0].c_str()) : u16(BI_NONE);
         const u16 round1=m_profile.shell_bones[1].size() ? model.LL_BoneID(m_profile.shell_bones[1].c_str()) : u16(BI_NONE);
+        // What swings with the barrels though bound elsewhere.
+        const u16 part0=m_profile.hinge_parts[0].size() ? model.LL_BoneID(m_profile.hinge_parts[0].c_str()) : u16(BI_NONE);
+        const u16 part1=m_profile.hinge_parts[1].size() ? model.LL_BoneID(m_profile.hinge_parts[1].c_str()) : u16(BI_NONE);
         for (u16 id=0;id<model.LL_BoneCount() && id<poses.size();++id)
             if (Descends(model,id,hinge_bone) || (round0!=BI_NONE && Descends(model,id,round0)) ||
-                (round1!=BI_NONE && Descends(model,id,round1)))
+                (round1!=BI_NONE && Descends(model,id,round1)) ||
+                (part0!=BI_NONE && Descends(model,id,part0)) || (part1!=BI_NONE && Descends(model,id,part1)))
             {
                 Fmatrix moved; moved.mul_43(hinge,poses[id]);
                 poses[id]=moved;
@@ -2861,11 +3818,10 @@ bool CVrWeaponInteraction::CopyNativeVisibility(IKinematics& model, std::vector<
         &m_profile.rounds_bone,&m_profile.shell_bones[0],&m_profile.shell_bones[1]};
     for (int n=0;n<6;++n)
         if (names[n]->size()) owned[n]=model.LL_BoneID(names[n]->c_str());
-    // Except the rounds the game hides by its ammunition count (bullet_bones:
-    // a GAMMA belt shortening as it fires), while the magazine is in.
-    const bool seated=!m_profile.detachable || (m_mechanism.inserted>=0 && !m_inserting);
+    // Nor the rounds the game hides by its ammunition count (bullet_bones: a
+    // GAMMA belt shortening as it fires): VR shows its own count (Pose).
     counted.clear();
-    if (seated && m_weapon.bHasBulletsToHide)
+    if (m_weapon.bHasBulletsToHide)
     {
         counted.assign(count,0);
         for (const shared_str& name:m_weapon.bullets_bones)
@@ -2884,7 +3840,7 @@ bool CVrWeaponInteraction::CopyNativeVisibility(IKinematics& model, std::vector<
             by_count=counted.size()==count && counted[a];
             for (u16 o:owned) vr_part=vr_part || a==o;
         }
-        if (vr_part && !by_count) continue;
+        if (vr_part || by_count) continue;
         model.LL_SetBoneVisible(id,FALSE,FALSE);
         changed=true;
     }
@@ -2956,6 +3912,10 @@ bool CVrWeaponInteraction::AnimateParts(IKinematics& model, xr_vector<Fmatrix>& 
     const u16 belt_end=m_profile.belt.used && m_profile.belt_free_bone.size() ?
         model.LL_BoneID(m_profile.belt_free_bone.c_str()) : BI_NONE;
     const bool belt_laid=belt_end!=BI_NONE && seated && m_belt.seated && m_belt.hand<0;
+    // While firing, the links are VR's (PoseBeltFeed steps them): the game's
+    // shot animation copied as well moved them twice, or alone not at all.
+    const bool belt_feeding=BeltFeeds() &&
+        m_profile.belt_link_of.size()==count && (m_belt_feed>0.f || m_weapon.GetState()==CWeapon::eFire);
     const bool thrown=m_profile.thrown_mask.size()==count;
     const bool states=m_profile.break_action && m_model_data.state_local[0].size()==count &&
         m_model_data.state_local[1].size()==count && m_model_data.state_local[2].size()==count;
@@ -2990,13 +3950,15 @@ bool CVrWeaponInteraction::AnimateParts(IKinematics& model, xr_vector<Fmatrix>& 
             continue;
         }
         if (!hud || m_overlay_receiver[id]) continue;
-        bool vr_driven=false;
+        if (belt_feeding && m_profile.belt_link_of[id]>=0) continue;
+        bool vr_driven=false, in_magazine=false;
         for (u16 a=id; a<count && !vr_driven; a=model.LL_GetData(a).GetParentID())
         {
             // Parts inside a seated magazine (a belt's links, a drum's
             // follower) move as the weapon's own animation moves them, as a
             // belt feeding on each shot; the magazine itself stays VR's.
             const bool inside_seated=(a==magazine && a!=id && seated) || (a==belt_end && belt_laid);
+            in_magazine=in_magazine || inside_seated;
             // An open bolt and its handle move as the game animates them,
             // unless no animation does (open_bolt_static). A separate
             // handle is VR's only while a hand works it; otherwise it
@@ -3009,7 +3971,14 @@ bool CVrWeaponInteraction::AnimateParts(IKinematics& model, xr_vector<Fmatrix>& 
         if (vr_driven) continue;
         Fmatrix to_parent; to_parent.invert(hud->LL_GetTransform(parent));
         Fmatrix local; local.mul_43(to_parent,hud->LL_GetTransform(id));
-        poses[id].mul_43(poses[parent],local);
+        Fmatrix copied; copied.mul_43(poses[parent],local);
+        // A magazine's contents an animation hides by taking them far away
+        // (GAMMA's PKM: its empty idle puts the belt's rounds 1.5 m off, and
+        // the game keeps that idle until its next state change, so a belt
+        // laid on the tray vanished): they keep their rest place, and VR
+        // shows them by its own count.
+        if (in_magazine && copied.c.distance_to(poses[id].c)>0.25f) continue;
+        poses[id]=copied;
         changed=true;
     }
     return changed;
@@ -3528,7 +4497,7 @@ namespace
 // ---- Disk cache of derived measurements (appdata\vr_cache) ----------------
 // Bump when the file layout changes. Derivation changes need no bump: the key
 // carries this build's link stamp, so a rebuilt xrGame measures again.
-constexpr u32 vr_cache_format=1;
+constexpr u32 vr_cache_format=8;
 constexpr u32 vr_cache_magic=0x43445256; // "VRDC"
 enum : u32 { VrCacheMeasured=1, VrCacheHands=2, VrCacheLive=3 };
 
@@ -3777,7 +4746,7 @@ template<class A, class P> void VisitProfile(A& a, P& p)
     a(p.travel_limit); a(p.locks_on_empty);
     a(p.hand_grip_angle); a(p.hand_grip_radius); a(p.hand_grip_center); a(p.trigger_point);
     a(p.automatic); a(p.derived); a(p.break_action);
-    a(p.hinge_bone); a(p.shell_bones); a(p.loose_round_visual);
+    a(p.hinge_bone); a(p.shell_bones); a(p.hinge_parts); a(p.loose_round_visual);
     a(p.hinge_angle); a(p.hinge_point); a(p.shell_center); a(p.shell_box_half);
     a(p.tube); a(p.loading_port); a(p.pump_grab); a(p.pump_bone); a(p.pump_travel);
     a(p.hidden_parts);
@@ -3790,7 +4759,8 @@ template<class A, class P> void VisitProfile(A& a, P& p)
 }
 template<class A, class M> void VisitModel(A& a, M& m)
 {
-    a(m.cloud); a(m.glass); a(m.lens_meshes); a(m.glass_dot); a(m.glass_soft);
+    a(m.cloud); a(m.glass); a(m.lens_meshes); a(m.glass_dot); a(m.glass_soft); a(m.glass_kind); a(m.glass_reticle);
+    a(m.laser);
     a(m.optic_cloud); a(m.mesh_shaders); a(m.scope_hidden);
     a(m.bind_local); a(m.state_local); a(m.state_part);
     a(m.trigger_bone); a(m.trigger_valid); a(m.trigger_pull);
@@ -3903,8 +4873,8 @@ void CVrWeaponInteraction::SaveMeasuredToDisk() const
 #if defined(_WIN64) && _ITERATOR_DEBUG_LEVEL==0
     // A field added to one of these must be added to its visitor
     // (VisitProfile, VisitModel, VisitHands), then the size here updated.
-    static_assert(sizeof(Profile)==1520,"Profile changed: update VisitProfile");
-    static_assert(sizeof(ModelMeasurements)==392,"ModelMeasurements changed: update VisitModel");
+    static_assert(sizeof(Profile)==1696,"Profile changed: update VisitProfile");
+    static_assert(sizeof(ModelMeasurements)==464,"ModelMeasurements changed: update VisitModel");
     static_assert(sizeof(SampledHands)==704,"SampledHands changed: update VisitHands");
 #endif
     if (!m_profile.section.size() || !m_profile.visual.size()) return;
@@ -3965,7 +4935,9 @@ xr_string CVrWeaponInteraction::LiveKey(bool by_section) const
     // depends on (VrHoldStamp, the model and its motions, the hands model);
     // by_section: the key captures were first written under, by HUD and
     // hands section names and every line of both.
-    xr_string key="vr_live|3";
+    // Format 4: captures are kept as the game holds them (format 3 could be
+    // moved onto a derived trigger point): older captures are taken again.
+    xr_string key="vr_live|4";
     if (by_section)
         key.append("|hud=").append(m_weapon.HudSection().c_str()).append(":").append(VrSectionStamp(m_weapon.HudSection()));
     else key.append("|hold=").append(VrHoldStamp(m_weapon.HudSection()));
@@ -4310,7 +5282,7 @@ bool CVrWeaponInteraction::Render()
         // The extracted PM mesh retains the stock skeletal hierarchy. Apply
         // the same audited bind pose as the equipped pistol: using its default
         // animation pose offsets the loose magazine from the well.
-        Pose(*magazine,m_poses[1],true,mag_count>0,&m_pose_cache[1]);
+        Pose(*magazine,m_poses[1],true,mag_count>0,&m_pose_cache[1],mag_count);
         auto& vis=m_mag_visual->getVisData();
         vis.box.min.set(m_profile.mag_box_center.x-m_profile.mag_box_half.x,
             m_profile.mag_box_center.y-m_profile.mag_box_half.y,
@@ -4327,7 +5299,8 @@ bool CVrWeaponInteraction::Render()
         if (auto* magazine=m_eject_visual->dcast_PKinematics())
         {
             Fmatrix pose; pose.mul_43(world,ToMatrix(m_contact->path.At(m_eject_s)));
-            Pose(*magazine,m_eject_poses,true,!m_mechanism.magazines[m_ejecting].empty(),&m_eject_pose_cache);
+            Pose(*magazine,m_eject_poses,true,!m_mechanism.magazines[m_ejecting].empty(),&m_eject_pose_cache,
+                unsigned(m_mechanism.magazines[m_ejecting].size()));
             auto& vis=m_eject_visual->getVisData();
             vis.box.min.sub(m_profile.mag_box_center,m_profile.mag_box_half);
             vis.box.max.add(m_profile.mag_box_center,m_profile.mag_box_half);
@@ -4408,7 +5381,9 @@ void CVrWeaponInteraction::EnsurePosed(IKinematics& model)
 {
     // Both eyes draw the same pose.
     if (m_posed_frame==Device.dwFrame && m_posed_inserted==m_mechanism.inserted) return;
-    Pose(model,m_poses[0],false,m_weapon.m_magazine.size()>unsigned(m_mechanism.chamber),&m_pose_cache[0]);
+    const unsigned in_magazine=unsigned(m_weapon.m_magazine.size())-std::min(unsigned(m_weapon.m_magazine.size()),
+        unsigned(m_mechanism.chamber));
+    Pose(model,m_poses[0],false,in_magazine>0,&m_pose_cache[0],in_magazine);
     m_posed_frame=Device.dwFrame; m_posed_inserted=m_mechanism.inserted;
 }
 
@@ -4468,7 +5443,26 @@ bool CVrWeaponInteraction::SlotHolster(CActor& actor, Fvector& point, float& ran
     // ammunition pouch is on the free hand's hip (VrPouchPoint). A long gun
     // put away by hand stays on that shoulder (VrSlotShoulderRight).
     const u16 slot=m_weapon.CurrSlot();
-    return (slot==INV_SLOT_2 || slot==INV_SLOT_3) && VrSlotHolster(actor,m_weapon,slot,HandOf(1)==1,point,range);
+    if (slot!=INV_SLOT_2 && slot!=INV_SLOT_3) return false;
+    // In the hand, a long gun goes back over either shoulder: the one the
+    // hand is nearer (VrSlotHolsterNear).
+    Fmatrix hand;
+    int shoulder=-1;
+    if (actor.inventory().ActiveItem()==&m_weapon && vr::HandTransform(HandOf(1),false,hand))
+        return VrSlotHolsterNear(actor,m_weapon,slot,HandOf(1)==1,hand.c,point,range,shoulder);
+    return VrSlotHolster(actor,m_weapon,slot,HandOf(1)==1,point,range);
+}
+int CVrWeaponInteraction::PutAwayShoulder(CActor& actor) const
+{
+    const u16 slot=m_weapon.CurrSlot();
+    Fmatrix hand;
+    Fvector point;
+    float range=0.f;
+    int shoulder=-1;
+    if ((slot!=INV_SLOT_2 && slot!=INV_SLOT_3) || !vr::HandTransform(HandOf(1),false,hand) ||
+        !VrSlotHolsterNear(actor,m_weapon,slot,HandOf(1)==1,hand.c,point,range,shoulder))
+        return -1;
+    return shoulder;
 }
 bool CVrWeaponInteraction::InQueuedSlot(CActor& actor) const
 {
@@ -4547,10 +5541,15 @@ bool CVrWeaponInteraction::ReleaseWanted(CActor& actor, bool opened, bool open)
     const vr::Release release=vr::ReleaseDecision(m_holster,distance,range,held>0 ? unsigned(held) : 0u,open,opened);
     if (release==vr::Release::None) return false;
     m_release_holster=release==vr::Release::Holster;
+    // The shoulder the hand is at as it lets go (the put-away may wait on
+    // the weapon's animation while the hand moves on).
+    m_release_shoulder=m_release_holster ? PutAwayShoulder(actor) : -1;
     return true;
 }
 void CVrWeaponInteraction::ResetHold()
 {
+    m_fire_mode_feedback.Clear();
+    m_zoom_turning=false;
     m_carried=m_carry_pump=false; m_holster={}; m_active_since=0; m_release_pending=false;
 }
 bool CVrWeaponInteraction::UpdateRelease(CActor& actor, bool wanted, bool gripped)
@@ -4580,10 +5579,15 @@ bool CVrWeaponInteraction::UpdateRelease(CActor& actor, bool wanted, bool grippe
     const bool fire_pending=NativeFirePending();
     if (fire_pending) m_weapon.CWeapon::FireEnd();
     if (!vr::ReleaseNow(ready,native_busy,fire_pending)) return false;
-    // It stays on the shoulder it was put away on (VrSlotShoulderRight).
+    // It stays on the shoulder it was put away on: the one the hand reached
+    // (PutAwayShoulder), else its slot's (VrSlotShoulderRight).
     if (m_release_holster)
-        m_holster_shoulder=VrSlotShoulderRight(actor,m_weapon,m_weapon.CurrSlot()==INV_SLOT_3 ? INV_SLOT_3 : INV_SLOT_2,
-            HandOf(1)==1) ? 1 : 0;
+    {
+        const int reached=m_release_shoulder>=0 ? m_release_shoulder : PutAwayShoulder(actor);
+        m_holster_shoulder=reached>=0 ? reached :
+            VrSlotShoulderRight(actor,m_weapon,m_weapon.CurrSlot()==INV_SLOT_3 ? INV_SLOT_3 : INV_SLOT_2,
+                HandOf(1)==1) ? 1 : 0;
+    }
     VrReleaseHeldWeapon(actor,m_weapon,m_release_holster ? 1 : 0,ready);
     if (vr::ContactDebug()>0)
         Msg("* [VR release] %s: %s after %d ms (%s)",m_weapon.cNameSect().c_str(),
@@ -4675,60 +5679,65 @@ bool CVrWeaponInteraction::PouchAmmoShown(shared_str& section) const
     section=m_weapon.m_ammoTypes[PouchAmmo()];
     return true;
 }
-bool CVrWeaponInteraction::GripField(int side, vr::ContactScene& scene, Fmatrix& world, float& ceiling,
-    const void*& object, vr::GripKind& kind)
+void CVrWeaponInteraction::ShowFireMode()
+{
+    auto* actor=smart_cast<CActor*>(m_weapon.H_Parent());
+    if (!vr::GameplayActive() || !actor || actor->inventory().ActiveItem()!=&m_weapon || m_holstered || m_carried)
+    {
+        m_fire_mode_feedback.Clear();
+        return;
+    }
+    if (DualPump()) m_fire_mode_feedback.ShowPump(m_pump_mode,Device.dwTimeGlobal);
+    else m_fire_mode_feedback.Show(m_weapon.GetCurrentFireMode(),Device.dwTimeGlobal);
+}
+bool CVrWeaponInteraction::FireModeShown(LPCSTR& text) const
+{
+    // A scope's power is shown to a support hand turning its ring with the
+    // weapon carried in that hand alone; a fire mode only to a held weapon.
+    if (m_holstered || (m_carried && !m_fire_mode_feedback.power) || !m_fire_mode_feedback.Visible(Device.dwTimeGlobal))
+        return false;
+    text=m_fire_mode_feedback.text;
+    return true;
+}
+bool CVrWeaponInteraction::GripField(int side, vr::HandScene& scene, Fmatrix& world, float& ceiling,
+    const void*& object, unsigned& version, vr::GripKind& kind)
 {
     scene.Clear();
+    version=0;
     if (Transform(world))
     {
         // A support hand holding a round (shell or cartridge) closes on it.
         if (side==HandOf(0) && m_shell_held && ShellLoading())
         {
             Fmatrix pose;
-            if (!m_round || m_round->field.Empty() || !ShellHandPose(pose)) return false;
-            scene.Add(&m_round->field,ToFrame(Fmatrix().mul_43(Fmatrix().invert(world),pose)));
+            if (!m_round || m_round->mesh.Empty() || !ShellHandPose(pose)) return false;
+            scene.Add(&m_round->mesh,ToFrame(Fmatrix().mul_43(Fmatrix().invert(world),pose)));
+            scene.owner=m_round;
             ceiling=flt_max;
-            object=&m_round->field;
+            object=&m_weapon;
             kind=vr::GripKind::Magazine;
             return true;
         }
         if (!m_contact) return false;
+        version=m_contact->version;
         // A support hand holding a magazine closes on the magazine.
         if (side==HandOf(0) && m_mechanism.held>=0)
         {
             if (!HeldMagazineKnown()) return false;
-            if (m_contact->magazine_surface.Empty()) return false;
-            scene.Add(&m_contact->magazine_surface,ToFrame(Fmatrix().mul_43(Fmatrix().invert(world),SolvedMagazine(world))));
+            if (m_contact->magazine_mesh.Empty()) return false;
+            scene.Add(&m_contact->magazine_mesh,ToFrame(Fmatrix().mul_43(Fmatrix().invert(world),SolvedMagazine(world))));
+            scene.owner=m_contact;
             ceiling=flt_max;
-            object=&m_contact->magazine_surface;
+            object=&m_weapon;
             kind=vr::GripKind::Magazine;
             return true;
         }
-        // This frame's pose (the arms may be solved before the weapon is
-        // drawn): the moving parts' surfaces are placed from it.
-        if (IKinematics* model=m_visual ? m_visual->dcast_PKinematics() : nullptr) EnsurePosed(*model);
-        MagazineScene(scene);
-        ceiling=m_profile.bore_height;
-        object=m_contact.get();
-        kind=side==HandOf(1) ? vr::GripKind::PistolGrip :
-            m_racking ? vr::GripKind::ChargingHandle : vr::GripKind::ForeEnd;
-        return scene.count>0;
+        // The weapon itself is held as its first-person animation holds it
+        // (the animation's hands and the arm IK); the fitter never wraps
+        // the weapon's body.
+        return false;
     }
-    // An unmeasured weapon is held as its world model; its surface is
-    // measured once per visual, on a worker thread (WorldModelContact). The
-    // fingers take the plain hold curl until it is ready.
-    if (!GenericTransform(world) || !m_weapon.Visual()) return false;
-    if (m_world_contact_visual!=m_weapon.Visual() || !m_world_contact)
-    {
-        m_world_contact_visual=m_weapon.Visual();
-        m_world_contact=WorldModelContact(m_weapon.Visual(),m_weapon.cNameVisual());
-    }
-    if (!m_world_contact || m_world_contact->receiver.Empty()) return false;
-    scene.Add(&m_world_contact->receiver,vr::Frame());
-    ceiling=m_weapon.vLoadedFirePoint.y-0.004f;
-    object=m_world_contact.get();
-    kind=side==HandOf(1) ? vr::GripKind::PistolGrip : vr::GripKind::ForeEnd;
-    return true;
+    return false;
 }
 bool CVrWeaponInteraction::MagazineHandPose(int hand, Fmatrix& root, bool as_drawn) const
 {
@@ -4831,36 +5840,6 @@ bool CVrWeaponInteraction::MagazineHandPose(int hand, Fmatrix& root, bool as_dra
     root.c.mad(forward,-kMagazineHoldBack);
     return true;
 }
-void CVrWeaponInteraction::MagazineScene(vr::ContactScene& scene) const
-{
-    scene.Clear();
-    if (!m_contact) return;
-    scene.Add(&m_contact->receiver,vr::Frame());
-    // The slide, bolt or pump, and a handle that moves apart from it, where
-    // they are drawn: their bones' poses in the weapon's last pose (Pose),
-    // so a bolt lifted and turned (an action path) is held where it shows,
-    // not where a straight pull back would put it.
-    const auto drawn=[&](u16 bone, const Fmatrix& bind, vr::Frame& frame)
-    {
-        if (bone>=m_poses[0].size()) return false;
-        frame=ToFrame(Fmatrix().mul_43(m_poses[0][bone],Fmatrix().invert(bind)));
-        return true;
-    };
-    vr::Frame moved;
-    if (!drawn(m_contact->cycle_bone,m_contact->cycle_bind,moved))
-    {
-        // Not posed yet: the stroke straight back along -z.
-        const bool pump=PumpGun();
-        moved.c=vr::V3(0.f,0.f,-(pump ? m_pump : std::max(m_mechanism.slide,m_cycle_visual_slide)));
-    }
-    scene.Add(&m_contact->cycle,moved);
-    if (!m_contact->handle.Empty())
-    {
-        vr::Frame at;
-        drawn(m_contact->handle_bone,m_contact->handle_bind,at);
-        scene.Add(&m_contact->handle,at);
-    }
-}
 bool CVrWeaponInteraction::HeldMagazineKnown() const
 {
     Fmatrix pose;
@@ -4881,10 +5860,13 @@ void CVrWeaponInteraction::SeatMagazine(const Fvector& sound_at)
     // A released magazine still in the well falls clear first: from the end
     // of its way out, not inside the well the new one is entering.
     DropEjecting(1.f);
-    // One that never came half out goes back as it was: a tap on an empty
-    // magazine is not a reload. One from the world holds what it holds.
-    if (m_guide.armed && !m_mag_from_world) FillMagazine(m_mechanism.held);
+    // Only a magazine drawn from the pouch is filled from reserve as it
+    // seats. One taken out of the weapon (empty or not), caught dropping or
+    // picked up holds what it holds: an emptied one taken out and pushed
+    // back in was refilled, a free reload with no pouch.
+    if (m_guide.armed && m_mag_from_pouch && !m_mag_from_world) FillMagazine(m_mechanism.held);
     m_mag_from_world=false;
+    m_mag_from_pouch=false;
     if (!m_mechanism.magazines[m_mechanism.held].empty())
         m_weapon.m_ammoType=m_mechanism.magazines[m_mechanism.held].back().m_LocalAmmoType;
     if (m_mechanism.Insert(m_weapon.m_magazine))
@@ -4915,12 +5897,28 @@ void VrContactTiming(int what, float microseconds, bool cached)
 bool CVrWeaponInteraction::SupportHandOverride(Fmatrix& grip) const
 {
     Fmatrix world, pose;
+    if (m_zoom_turning && m_sight.type==SightScope && Transform(world) && vr::HandTransform(HandOf(0),false,grip))
+    {
+        // On the scope's power ring while it turns: where it took the ring,
+        // carried round the scope as far as the ring has turned (clockwise
+        // seen from behind, as vr::TurnAbout counts it), so it stops with
+        // the ring at either end. The wrist keeps the tracked hand's turn.
+        const float turn=(m_zoom_t-m_zoom_hand_t)*vr::zoom_ring_travel;
+        Fvector to; to.sub(m_zoom_hand_local,m_sight.window);
+        const float along=to.dotproduct(m_sight.dir);
+        Fvector across; across.mad(to,m_sight.dir,-along);
+        Fvector beside; beside.crossproduct(m_sight.dir,across);
+        Fvector turned; turned.mad(m_sight.window,m_sight.dir,along);
+        turned.mad(across,_cos(turn)).mad(beside,-_sin(turn));
+        grip.c=Point(world,turned);
+        return true;
+    }
     for (int i=0;i<m_profile.part_count;++i)
         if (m_parts[i].hand==HandOf(0) && Transform(world) && vr::HandTransform(HandOf(0),false,grip))
         {
             // The hand stays on the handle, which moves on its own path; the
             // wrist keeps the tracked hand's turn, so taking it never snaps.
-            const vr::V3 a=vr::PartAnchor(m_profile.parts[i],m_parts[i]);
+            const vr::V3 a=vr::PartHeldPoint(m_profile.parts[i],m_parts[i]);
             grip.c=Point(world,Fvector().set(a.x,a.y,a.z));
             return true;
         }
@@ -5164,7 +6162,7 @@ void CVrWeaponInteraction::LeaveOnFloor(int index, CPhysicsShell* shell)
     magazine.expires=Device.dwTimeGlobal+floor_magazine_life;
     // Posed once, here: its bones read magazine.poses, which stays put in
     // the list. The weapon is not needed again.
-    Pose(*visual->dcast_PKinematics(),magazine.poses,true,count>0);
+    Pose(*visual->dcast_PKinematics(),magazine.poses,true,count>0,nullptr,count);
     auto& vis=visual->getVisData();
     vis.box.min.sub(magazine.box_center,magazine.box_half);
     vis.box.max.add(magazine.box_center,magazine.box_half);
@@ -5499,10 +6497,11 @@ void CVrWeaponInteraction::PoseBeltFeed(IKinematics& model, xr_vector<Fmatrix>& 
 {
     // Each shot pulls the belt one link toward the tray: every link moves
     // to the next one's place, the end one a link further, and the belt
-    // settles back as the fired round leaves it. The weapons' own shot
-    // animations do not move the belt (PKM, RPD, M249).
-    if (m_belt_feed<=0.f || !m_profile.belt.used || !m_belt.seated || m_belt.hand>=0 ||
-        m_profile.shot_moves_magazine) return;
+    // settles back as the fired round leaves it. Always VR's own, also where
+    // the weapon's shot animation moves the belt (the stock M249's slides it
+    // 2 cm): copied from the game's model it was not seen moving in VR, so
+    // while firing the links are not copied (BeltFeeding).
+    if (m_belt_feed<=0.f || !BeltFeeds()) return;
     const u16 count=model.LL_BoneCount();
     const xr_vector<u16>& ids=m_profile.belt_chain_ids;
     const size_t links=ids.size();
@@ -5533,7 +6532,7 @@ void CVrWeaponInteraction::PoseBeltFeed(IKinematics& model, xr_vector<Fmatrix>& 
 }
 void CVrWeaponInteraction::CartridgeFired()
 {
-    if (m_profile.belt.used) { if (m_belt_feed>0.f) m_belt_more=true; else m_belt_feed=1.f; }
+    if (m_profile.belt_chain_ids.size()>=2) { if (m_belt_feed>0.f) m_belt_more=true; else m_belt_feed=1.f; }
     // Break-actions do not cycle; fired cases stay until the gun is opened.
     if (m_profile.break_action)
     {
@@ -5581,6 +6580,20 @@ void CVrWeaponInteraction::CartridgeFired()
         // Keep the shot's rearward slide travel visible for several headset
         // frames even when a long simulation step completes the native cycle.
         m_cycle_visual_slide=m_profile.bolt_travel>0.f ? m_profile.bolt_travel : m_profile.cycle_travel;
+    }
+    // vr_contact_debug: what the shot moved, once a second while firing.
+    if (vr::ContactDebug()>0 && Device.dwTimeGlobal-m_shot_noted>=1000)
+    {
+        m_shot_noted=Device.dwTimeGlobal;
+        if (!m_profile.cycle_bone.size()) Note("shot: no cycling part to move");
+        else if (!DeferShellDrop() || !m_mechanism.initialized)
+            Note("shot: %s not cycled (mechanism %s)",m_profile.cycle_bone.c_str(),
+                m_mechanism.initialized ? "not deferring the case" : "not set up");
+        else
+            Note("shot: %s back %.0f mm%s",m_profile.cycle_from_reload ? m_profile.handle_bone.size() ?
+                m_profile.handle_bone.c_str() : m_profile.cycle_bone.c_str() : m_profile.cycle_bone.c_str(),
+                m_profile.cycle_from_reload ? 0.f : m_cycle_visual_slide*1000.f,
+                m_profile.cycle_from_reload ? " (a handle the shots leave still: only a hand moves it)" : "");
     }
 }
 bool CVrWeaponInteraction::ReserveAvailable() const
@@ -5708,6 +6721,9 @@ void CVrWeaponInteraction::PrepareSnapshot()
     m_restore_empty_chamber=empty_chamber && Mode();
 }
 
+// How far (of their travel) break-action barrels open before fired cases are
+// thrown and a chamber takes a fresh shell: one threshold for both.
+constexpr float kBreakLoadOpen=0.75f;
 void CVrWeaponInteraction::InteractShells(CActor& actor, const Fmatrix& world,
     bool left_valid, const Fmatrix& left, bool mag_hold, bool left_grip, bool left_trigger, bool secondary)
 {
@@ -5806,8 +6822,11 @@ void CVrWeaponInteraction::InteractShells(CActor& actor, const Fmatrix& world,
             const float step=Device.fTimeDelta*(m_break_open ? 7.f : 12.f);
             m_break_angle+=clampr(target-m_break_angle,-step,step);
         }
-        // Fully open: the ejectors throw fired cases clear; live shells stay.
-        if (m_break_open && m_break_angle>=m_profile.hinge_angle*0.9f)
+        // Open far enough to load (kBreakLoadOpen): the ejectors throw fired
+        // cases clear; live shells stay. Thrown only at 90% while loading
+        // took 80%, barrels opened by hand in between showed the spent cases
+        // and refused a fresh shell into their chambers.
+        if (m_break_open && m_break_angle>=m_profile.hinge_angle*kBreakLoadOpen)
             for (int c=0;c<2;++c)
                 if (m_chambers[c]==2) { EjectShell(c,world); m_chambers[c]=0; }
     }
@@ -5919,7 +6938,7 @@ void CVrWeaponInteraction::InteractShells(CActor& actor, const Fmatrix& world,
     const Fvector held=posed ? Point(shell_pose,RoundCentre()) : left.c;
     if (m_profile.break_action)
     {
-        if (m_break_open && m_break_angle>=m_profile.hinge_angle*0.8f)
+        if (m_break_open && m_break_angle>=m_profile.hinge_angle*kBreakLoadOpen)
             for (int c=0;c<2;++c)
             {
                 if (m_chambers[c] || !Near(held,ChamberWorld(world,c),0.045f)) continue;
@@ -5945,6 +6964,8 @@ void CVrWeaponInteraction::InteractShells(CActor& actor, const Fmatrix& world,
                 m_action_u,int(m_mechanism.locked),m_mechanism.slide*1000.f);
             return false;
         }()) {}
+    const size_t before_load=m_weapon.m_magazine.size();
+    const bool chamber_before_load=m_profile.tube && (PumpGun() ? m_pump_ready : (!m_profile.chamber || m_mechanism.chamber));
     if (!m_profile.break_action && int(m_weapon.m_magazine.size())<m_weapon.iMagazineSize &&
         // Through the open action: a bolt-action's bolt drawn fully back, a
         // self-loader's held open by the follower (or by the hand).
@@ -5953,6 +6974,7 @@ void CVrWeaponInteraction::InteractShells(CActor& actor, const Fmatrix& world,
         Near(held,Point(world,m_profile.loading_port),0.07f) &&
         m_weapon.VrLoadShell())
     {
+        vr::PreserveChamberAfterAppend(m_weapon.m_magazine,before_load,chamber_before_load);
         if (!m_weapon.VrPlayShellSound()) PlayHandling(SoundShellIn,held);
         // Pressed into the loading port: one round from inventory joins the
         // tube. An empty chamber still needs a pump stroke.
@@ -6193,7 +7215,7 @@ vr::SupportAction CVrWeaponInteraction::ChooseSupport(CActor& actor, const Handl
 {
     if (!h.left_valid || !h.mag_trigger || m_mag_trigger || m_racking || h.on_part)
         return vr::SupportAction::None;
-    vr::SupportCandidate candidates[5];
+    vr::SupportCandidate candidates[10];
     int offered=0;
     const auto offer=[&](vr::SupportAction action, float distance, float reach)
     { candidates[offered++]={action,distance,reach}; };
@@ -6214,7 +7236,46 @@ vr::SupportAction CVrWeaponInteraction::ChooseSupport(CActor& actor, const Handl
     if (m_weapon.IsGrenadeLauncherAttached() && !m_inserting && m_mechanism.held<0 &&
         !VrHandHoldsItem(actor,HandOf(0)))
         offer(vr::SupportAction::SelectLauncher,h.left.c.distance_to(Point(h.world,m_profile.launcher_grab)),0.07f);
+    // An integrated laser or light, at its unit: as holding the torch key
+    // on the desktop.
+    Fvector laser;
+    if (LaserPoint(laser))
+        offer(vr::SupportAction::ToggleLaser,h.left.c.distance_to(Point(h.world,laser)),0.05f);
+    // A magnifier with its dot: flipped aside or back.
+    Fvector sight;
+    float sight_reach=0.06f;
+    if (SightSwitchPoint(sight,&sight_reach))
+        offer(vr::SupportAction::SwitchSight,h.left.c.distance_to(Point(h.world,sight)),sight_reach);
+    // A variable scope's power ring: the hand on the scope just ahead of its
+    // eyepiece. Its distance is to the scope's surface, so a hand on it is
+    // nearer than the charging handle under it.
+    if (m_mechanism.held<0)
+        offer(vr::SupportAction::ZoomScope,ZoomRingDistance(h.local),0.04f);
     return vr::ChooseSupportAction(candidates,offered);
+}
+
+bool CVrWeaponInteraction::LaserPoint(Fvector& local) const
+{
+    if (m_model_data.laser.empty() ||
+        !READ_IF_EXISTS(pSettings,r_bool,m_weapon.cNameSect(),"laser_status",false)) return false;
+    ::luabind::functor<void> toggle;
+    if (!ai().script_engine().functor("zzz_bas_laser_control.toggle_laser",toggle)) return false;
+    // The rear of all its beam meshes, at their middle across.
+    Fbox beam; beam.invalidate();
+    for (const Fbox& box:m_model_data.laser) beam.merge(box);
+    beam.getcenter(local);
+    local.z=beam.min.z;
+    return true;
+}
+
+void CVrWeaponInteraction::ToggleLaser()
+{
+    ::luabind::functor<void> toggle;
+    if (!ai().script_engine().functor("zzz_bas_laser_control.toggle_laser",toggle)) return;
+    toggle(int(m_weapon.ID()));
+    vr::HandHaptic(HandOf(0),0.1f);
+    if (vr::ContactDebug()>0)
+        Msg("* [VR weapon] %s: laser switched by the support trigger",m_weapon.cNameSect().c_str());
 }
 
 void CVrWeaponInteraction::StartRack(const Handling& h)
@@ -6442,6 +7503,12 @@ void CVrWeaponInteraction::WorkActionControls(CActor& actor, const Handling& h)
     }
     // The support trigger on the underbarrel launcher selects it.
     if (h.support_action==vr::SupportAction::SelectLauncher) m_launcher_toggle=true;
+    // On an integrated laser or light it switches it.
+    if (h.support_action==vr::SupportAction::ToggleLaser) ToggleLaser();
+    // At a magnifier with its dot it flips the magnifier aside or back.
+    if (h.support_action==vr::SupportAction::SwitchSight) SwitchSightMode();
+    // At a variable scope's ring it takes the ring, turned while held.
+    if (h.support_action==vr::SupportAction::ZoomScope) StartZoomRing(h);
     // A releases a locked action on a weapon with a release (as a
     // backup to pressing it); otherwise it cycles firing modes.
     if (h.button && !m_button && !m_racking)
@@ -6455,6 +7522,7 @@ void CVrWeaponInteraction::WorkActionControls(CActor& actor, const Handling& h)
         {
             // Pump action from self-loading: what is chambered stays ready.
             m_pump_mode=!m_pump_mode;
+            ShowFireMode();
             if (m_pump_mode) { m_pump_ready=!m_weapon.m_magazine.empty(); m_pump_spent=false; m_pump=0.f; }
             PlayHandling(SoundFireMode,Point(h.world,m_profile.trigger_point ? *m_profile.trigger_point : GripLocal()));
             Note("set to %s",m_pump_mode ? "pump action" : "self-loading");
@@ -6514,15 +7582,16 @@ void CVrWeaponInteraction::InsertMagazine(CActor& actor, Handling& h)
             SeatMagazine(h.mag_base);
         else
         {
-            if (Near(h.left.c,VrPouchPoint(actor),0.22f))
-            { m_mechanism.Stow(true); m_pouch_preview=false; }
-            // Over the shoulder its rounds go into the backpack and
-            // the pouch fills another next time.
-            else if (VrAtBackpack(actor,h.left.c))
+            // At the pouch (lit whether or not it has ammunition left) or
+            // over the shoulder, its rounds go back into the inventory's
+            // boxes and the pouch fills another next time. Kept as the
+            // weapon's spare, they left with the weapon when it was dropped.
+            // Elsewhere it falls, as the ring tells (VrHandStoreRing).
+            if (VrStoreTarget(actor,h.left.c,true)!=VrStoreNone)
             {
                 const int index=m_mechanism.held;
                 ReturnCartridges(m_mechanism.magazines[index]);
-                Note("magazine put in the backpack (%u rounds)",unsigned(m_mechanism.magazines[index].size()));
+                Note("magazine put away (%u rounds back in the inventory)",unsigned(m_mechanism.magazines[index].size()));
                 m_mechanism.magazines[index].clear();
                 m_mechanism.DiscardHeld();
                 m_pouch_preview=false;
@@ -6534,7 +7603,7 @@ void CVrWeaponInteraction::InsertMagazine(CActor& actor, Handling& h)
         }
     }
 }
-void CVrWeaponInteraction::Interact(CActor& actor)
+void CVrWeaponInteraction::ResolveDrawHand(CActor& actor)
 {
     // A draw: the active item now, not at the last update. Noted before any
     // early return (a menu, the input gate, the generic path), which skipped
@@ -6563,6 +7632,10 @@ void CVrWeaponInteraction::Interact(CActor& actor)
     }
     m_in_hand=in_hand;
     if (!in_hand) m_holstered=true;
+}
+void CVrWeaponInteraction::Interact(CActor& actor)
+{
+    ResolveDrawHand(actor);
     PollContact();
     // Between frames of handling: the switch normalizes the mechanism and
     // swaps the weapon's magazine with the launcher's.
@@ -6596,6 +7669,7 @@ void CVrWeaponInteraction::Interact(CActor& actor)
         RefreshAuthoredHands();
         // Then, once it is idle in the hand, the game's own hold replaces it.
         CaptureLiveHands();
+        ChooseSight();
         RequestScopeView();
     }
     ApplyMechanismLimits();
@@ -6608,8 +7682,17 @@ void CVrWeaponInteraction::Interact(CActor& actor)
         m_belt.seated=false;
         m_belt.hand=-1;
     }
-    // A full bolt or slide cycle fits inside the weapon's shot interval.
-    m_mechanism.cycle_time=clampr(m_weapon.fOneShotTime*0.7f,0.03f,0.09f);
+    // A full bolt or slide cycle fits inside the weapon's shortest shot
+    // interval: a burst's or cycle-down's rpm_mode_2 too (an AN-94's pair
+    // at 1800 rpm waited on a 70 ms cycle, half its rate).
+    float interval=m_weapon.fOneShotTime;
+    if (auto* magazined=m_weapon.cast_weapon_magazined(); magazined && m_weapon.fModeShotTime>0.f)
+    {
+        bool burst=m_weapon.bCycleDown;
+        for (s8 mode:magazined->m_aFireModes) burst=burst || mode>=2;
+        if (burst) interval=std::min(interval,m_weapon.fModeShotTime);
+    }
+    m_mechanism.cycle_time=clampr(interval*0.7f,0.02f,0.09f);
     // Firing the chambered round after a proxy drop lowers the baseline, so
     // any later native reload is recognised as a new inserted magazine.
     m_basic_reload_rounds=std::min(m_basic_reload_rounds,unsigned(m_weapon.m_magazine.size()));
@@ -6684,8 +7767,10 @@ void CVrWeaponInteraction::Interact(CActor& actor)
     // object lost it when the weapon took the hand. Its edge is still kept
     // (support_pull), so letting the item go with the trigger held starts
     // nothing.
-    const bool support_pull=left_valid && vr::TriggerPulled(vr::HandTrigger(HandOf(0)));
-    const bool mag_trigger=support_pull && !VrHandHoldsItem(actor,HandOf(0));
+    // Pose loss or a floor-magazine hold must not turn a held trigger into
+    // a new pull when that hand becomes available again.
+    const bool support_pull=vr::TriggerPulled(vr::HandTrigger(HandOf(0)));
+    const bool mag_trigger=left_valid && support_pull && !VrHandHoldsItem(actor,HandOf(0));
     const bool mag_hold=mag_trigger || grip[0];
     // Slide release / fire mode stay on right A: left X toggles the
     // inventory, so a left-held weapon uses the support hand's A.
@@ -6729,10 +7814,11 @@ void CVrWeaponInteraction::Interact(CActor& actor)
         m_holstered=false;
         m_hand_claimed=false;
         const bool ready=WeaponReady();
-        // A trigger held through focus recovery can still draw a spare once
-        // the hand reaches the pouch; Draw() cannot duplicate a held mag.
+        // Take a spare only on a fresh pull at the pouch. Moving into reach
+        // with the trigger held (including focus recovery) takes nothing.
         if (m_profile.detachable && m_mechanism.held<0 && m_ejecting<0 && left_valid &&
-            mag_trigger && PouchHasAmmo() && Near(left.c,VrPouchPoint(actor),vr_pouch_reach) && !VrHandHoldsItem(actor,HandOf(0)))
+            vr::PouchGrabPressed(mag_trigger,m_mag_trigger) && PouchHasAmmo() &&
+            Near(left.c,VrPouchPoint(actor),vr_pouch_reach) && !VrHandHoldsItem(actor,HandOf(0)))
         {
             int index=m_mechanism.next_pouch;
             if (index==m_mechanism.inserted) index=1-index;
@@ -6742,7 +7828,10 @@ void CVrWeaponInteraction::Interact(CActor& actor)
                 // A fresh magazine is held as drawn, not where an earlier one
                 // was taken out of the weapon (stowed by a menu, for one).
                 if (m_mechanism.Draw())
-                { m_pouch_preview=true; m_mag_grabbed=false; vr::HandHaptic(HandOf(0),0.15f); }
+                {
+                    m_pouch_preview=true; m_mag_grabbed=false; m_mag_from_pouch=true;
+                    vr::HandHaptic(HandOf(0),0.15f);
+                }
             }
         }
         // Hands work the weapon whatever it is doing (a shot or its
@@ -6762,7 +7851,7 @@ void CVrWeaponInteraction::Interact(CActor& actor)
             if (left_valid) inverse.transform_tiny(h.local,left.c);
             // A magazine back in the weapon or the pouch is no longer held
             // where the hand closed on it.
-            if (m_mechanism.held<0) m_mag_grabbed=m_mag_from_world=false;
+            if (m_mechanism.held<0) m_mag_grabbed=m_mag_from_world=m_mag_from_pouch=false;
             if (m_mechanism.held<0) { m_guide.active=false; m_inserting=false; }
             h.held_root=left;
             h.held_valid=left_valid && MagazineHandPose(HandOf(0),h.held_root);
@@ -6772,7 +7861,13 @@ void CVrWeaponInteraction::Interact(CActor& actor)
             h.mag_base=Point(world,m_profile.mag_base);
             // A support hand on a part (the cover) or the belt does nothing else.
             // Parts are taken with the trigger, as every other handling is.
-            h.on_part=UpdateParts(world,left_valid,left,mag_trigger,mag_trigger && !m_mag_trigger);
+            // The slide or charging handle, when a pull there would rack it
+            // (as ChooseSupport offers it): nearer than a part, it wins.
+            const bool rackable=left_valid && m_mechanism.held<0 && m_profile.cycle_travel>0 && !m_profile.open_bolt &&
+                !m_racking;
+            const float rack_distance=rackable && left.c.distance_to(h.cycle_point)<=m_profile.grab_radius ?
+                left.c.distance_to(h.cycle_point) : FLT_MAX;
+            h.on_part=UpdateParts(world,left_valid,left,mag_trigger,mag_trigger && !m_mag_trigger,rack_distance);
             if (left_valid && grip[0] && !m_grip[0] && m_carried &&
                 Near(left.c,Point(world,GripLocal()),0.12f))
             {
@@ -6797,6 +7892,7 @@ void CVrWeaponInteraction::Interact(CActor& actor)
             if (ShellLoading())
                 InteractShells(actor,world,left_valid,left,mag_hold,grip[0],mag_trigger,secondary);
             WorkActionControls(actor,h);
+            TurnZoomRing(h);
             InsertMagazine(actor,h);
             if (!m_racking && trigger && !m_trigger && (ready || state==CWeapon::eFire)) PullTrigger();
         }
@@ -6838,7 +7934,25 @@ void CVrWeaponInteraction::RenderPouch(CActor& actor)
     }
     if (!m_pouch_visual) return;
     Fmatrix pose=VrTorsoFrame(actor);
+    Fmatrix pelvis;
+    if (vr::BodyVisible() && actor.m_legs_controller.vr_body_anchor(pelvis))
+    {
+        pose.k=pelvis.k; pose.k.y=0.f; pose.k.normalize_safe();
+        pose.j.set(0.f,1.f,0.f);
+        pose.i.crossproduct(pose.j,pose.k).normalize_safe();
+    }
     pose.c=VrPouchPoint(actor);
+    // Ammo models have authored origins and sizes, not a common pouch
+    // centre. Keep their box centred on the actual grab point and bounded
+    // to a belt-sized proxy instead of hiding under the quick-use pockets.
+    if (IKinematics* skeleton=m_pouch_visual->dcast_PKinematics()) skeleton->CalculateBones(FALSE);
+    Fvector size; m_pouch_visual->getVisData().box.getsize(size);
+    const float longest=_max(size.x,_max(size.y,size.z));
+    const float scale=longest>0.12f ? 0.12f/longest : 1.f;
+    pose.i.mul(scale); pose.j.mul(scale); pose.k.mul(scale);
+    Fvector centre; m_pouch_visual->getVisData().box.getcenter(centre);
+    const Fvector target=pose.c;
+    vr::CenterBodyModel(pose,centre,target);
     ::Render->set_Transform(&pose);
     ::Render->add_Visual(m_pouch_visual);
 }

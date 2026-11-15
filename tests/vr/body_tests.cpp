@@ -7,6 +7,82 @@
 
 int main()
 {
+    // Inventory Wield / key / loaded-save knives remain out with an open
+    // hand, then stow on the first squeeze-release, in either holding hand.
+    constexpr uint16_t none=uint16_t(-1), knife=12, binoculars=23, gun=34;
+    for (int holding=0; holding<2; ++holding)
+    {
+        bool tracked[2]={true,true}, grip[2]={false,false};
+        int hand=-1; uint16_t item=none;
+        const auto step=[&](uint16_t active,uint16_t queued,uint16_t candidate)
+        { return vr::UpdateBeltGrip(hand,item,active,queued,candidate,holding,tracked,grip); };
+        CHECK(!step(knife,knife,knife) && hand==-1);
+        grip[1-holding]=true; // the other hand cannot claim the knife
+        CHECK(!step(knife,knife,knife) && hand==-1);
+        grip[holding]=true;
+        CHECK(!step(knife,knife,knife) && hand==holding && item==knife);
+        CHECK(!step(knife,knife,knife));
+        tracked[holding]=false; grip[holding]=false;
+        CHECK(!step(knife,knife,knife) && hand==holding); // tracking loss is not release
+        tracked[holding]=true;
+        CHECK(step(knife,knife,knife)); // tracking resumes with the hand open
+        hand=-1; // caller requests native stow and clears the hold
+        grip[holding]=true;
+        CHECK(!step(knife,none,knife) && hand==-1); // hide already queued
+        CHECK(!step(knife,gun,knife) && hand==-1);  // switch already queued
+        CHECK(!step(gun,gun,none) && hand==-1);
+        // A later draw works again; replacement clears the previous claim.
+        CHECK(!step(knife,knife,knife) && hand==holding);
+        CHECK(!step(gun,gun,none) && hand==-1);
+        // Body-slot draws keep their claim during deferred activation.
+        for (uint16_t belt : {knife,binoculars})
+        {
+            hand=holding; item=belt; grip[holding]=true;
+            CHECK(!step(gun,belt,none) && hand==holding);
+            CHECK(!step(belt,belt,none) && hand==holding);
+            grip[holding]=false;
+            CHECK(step(belt,belt,none));
+            hand=holding; item=belt;
+            CHECK(step(gun,belt,none)); // released before activation landed
+            CHECK(!step(gun,gun,none) && hand==-1);
+        }
+        // Binoculars drawn without a hand still return to the chest.
+        grip[holding]=true;
+        CHECK(!step(binoculars,binoculars,none) && hand==-1);
+        // Wield with the holding grip already closed: claim the resolved
+        // hand at once, even with a stale prior item's ID.
+        // The caller resolves handedness / an occupied dominant hand first.
+        item=binoculars; hand=-1;
+        tracked[holding]=false;
+        CHECK(!step(knife,knife,knife) && hand==-1);
+        tracked[holding]=true;
+        CHECK(!step(knife,knife,knife) && hand==holding && item==knife);
+        grip[holding]=false;
+        CHECK(step(knife,knife,knife));
+    }
+    // Even ticks used to encode a future timestamp (now | 1), underflowing
+    // the elapsed time and consuming on the first mouth-zone entry.
+    for (unsigned start : {0u, 1000u, 1001u, 0xffffff80u})
+    {
+        unsigned since=0;
+        CHECK(!vr::MouthDwell(start,true,since));
+        CHECK(!vr::MouthDwell(start+vr::mouth_dwell_ms-1,true,since));
+        CHECK(vr::MouthDwell(start+vr::mouth_dwell_ms,true,since));
+        CHECK(!vr::MouthDwell(start+1000,false,since) && since==0);
+        CHECK(!vr::MouthDwell(start+1001,true,since));
+    }
+    // Authored origins, body yaw, nonuniform scale: the grab target must
+    // equal the transformed mesh centre, not its pivot or bounding sphere.
+    struct Pose { vr::V3 i,j,k,c; };
+    for (float yaw : {0.f, 0.7f, -1.4f})
+    {
+        Pose pose{{std::cos(yaw)*0.5f,0,-std::sin(yaw)*0.5f},
+            {0,0.7f,0},{std::sin(yaw)*0.3f,0,std::cos(yaw)*0.3f},{0,0,0}};
+        const vr::V3 authored{0.35f,-0.22f,0.11f}, target{-0.25f,1.1f,2.3f};
+        vr::CenterBodyModel(pose,authored,target);
+        const vr::V3 shown=pose.c+pose.i*authored.x+pose.j*authored.y+pose.k*authored.z;
+        CHECK(vr::BodyDistance(shown,target)<1e-5f);
+    }
     // Physical crouch thresholds (0.30 crouch, 0.60 low) with hysteresis.
     const float c=0.30f, l=0.60f;
     CHECK(vr::PhysicalStance(true,0.f,0,c,l)==0);
@@ -49,57 +125,60 @@ int main()
     CHECK(Near(p.x,1.2f) && Near(p.z,2.f));
     p=vr::BodyToWorld(head,0.f,0.f,{0.2f,0.f,0.f});           // degenerate forward
     CHECK(std::isfinite(p.x) && std::isfinite(p.z));
-    // Carried items ride the belt above the holster height and spread with the
-    // hip width; the shoulder (inventory) place does not move with the hips.
-    for (int k=vr::BodyKnife;k<=vr::BodyDetector;++k)
+    // Both rendering modes share the new angle/height policy. Equipment
+    // stays around the torso rather than being translated forward for visibility.
+    vr::V3 places[vr::BodySlotCount+2];
+    int place_count=0;
+    for (int k=0;k<=vr::BodyPouch;++k)
     {
-        if (k==vr::BodyBinoculars) continue;
-        CHECK(Near(vr::BodySlotLocal(k,0.72f).y,-0.72f+vr::belt_raise));
-        CHECK(Near(vr::BodySlotLocal(k,0.90f).y,-0.90f+vr::belt_raise));
+        vr::BodyPlace place, opposite;
+        if (k==vr::BodyInventory) continue;
+        CHECK(vr::BodySlotOnBody(k,false,place));
+        CHECK(vr::BodySlotOnBody(k,true,opposite));
+        const vr::V3 a=vr::BodySlotLocal(k,0.65f,0.22f,false);
+        const vr::V3 b=vr::BodySlotLocal(k,0.65f,0.22f,true);
+        CHECK(Near(a.y,place.height-0.65f));
+        CHECK(Near(a.z,std::cos(place.angle)*(0.18f-vr::BodySlotInset(k))-0.20f));
+        CHECK(Near(a.y,b.y) && Near(a.z,b.z));
+        CHECK(vr::IsPocket(k) || k==vr::BodyPouch ? Near(a.x,b.x) : Near(a.x,-b.x));
+        CHECK(Near(opposite.height,place.height));
+        CHECK(a.z<=0.f); // a normal forward world reach remains clear
+        CHECK(Near(vr::BodySlotLocal(k,0.85f).y,a.y-0.20f));
+        places[place_count++]=a;
     }
-    CHECK(Near(vr::BodySlotLocal(vr::BodyKnife,0.72f,0.30f).x,0.21f*0.30f/0.22f));
-    CHECK(Near(vr::BodySlotLocal(vr::BodyInventory,0.72f).y,vr::BodySlotLocal(vr::BodyInventory,0.9f).y));
-    // The binoculars hang on the chest opposite the PDA, at its height, and
-    // neither widens with the hips.
-    const vr::V3 binoculars=vr::BodySlotLocal(vr::BodyBinoculars,0.72f);
-    CHECK(binoculars.x>0.f && Near(binoculars.x,-vr::BodySlotLocal(vr::BodyPda,0.72f).x) &&
-        Near(binoculars.y,vr::BodySlotLocal(vr::BodyPda,0.72f).y));
-    CHECK(Near(vr::BodySlotLocal(vr::BodyBinoculars,0.72f,0.30f).x,binoculars.x));
-    // Left-handed: every place but the pockets mirrors left to right.
-    for (int k=0;k<=vr::BodyPda;++k)
-    {
-        const vr::V3 a=vr::BodySlotLocal(k,0.72f,0.22f,false), b=vr::BodySlotLocal(k,0.72f,0.22f,true);
-        CHECK(Near(a.x,-b.x) && Near(a.y,b.y) && Near(a.z,b.z));
-    }
-    // Pockets keep quick slot 1 on the left for either hand, sit
-    // above the belt and follow the hip height.
+    const auto inventory=vr::BodySlotLocal(vr::BodyInventory,0.65f);
+    CHECK(Near(inventory.y,-0.10f) && inventory.z<0.f);
+    CHECK(Near(inventory.y,vr::BodySlotLocal(vr::BodyInventory,0.90f).y));
+    // Chest width is independent of hip width; belt and pockets follow hips.
+    CHECK(Near(vr::BodySlotLocal(vr::BodyBinoculars,0.65f,0.30f).x,
+        vr::BodySlotLocal(vr::BodyBinoculars,0.65f,0.22f).x));
+    CHECK(std::fabs(vr::BodySlotLocal(vr::BodyKnife,0.65f,0.30f).x)>
+        std::fabs(vr::BodySlotLocal(vr::BodyKnife,0.65f,0.22f).x));
     for (int k=vr::BodyPocket1;k<=vr::BodyPocket4;++k)
     {
         CHECK(vr::IsPocket(k));
-        const vr::V3 a=vr::BodySlotLocal(k,0.72f,0.22f,false), b=vr::BodySlotLocal(k,0.72f,0.30f,true);
-        CHECK(Near(a.x,b.x) && Near(a.y,b.y) && Near(a.z,b.z));
-        CHECK(a.y>-0.5f && a.y<-0.3f);
-        if (k>vr::BodyPocket1) CHECK(a.x>vr::BodySlotLocal(k-1,0.72f).x);
-        CHECK(vr::BodySlotLocal(k,0.9f).y<a.y);
+        if (k>vr::BodyPocket1)
+            CHECK(vr::BodySlotLocal(k,0.65f).x>vr::BodySlotLocal(k-1,0.65f).x);
     }
     CHECK(!vr::IsPocket(vr::BodyPda) && !vr::IsPocket(vr::BodySlotCount));
-    // The PDA rides the chest on the off-hand side, above the pockets.
-    const vr::V3 pda=vr::BodySlotLocal(vr::BodyPda,0.72f);
-    CHECK(pda.x<0.f && pda.y>vr::BodySlotLocal(vr::BodyPocket1,0.72f).y && pda.y<-0.15f && pda.z>-0.05f);
-    // Distinct places, the pistol holster and the ammunition pouch (hips at
-    // +/-0.22, 3 cm back) are at least 14 cm apart, so a hand is clearly
-    // at one, and none is further forward than 2 cm (a hand reaching out
-    // in front of the stomach is at none of them).
-    vr::V3 places[vr::BodySlotCount+2];
-    int place_count=0;
-    for (int k=0;k<vr::BodySlotCount;++k)
-        places[place_count++]=vr::BodySlotLocal(k,0.72f);
-    places[place_count++]={0.22f,-0.72f,-0.03f};
-    places[place_count++]={-0.22f,-0.72f,-0.03f};
-    for (int a=0;a<place_count;++a)
-        for (int b=a+1;b<place_count;++b)
-            CHECK(vr::BodyDistance(places[a],places[b])>0.135f);
-    for (int a=0;a<place_count;++a) CHECK(places[a].z<=0.0201f);
+    CHECK(vr::BodySlotLocal(vr::BodyPocket2,0.65f).y>
+        vr::BodySlotLocal(vr::BodyPocket1,0.65f).y);
+    // Requested conventional belt stations: central PDA, ammo above the
+    // physical left thigh. They stay put when the weapon hand changes.
+    for (bool mirrored : {false,true})
+    {
+        vr::BodyPlace pda, ammo;
+        CHECK(vr::BodySlotOnBody(vr::BodyPda,mirrored,pda));
+        CHECK(vr::BodySlotOnBody(vr::BodyPouch,mirrored,ammo));
+        CHECK(Near(pda.angle,0.f) && Near(pda.height,0.10f));
+        CHECK(ammo.angle<0.f && Near(ammo.height,0.02f));
+        const vr::V3 at=vr::BodySlotLocal(vr::BodyPda,0.65f,0.22f,mirrored);
+        const vr::V3 left=vr::BodySlotLocal(vr::BodyPouch,0.65f,0.22f,mirrored);
+        CHECK(Near(at.x,0.f) && left.x<at.x && left.y<at.y);
+        CHECK(Near(at.y,-0.55f));
+        CHECK(Near(at.z,0.18f-0.20f-0.03f)); // retain requested PDA inset
+        CHECK(at.y<vr::BodySlotLocal(vr::BodyGrenade,0.65f,0.22f,mirrored).y);
+    }
     // The mouth is below and in front of the eyes, turning with the head;
     // the chest pockets are well out of its reach.
     vr::V3 mouth=vr::MouthPoint(head,0.f,1.f);
@@ -110,30 +189,51 @@ int main()
         CHECK(vr::BodyDistance(vr::MouthPoint(head,0.f,1.f),
             vr::BodyToWorld(head,0.f,1.f,vr::BodySlotLocal(k,0.72f)))>2.5f*vr::mouth_reach);
 
-    // With the body shown: every place but the inventory sits within 75
-    // degrees of forward, mirrors for the left hand (pockets excepted), and
-    // on a 20 cm waist plus the margin they, the pistol holster (right hip,
-    // 22 cm out) and the pouch are at least 13.5 cm apart.
-    {
-        vr::BodyPlace place, other;
-        CHECK(!vr::BodySlotOnBody(vr::BodyInventory,false,place));
-        vr::V3 on_body[vr::BodySlotCount+2];
-        int count=0;
-        const float waist=0.20f+vr::body_slot_margin;
-        for (int k=0;k<=vr::BodyPouch;++k)
+    // On-body layouts remain distinct across representative radii and
+    // handedness settings. No point is shifted beyond the sampled contour.
+    // The nearest-slot policy must select each occupied slot at its centre.
+    for (float radius : {0.18f,0.22f,0.27f,0.32f})
+        for (bool mirrored : {false,true})
         {
-            if (!vr::BodySlotOnBody(k,false,place)) continue;
-            CHECK(std::fabs(place.angle)<=75.f*3.14159265f/180.f+1e-4f);
-            CHECK(vr::BodySlotOnBody(k,true,other));
-            CHECK(Near(other.height,place.height));
-            CHECK(vr::IsPocket(k) ? Near(other.angle,place.angle) : Near(other.angle,-place.angle));
-            on_body[count++]={std::sin(place.angle)*waist,place.height,std::cos(place.angle)*waist};
+            vr::V3 points[vr::BodySlotCount];
+            bool available[vr::BodySlotCount]{};
+            for (int k=0;k<vr::BodySlotCount;++k)
+            {
+                vr::BodyPlace place;
+                if (!vr::BodySlotOnBody(k,mirrored,place)) continue;
+                available[k]=true;
+                points[k]={std::sin(place.angle)*radius,place.height,std::cos(place.angle)*radius};
+                CHECK(std::fabs(place.angle)<=3.14159265f/2.f+1e-4f);
+                CHECK(Near(std::sqrt(points[k].x*points[k].x+points[k].z*points[k].z),radius));
+            }
+            for (int a=0;a<vr::BodySlotCount;++a)
+            {
+                if (!available[a]) continue;
+                float distance=0.f;
+                CHECK(vr::NearestBodySlot(points,available,vr::BodySlotCount,points[a],0.10f,distance)==a);
+                for (int b=a+1;b<vr::BodySlotCount;++b)
+                    if (available[b]) CHECK(vr::BodyDistance(points[a],points[b])>0.10f);
+            }
+            vr::BodyPlace pouch;
+            CHECK(vr::BodySlotOnBody(vr::BodyPouch,mirrored,pouch));
+            CHECK(Near(pouch.angle,-55.f*3.14159265f/180.f) && Near(pouch.height,0.02f));
+            CHECK(!vr::BodySlotOnBody(vr::BodyInventory,mirrored,pouch));
         }
-        on_body[count++]={0.22f,0.f,-0.03f};
-        for (int a=0;a<count;++a)
-            for (int b=a+1;b<count;++b)
-                CHECK(vr::BodyDistance(on_body[a],on_body[b])>0.135f);
-    }
+
+    // Belt station separation with the PDA inset included. This checks
+    // position/reach geometry only: earlier silhouette estimates did not
+    // establish comfort or visibility in the user's headset.
+    for (float radius : {0.18f,0.22f,0.27f,0.32f})
+        for (bool mirrored : {false,true})
+        {
+            vr::BodyPlace pda, pouch;
+            CHECK(vr::BodySlotOnBody(vr::BodyPda,mirrored,pda));
+            CHECK(vr::BodySlotOnBody(vr::BodyPouch,mirrored,pouch));
+            const vr::V3 centre{0.f,pda.height,radius-vr::BodySlotInset(vr::BodyPda)};
+            const vr::V3 left{std::sin(pouch.angle)*radius,pouch.height,std::cos(pouch.angle)*radius};
+            CHECK(left.x<centre.x && left.y<centre.y);
+            CHECK(vr::BodyDistance(centre,left)>0.16f);
+        }
 
     // Nearest available slot within reach.
     vr::V3 points[vr::BodySlotCount];

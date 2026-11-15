@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "../xrRender/du_cone.h"
+#include "../../xrEngine/Vr/vr_performance.h"
 
 //extern Fvector du_cone_vertices[DU_CONE_NUMVERTEX];
 
@@ -285,6 +286,7 @@ void CRenderTarget::accum_volumetric(light* L)
 
 	//if (L->flags.type != IRender_Light::SPOT) return;
 	if (!L->flags.bVolumetric) return;
+	vr::PerfAddVolumetricLight();
 	
 	if (!RImplementation.o.ssfx_volumetric)
 	{
@@ -296,6 +298,8 @@ void CRenderTarget::accum_volumetric(light* L)
 		{
 			m_bHasActiveVolumetric_spot = true;
 
+			// Later lights' shafts add to it (VR light predication).
+			VrUnpredicated unpredicated;
 			FLOAT ColorRGBA[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 			HW.pContext->ClearRenderTargetView(rt_ssfx_volumetric->pRT, ColorRGBA);
 		}

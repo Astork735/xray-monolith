@@ -734,6 +734,13 @@ bool dxRenderDeviceRender::SwitchOutputMonitor(HMONITOR hTargetMon, HWND hWnd,
 // engine's device.h and compiled for every configuration.
 #if defined(USE_DX11)
 #include <d3dcompiler.h>
+#include "../../xrEngine/Vr/vr_night_vision.h"
+// 3DSS's illumination and mode switch (console markswitch_*, set by scripts):
+// an illuminated reticle's colour, and a scope's image mode (0 on; NV 1 off;
+// thermal 1 black-hot, 2 off).
+extern int ps_markswitch_current;
+extern int ps_markswitch_count;
+extern Fvector4 ps_markswitch_color;
 namespace
 {
     ID3D11RenderTargetView* vr_desktop_rt = nullptr;
@@ -773,6 +780,16 @@ namespace
         _RELEASE(vr_vignette_vs); _RELEASE(vr_vignette_ps);
         _RELEASE(vr_vignette_constants); _RELEASE(vr_vignette_blend);
     }
+    // Night-vision goggles' tubes in an eye (vr_night_vision_tubes).
+    ID3D11VertexShader* vr_night_vision_vs = nullptr;
+    ID3D11PixelShader* vr_night_vision_ps = nullptr;
+    ID3D11Buffer* vr_night_vision_constants = nullptr;
+    ID3D11BlendState* vr_night_vision_blend = nullptr;
+    void vr_night_vision_release()
+    {
+        _RELEASE(vr_night_vision_vs); _RELEASE(vr_night_vision_ps);
+        _RELEASE(vr_night_vision_constants); _RELEASE(vr_night_vision_blend);
+    }
     void vr_lens_release()
     {
         _RELEASE(vr_lens_vs); _RELEASE(vr_lens_ps); _RELEASE(vr_lens_constants);
@@ -784,9 +801,31 @@ namespace
     // Its part of the texture in texels (x1, y1, x2, y2), when not all of it.
     float vr_reticle_rect[4] = {};
     bool vr_reticle_part = false;
+    // vr_scope_reticle's optics: source, 3D-scope size and type, image, lens
+    // colour (r, g, b), time.
+    float vr_reticle_optics[12] = {0.f, 1.f, 0.f, 0.f, 1.f, 1.f, 1.f, 0.f, 1.f, 1.f, 0.f, 0.f};
+    // A reflex sight's own reticle (vr_reflex_reticle) for the red-dot mode.
+    shared_str vr_reflex_name, vr_reflex_loaded;
+    ref_texture vr_reflex;
+    float vr_reflex_window[4] = {0.f, 0.f, 100.f, 100.f};
+    bool vr_reflex_atlas = false;
+    // The thermal pass (vr_scope_thermal) and the colour map it may use
+    // (3DSS's wpn\scope_utility\heat_map, when installed).
+    ID3D11VertexShader* vr_thermal_vs = nullptr;
+    ID3D11PixelShader* vr_thermal_ps = nullptr;
+    ID3D11Buffer* vr_thermal_constants = nullptr;
+    ref_texture vr_heat_map;
+    bool vr_heat_map_checked = false;
+    void vr_thermal_release()
+    {
+        _RELEASE(vr_thermal_vs); _RELEASE(vr_thermal_ps); _RELEASE(vr_thermal_constants);
+        vr_heat_map = nullptr; vr_heat_map_checked = false;
+    }
     void vr_scope_release()
     {
+        vr_thermal_release();
         vr_reticle = nullptr; vr_reticle_loaded = nullptr;
+        vr_reflex = nullptr; vr_reflex_loaded = nullptr;
         _RELEASE(vr_scope_srv); _RELEASE(vr_scope_rtv); _RELEASE(vr_scope_texture);
         vr_scope_width = vr_scope_height = 0;
         _RELEASE(vr_scope_depth);
@@ -922,6 +961,21 @@ void vr_mirror(void* target, bool overlay)
     }
     ID3D11Resource* source = nullptr;
     static_cast<ID3D11RenderTargetView*>(target)->GetResource(&source);
+    // The image's own proportions: an eye's image (about square on a
+    // Quest 2) was stretched to the 16:9 window, so screenshots showed round
+    // scope lenses as wide ellipses. It now covers the window at its own
+    // aspect, its top and bottom cropped.
+    float source_width = float(HW.m_ChainDesc.Width), source_height = float(HW.m_ChainDesc.Height);
+    {
+        ID3D11Texture2D* source_texture = nullptr;
+        if (source && SUCCEEDED(source->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&source_texture))))
+        {
+            D3D11_TEXTURE2D_DESC source_description{};
+            source_texture->GetDesc(&source_description);
+            source_width = float(source_description.Width); source_height = float(source_description.Height);
+            _RELEASE(source_texture);
+        }
+    }
     ID3D11ShaderResourceView* texture = nullptr;
     D3D11_RENDER_TARGET_VIEW_DESC view{};
     static_cast<ID3D11RenderTargetView*>(target)->GetDesc(&view);
@@ -936,7 +990,12 @@ void vr_mirror(void* target, bool overlay)
     HW.pContext->RSGetViewports(&viewport_count, previous_viewports);
     HW.pContext->ClearState();
     HW.pContext->OMSetRenderTargets(1, &vr_desktop_rt, nullptr);
-    D3D11_VIEWPORT viewport{0,0,float(HW.m_ChainDesc.Width),float(HW.m_ChainDesc.Height),0,1};
+    const float window_width = float(HW.m_ChainDesc.Width), window_height = float(HW.m_ChainDesc.Height);
+    const float cover = (source_width > 0.f && source_height > 0.f) ?
+        std::max(window_width / source_width, window_height / source_height) : 1.f;
+    const float shown_width = source_width * cover, shown_height = source_height * cover;
+    D3D11_VIEWPORT viewport{0.5f * (window_width - shown_width), 0.5f * (window_height - shown_height),
+        shown_width, shown_height, 0, 1};
     HW.pContext->RSSetViewports(1, &viewport);
     HW.pContext->RSSetState(nullptr);
     HW.pContext->OMSetDepthStencilState(nullptr, 0);
@@ -982,46 +1041,142 @@ bool vr_scope_target(unsigned width, unsigned height)
     }
     return vr_render_target(vr_scope_rtv, width, height);
 }
-void vr_scope_lens(const float* clip, const float* params)
+void vr_scope_lens(const float* clip, const float* params, const float* geometry)
 {
-    // Mode 0: the scope's last view on a disc at the eyepiece, drawn into
-    // the eye being rendered: a centred square of it (the view's aspect), a
-    // duplex crosshair at least a pixel wide, shaded where the eye is off
-    // the exit pupil (offset) and by brightness. Mode 1: a red dot, added
-    // over the scene. params[3]: test against the scene's depth (no writes).
+    // Mode 0: the scope's last view on its eyepiece (a disc, or a digital
+    // sight's rectangle), drawn into the eye being rendered: the middle of
+    // it in the lens' own proportions, through the scope's image processor
+    // (night vision; thermal is made in the view itself, vr_scope_thermal)
+    // and lens colour, under its own reticle (vr_scope_reticle) or else a
+    // duplex crosshair at least a pixel wide, shaded where the eye is off the
+    // exit pupil (offset) and by brightness; brightness 0 is dark glass (no
+    // view: the eye is off the scope's axis). Mode 1: a red dot or the
+    // sight's own reticle (vr_reflex_reticle), added over the scene.
+    // params[3]: test against the scene's depth (no writes).
     const bool dot = params[4] > 0.5f;
-    if (!dot && !vr_scope_srv) return;
     // Set up once: a failure is not retried (and logged) every eye of every frame.
     static bool failed = false;
     if (failed) return;
     if (!vr_lens_vs)
     {
+        // optics: reticle source (1 flat-screen, 2 3D-scope eyepiece), its
+        // 3D-scope size and type, image (1 night vision); lens: colour, time;
+        // illum: the illuminated reticle's colour, markswitch_current.
+        // A reticle's channels by its 3DSS type as 3DSS's
+        // scope_custom_reticle.h reads them: LED 1 (its shape lit in the
+        // illumination colour), LED masked 2 (r black lines, g lit), ACOG 3
+        // (r black, g lit, b text), Specter 4 (r black, g/b lit by the
+        // switch), DFP 9 (r/g lines, b lit); any other by colour and alpha.
+        // Night vision as 3DSS's apply_nvg: a green-weighted gray, brightened
+        // seven times, levels that leave it green, grain.
         static const char shader[] =
-            "cbuffer C:register(b0){float4 corner[4]; float4 params; float4 extra; float4 part;};"
+            "cbuffer C:register(b0){float4 corner[4]; float4 params; float4 extra; float4 part;"
+            " float4 optics; float4 lens; float4 illum; float4 shape; float4 geo0; float4 geo1; float4 geo2;};"
             "Texture2D image:register(t0); Texture2D reticle:register(t1); SamplerState linearSampler:register(s0);"
             "struct V {float4 p:SV_Position; float2 uv:TEXCOORD0;};"
             "V vs(uint id:SV_VertexID){V o; o.p=corner[id]; o.uv=float2(id&1,(id>>1)&1); return o;}"
+            "float4 over(float4 b,float4 a){float n=a.a+b.a*(1-a.a);"
+            " return float4(n>0?(a.rgb*a.a+b.rgb*b.a*(1-a.a))/n:float3(0,0,0),n);}"
+            "float hash(float2 p){return frac(sin(dot(p,float2(12.9898,78.233)))*43758.5453);}"
+            "float4 probe(float2 t,float level){return reticle.SampleLevel(linearSampler,part.xy+t*part.zw,level);}"
+            // A red dot's reticle through a magnifier: its texture (or its
+            // mark's cell) as the dot draws it, nothing past its edge.
+            "float4 dotmark(float2 t){float inside=(any(t<0)||any(t>1))?0:1;"
+            " return reticle.Sample(linearSampler,part.xy+saturate(t)*part.zw)*inside;}"
+            "float4 mark(float2 t){"
+            " bool mesh=optics.x>1.5;"
+            // Past a flat-screen texture's edge, its field stop (an opaque
+            // ground there) goes on; anything else is clear.
+            " float4 e=mesh?float4(0,0,0,0):probe(float2(0.5,0.005),0);"
+            " if(any(t<0)||any(t>1)) return float4(e.rgb,1)*step(0.99,e.a);"
+            " float4 m=reticle.Sample(linearSampler,part.xy+t*part.zw);"
+            // An opaque texture (no alpha), which would cover the view, is
+            // drawn by its lines alone: bright lines on a dark ground (a 3D
+            // scope's black-backed reticle) by their brightness, dark lines
+            // on a light ground as black. Probed where the ground is: for 3D
+            // scopes as 3DSS does (two points at the smallest mip); a
+            // flat-screen texture may have no mips and is opaque round its
+            // circle, so two points inside the circle, off the crosshair.
+            " float level=mesh?24:0;"
+            " float4 a=probe(mesh?float2(0.233,0.1):float2(0.5+0.3*extra.w,0.3),level);"
+            " float4 b=probe(mesh?float2(0.1,0.233):float2(0.5-0.3*extra.w,0.7),level);"
+            " if(a.a>0.99&&b.a>0.99){"
+            "  float ground=dot(a.rgb+b.rgb,1.0/6);"
+            "  float lum=dot(m.rgb,1.0/3);"
+            "  m=ground>0.5?float4(0,0,0,saturate((ground-lum)/ground)):float4(m.rgb,saturate(length(m.rgb)));}"
+            " if(!mesh) return m;"
+            " int type=(int)(optics.z+0.5);"
+            " float3 lit=dot(illum.rgb,1)>0.01?illum.rgb:float3(1,0.1,0.05);"
+            " if(type==1) return float4(lit,m.a);"
+            " if(type==2) return over(float4(0,0,0,m.r),float4(lit,m.g));"
+            " if(type==3) return over(over(float4(0,0,0,m.r),float4(lit,m.g)),float4(0.3,0.3,0.3,m.b*0.5));"
+            " if(type==4){float4 l=float4(0,0,0,0);"
+            "  if(abs(illum.w-1)<0.5) l=float4(lit,m.g); if(abs(illum.w-2)<0.5) l=float4(lit,m.b);"
+            "  return over(float4(0,0,0,m.r),l);}"
+            " if(type==9) return over(float4(0,0,0,max(m.r,m.g)),float4(lit,m.b));"
+            " return m;}"
+            "float3 nvg(float3 c,float2 uv){"
+            " float l=dot(saturate(c),float3(0.2,0.7,0.1));"
+            " l=saturate(l*7+0.15);"
+            " float n=hash(floor(uv*480)+floor(lens.w*30)*float2(7.13,3.71))-0.5;"
+            " l=saturate(l+n*lerp(0.35,0.12,l));"
+            " return pow(l.xxx,float3(3.92,1,7.467));}"
             "float4 ps(V i):SV_Target{"
             " float2 q=i.uv*2-1; float r=length(q);"
             " if(extra.y>0.5){"
+            "  if(extra.z>0.5){float2 w=abs(q-shape.xy)/max(abs(shape.zw),1e-4); w*=w;"
+            "   if(shape.z>=0) w*=w;"
+            "   if(w.x+w.y>1) discard;"
+            "   float4 m=reticle.Sample(linearSampler,part.xy+i.uv*part.zw);"
+            "   float k=m.a*params.x; return float4(m.rgb*k,k);}"
             "  float a=params.x*(exp(-r*r/0.12)+0.3*exp(-r*r/0.5))*saturate(1-r);"
             "  return float4(float3(1,0.13,0.08)*a*1.6,a);}"
-            " if(r>1) discard;"
-            " float3 c=image.Sample(linearSampler,float2(0.5+(i.uv.x-0.5)*extra.x,i.uv.y)).rgb;"
-            " if(extra.z>0.5){"
-            "  float2 t=float2(0.5+(i.uv.x-0.5)*extra.w,i.uv.y);"
-            "  float4 m=reticle.Sample(linearSampler,part.xy+saturate(t)*part.zw);"
-            "  if(any(t<0)||any(t>1)) m.a=0;"
-            "  c=lerp(c,m.rgb,m.a);}"
+            // The lens' own outline over the quad (its glass's width and
+            // height): a rectangle with rounded corners, or an ellipse.
+            " float edge=shape.z>0.5?max(max(abs(q.x),abs(q.y)),0.88+length(max(abs(q)-0.88,0))):r;"
+            " float aa=max(fwidth(edge),1e-4);"
+            " if(edge>1+aa) discard;"
+            " float rim=saturate((1-edge)/aa);"
+            // No view: dark glass.
+            " if(params.x<0.01) return float4(float3(0.014,0.016,0.02)*(1.3-0.6*edge)*rim,1);"
+            // Where this point of the picture is (c: -1..1 across the field,
+            // y up). A screen shows it on its surface, edge to edge over its
+            // longer side. An optical scope's image and reticle are at
+            // infinity: by the angle of the ray from this eye through the
+            // point, against the scope's axis, inside its round field stop,
+            // and only where that ray passes the exit pupil at the eye relief
+            // (the picture does not move or scale as the head moves; aside
+            // or out of the eye box it shades and is cut off).
+            " float2 c; float seen=1;"
+            " if(geo1.w>0.5){float l=max(max(geo1.x,geo1.y),1e-5); c=float2(q.x*geo1.x,-q.y*geo1.y)/l;}"
             " else{"
-            "  float px=max(fwidth(q.x),fwidth(q.y));"
+            "  float3 d=float3(geo1.x*q.x,-geo1.y*q.y,0)-geo0.xyz;"
+            "  float dz=max(d.z,1e-5);"
+            "  c=d.xy/dz/max(geo1.z,1e-4);"
+            "  float fr=length(c); seen=saturate((1-fr)/max(fwidth(fr),1e-4));"
+            "  float s=(-geo0.w-geo0.z)/dz; float2 p=geo0.xy+d.xy*s;"
+            "  seen*=1-smoothstep(geo2.x,geo2.y,length(p));}"
+            " float3 col=image.Sample(linearSampler,0.5+0.5*float2(c.x*extra.x,-c.y)).rgb;"
+            " int img=(int)(optics.w+0.5); int ms=(int)(illum.w+0.5);"
+            " if(img==1&&ms==0) col=nvg(col*lens.rgb,i.uv);"
+            " else if(img<2||ms>=2) col*=lens.rgb;"
+            // The reticle: a 3D scope's screen texture fills its screen; any
+            // other spans optics.y of its texture's height over the field
+            // (the texture's texels square, extra.w).
+            " if(extra.z>0.5){"
+            "  float2 t=(geo1.w>0.5&&optics.x>1.5&&optics.x<2.5)?i.uv:0.5+0.5*float2(c.x*extra.w,-c.y)*optics.y;"
+            // A red dot's reticle is light added over the image, as the dot
+            // adds it over the scene.
+            "  if(optics.x>2.5){float4 m=dotmark(t); col+=m.rgb*m.a;}"
+            "  else{float4 m=mark(t); col=lerp(col,m.rgb,m.a);}}"
+            " else{"
+            "  float px=max(fwidth(c.x),fwidth(c.y));"
             "  float w1=max(0.005,px*0.75), w2=max(0.02,px*1.5);"
-            "  float thin=(abs(q.x)<w1||abs(q.y)<w1)?1:0;"
-            "  float thick=((abs(q.x)<w2&&abs(q.y)>0.55)||(abs(q.y)<w2&&abs(q.x)>0.55))?1:0;"
-            "  c*=1-max(thin,thick);}"
-            " float pupil=saturate((1.2-length(q+params.yz))/0.25);"
-            " c*=params.x*pupil*saturate((1-r)/0.08);"
-            " return float4(c,1);}";
+            "  float thin=(abs(c.x)<w1||abs(c.y)<w1)?1:0;"
+            "  float thick=((abs(c.x)<w2&&abs(c.y)>0.55)||(abs(c.y)<w2&&abs(c.x)>0.55))?1:0;"
+            "  col*=1-max(thin,thick);}"
+            " col*=params.x*seen*rim;"
+            " return float4(col,1);}";
         ID3DBlob* vs = nullptr; ID3DBlob* ps = nullptr;
         HRESULT result = D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "vs", "vs_4_0", 0, 0, &vs, nullptr);
         if (SUCCEEDED(result)) result = D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "ps", "ps_4_0", 0, 0, &ps, nullptr);
@@ -1029,7 +1184,7 @@ void vr_scope_lens(const float* clip, const float* params)
         if (SUCCEEDED(result)) result = HW.pDevice->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &vr_lens_ps);
         _RELEASE(vs); _RELEASE(ps);
         D3D11_BUFFER_DESC buffer{};
-        buffer.ByteWidth = sizeof(float) * 28; buffer.Usage = D3D11_USAGE_DEFAULT;
+        buffer.ByteWidth = sizeof(float) * 56; buffer.Usage = D3D11_USAGE_DEFAULT;
         buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         if (SUCCEEDED(result)) result = HW.pDevice->CreateBuffer(&buffer, nullptr, &vr_lens_constants);
         D3D11_RASTERIZER_DESC raster{};
@@ -1058,18 +1213,51 @@ void vr_scope_lens(const float* clip, const float* params)
             return;
         }
     }
-    float constants[28];
+    float constants[56];
     for (int i = 0; i < 16; ++i) constants[i] = clip[i];
+    // The lens' geometry for this eye (vr_scope_lens); none: a screen.
+    static const float screen[12] = {0.f, 0.f, -0.07f, 0.07f, 1.f, 1.f, 1.f, 1.f, 0.006f, 0.014f, 0.f, 0.f};
+    for (int i = 0; i < 12; ++i) constants[44 + i] = geometry ? geometry[i] : screen[i];
     for (int i = 0; i < 4; ++i) constants[16 + i] = params[i];
     constants[20] = vr_scope_width ? float(vr_scope_height) / float(vr_scope_width) : 1.f;
     constants[21] = dot ? 1.f : 0.f;
-    // The scope's own reticle: its flat-screen texture fills the screen with
-    // the scope circle as tall as the image, so the lens shows a centred
-    // square of it, over the view by its alpha. Only its own part of the
-    // texture: UI textures are often parts of a larger sheet.
+    // The scope's optics (vr_scope_reticle) and 3DSS's illumination switch.
+    for (int i = 0; i < 8; ++i) constants[28 + i] = vr_reticle_optics[i];
+    constants[36] = ps_markswitch_color.x; constants[37] = ps_markswitch_color.y;
+    constants[38] = ps_markswitch_color.z; constants[39] = float(ps_markswitch_current);
+    // The lens' shape: width and height as parts of the larger, rectangle;
+    // for a reflex reticle, its glass in the quad.
+    for (int i = 0; i < 3; ++i) constants[40 + i] = vr_reticle_optics[8 + i];
+    constants[43] = 0.f;
+    if (dot) for (int i = 0; i < 4; ++i) constants[40 + i] = vr_reflex_window[i];
+    // The scope's own reticle: its texture spans the sight's flat-screen
+    // zoomed field, of which the lens shows its part (vr::ReticleCrop),
+    // centred. Over the view by its alpha. Only its own part of the texture:
+    // UI textures are often parts of a larger sheet.
     ID3D11ShaderResourceView* reticle = nullptr;
     constants[22] = constants[23] = 0.f;
     constants[24] = constants[25] = 0.f; constants[26] = constants[27] = 1.f;
+    // A reflex sight's own reticle fills the dot's quad.
+    if (dot && vr_reflex_name.size())
+    {
+        if (vr_reflex_loaded != vr_reflex_name)
+        {
+            vr_reflex_loaded = vr_reflex_name;
+            vr_reflex.create(vr_reflex_name.c_str());
+        }
+        reticle = vr_reflex._get() ? vr_reflex->get_SRView() : nullptr;
+        constants[22] = reticle ? 1.f : 0.f;
+        // 3DSS mark_adjust: the mark switch's cell of an atlas of marks.
+        if (vr_reflex_atlas && ps_markswitch_count > 1)
+        {
+            int sides = 1;
+            while (sides * sides < ps_markswitch_count) ++sides;
+            const int current = ps_markswitch_current < 0 ? 0 : ps_markswitch_current % ps_markswitch_count;
+            constants[24] = float(current % sides) / float(sides);
+            constants[25] = float(current / sides) / float(sides);
+            constants[26] = constants[27] = 1.f / float(sides);
+        }
+    }
     if (!dot && vr_reticle_name.size())
     {
         if (vr_reticle_loaded != vr_reticle_name)
@@ -1088,6 +1276,17 @@ void vr_scope_lens(const float* clip, const float* params)
             constants[23] = (part[3] - part[1]) / (part[2] - part[0]);
             constants[24] = part[0] / w; constants[25] = part[1] / h;
             constants[26] = (part[2] - part[0]) / w; constants[27] = (part[3] - part[1]) / h;
+            // A red dot's atlas of marks through a magnifier: the mark
+            // switch's cell, as the dot itself shows (3DSS mark_adjust).
+            if (vr_reticle_optics[11] > 0.5f && ps_markswitch_count > 1)
+            {
+                int sides = 1;
+                while (sides * sides < ps_markswitch_count) ++sides;
+                const int current = ps_markswitch_current < 0 ? 0 : ps_markswitch_current % ps_markswitch_count;
+                constants[24] = float(current % sides) / float(sides);
+                constants[25] = float(current / sides) / float(sides);
+                constants[26] = constants[27] = 1.f / float(sides);
+            }
         }
     }
     HW.pContext->UpdateSubresource(vr_lens_constants, 0, nullptr, constants, 0, 0);
@@ -1119,11 +1318,161 @@ void vr_scope_lens(const float* clip, const float* params)
     RCache.set_xform_view(Device.mView); RCache.set_xform_project(Device.mProject);
     HW.pContext->RSSetViewports(viewport_count, previous_viewports);
 }
-void vr_scope_reticle(const char* texture, const float* rect)
+void vr_scope_reticle(const char* texture, const float* rect, const float* optics)
 {
     vr_reticle_name = texture && texture[0] ? texture : nullptr;
     vr_reticle_part = rect != nullptr;
     for (int i = 0; i < 4; ++i) vr_reticle_rect[i] = rect ? rect[i] : 0.f;
+    static const float plain[12] = {0.f, 1.f, 0.f, 0.f, 1.f, 1.f, 1.f, 0.f, 1.f, 1.f, 0.f, 0.f};
+    for (int i = 0; i < 12; ++i) vr_reticle_optics[i] = optics ? optics[i] : plain[i];
+    // A flat-screen reticle without a source given (an older caller).
+    if (vr_reticle_name.size() && vr_reticle_optics[0] < 0.5f) vr_reticle_optics[0] = 1.f;
+    if (vr_reticle_optics[1] <= 0.f) vr_reticle_optics[1] = 1.f;
+    for (int i = 8; i < 10; ++i)
+        if (vr_reticle_optics[i] <= 0.f || vr_reticle_optics[i] > 1.f) vr_reticle_optics[i] = 1.f;
+}
+void vr_reflex_reticle(const char* texture, const float* window, bool atlas)
+{
+    vr_reflex_atlas = atlas;
+    // The glass it is seen through (a rounded rectangle); none: everywhere.
+    static const float open[4] = {0.f, 0.f, 100.f, 100.f};
+    for (int i = 0; i < 4; ++i) vr_reflex_window[i] = window ? window[i] : open[i];
+    // Only an existing file: a missing one loads as the opaque
+    // missing-texture image, which would be added over the scene.
+    static shared_str checked;
+    static bool exists = false;
+    const shared_str name = texture && texture[0] ? texture : nullptr;
+    if (name != checked)
+    {
+        checked = name;
+        string_path file;
+        exists = name.size() && FS.exist(file, "$game_textures$", name.c_str(), ".dds");
+        if (name.size() && !exists) Msg("! [VR] reflex sight reticle %s: no such texture; the plain dot is drawn", name.c_str());
+    }
+    vr_reflex_name = exists ? name : shared_str();
+}
+bool vr_scope_thermal(int image)
+{
+    // The scope's view just rendered: its heat (rt_Heat, the hotness each
+    // object writes in the G-buffer pass) and depth (rt_Position) still hold
+    // it. Turned into a thermal image in the scope's target, as 3DSS's
+    // infrared() does: the sky cold (0.1), surfaces 0.24-0.36 by how much
+    // they face the eye, hot ones up to 0.8; white-hot, black-hot when
+    // markswitch_current is 1, or through a colour map (image 3). Facing comes
+    // from the depth's slope, so it does not depend on how a shader mod packs
+    // the G-buffer's normals.
+    if (!vr_scope_rtv || ps_markswitch_current >= 2) return false;
+    CRenderTarget* target = RImplementation.Target;
+    CRT* heat = target ? target->rt_Heat._get() : nullptr;
+    CRT* position = target ? target->rt_Position._get() : nullptr;
+    ID3D11ShaderResourceView* views[3] = {
+        heat && heat->pTexture._get() ? heat->pTexture->get_SRView() : nullptr,
+        position && position->pTexture._get() ? position->pTexture->get_SRView() : nullptr, nullptr};
+    static bool failed = false, warned = false;
+    if (failed || !views[0] || !views[1]) return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC desc;
+    views[0]->GetDesc(&desc);
+    if (desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D)
+    {
+        if (!warned) Msg("! [VR] thermal scope: the heat buffer is multisampled; the scope shows a normal image");
+        warned = true;
+        return false;
+    }
+    if (!vr_thermal_vs)
+    {
+        static const char shader[] =
+            "cbuffer C:register(b0){float4 view; float4 mode;};"
+            "Texture2D heat:register(t0); Texture2D position:register(t1); Texture2D map:register(t2);"
+            "SamplerState linearSampler:register(s0);"
+            "struct V {float4 p:SV_Position;};"
+            "V vs(uint id:SV_VertexID){V o; float2 uv=float2((id<<1)&2,id&2); o.p=float4(uv*float2(2,-2)+float2(-1,1),0,1); return o;}"
+            "float3 at(int2 p){float z=position.Load(int3(p,0)).z; float2 uv=(p+0.5)/view.zw;"
+            " return float3((uv*2-1)*float2(view.x,-view.y)*z,z);}"
+            "float3 ironbow(float v){return saturate(float3(1.5*v+0.1,2.2*v-0.9,v<0.5?0.9*sin(v*6.2832):3*v-2.4));}"
+            "float4 ps(V i):SV_Target{"
+            " int2 p=int2(i.p.xy);"
+            " float3 P=at(p); float v=0.1;"
+            " if(P.z>0.001){"
+            "  float3 dx=at(p+int2(2,0))-at(p-int2(2,0)), dy=at(p+int2(0,2))-at(p-int2(0,2));"
+            "  float3 n=cross(dx,dy);"
+            "  float facing=dot(n,n)>1e-12?abs(dot(normalize(n),normalize(P))):1;"
+            "  float3 h=heat.Load(int3(p,0)).rgb; float hot=saturate(max(h.r,max(h.g,h.b)));"
+            "  float cold=lerp(0.24,0.36,facing);"
+            "  float warm=lerp(0.36,0.8,smoothstep(0,1,facing));"
+            "  v=lerp(cold,warm,hot);}"
+            " if(mode.y>0.5) v=1-v;"
+            " float3 c=v.xxx;"
+            " if(mode.x>2.5) c=mode.z>0.5?map.SampleLevel(linearSampler,float2(v,0.5),0).rgb:ironbow(v);"
+            " return float4(c,1);}";
+        ID3DBlob* vs = nullptr; ID3DBlob* ps = nullptr; ID3DBlob* errors = nullptr;
+        HRESULT result = D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "vs", "vs_4_0", 0, 0, &vs, &errors);
+        if (SUCCEEDED(result)) result = D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "ps", "ps_4_0", 0, 0, &ps, &errors);
+        if (FAILED(result) && errors) Msg("! [VR] thermal scope shader: %s", (const char*)errors->GetBufferPointer());
+        _RELEASE(errors);
+        if (SUCCEEDED(result)) result = HW.pDevice->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vr_thermal_vs);
+        if (SUCCEEDED(result)) result = HW.pDevice->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &vr_thermal_ps);
+        _RELEASE(vs); _RELEASE(ps);
+        D3D11_BUFFER_DESC buffer{};
+        buffer.ByteWidth = sizeof(float) * 8; buffer.Usage = D3D11_USAGE_DEFAULT;
+        buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        if (SUCCEEDED(result)) result = HW.pDevice->CreateBuffer(&buffer, nullptr, &vr_thermal_constants);
+        if (FAILED(result))
+        {
+            Msg("! [VR] thermal scope initialization failed: %08x", result);
+            vr_thermal_release();
+            failed = true;
+            return false;
+        }
+    }
+    // The colour map 3DSS uses, when installed; otherwise an iron-bow ramp.
+    if (!vr_heat_map_checked)
+    {
+        vr_heat_map_checked = true;
+        string_path file;
+        if (FS.exist(file, "$game_textures$", "wpn\\scope_utility\\heat_map", ".dds"))
+            vr_heat_map.create("wpn\\scope_utility\\heat_map");
+        Msg("* [VR] thermal scope colours: %s", vr_heat_map._get() ? "wpn\\scope_utility\\heat_map" : "built-in iron-bow");
+    }
+    views[2] = image == 3 && vr_heat_map._get() ? vr_heat_map->get_SRView() : nullptr;
+    // The scope's projection is still the device's (vr_stereo restores the
+    // eye's camera after this).
+    const float constants[8] = {
+        Device.mProject._11 != 0.f ? 1.f / Device.mProject._11 : 1.f,
+        Device.mProject._22 != 0.f ? 1.f / Device.mProject._22 : 1.f,
+        float(vr_scope_width), float(vr_scope_height),
+        float(image), ps_markswitch_current == 1 ? 1.f : 0.f, views[2] ? 1.f : 0.f, 0.f};
+    HW.pContext->UpdateSubresource(vr_thermal_constants, 0, nullptr, constants, 0, 0);
+    if (!vr_lens_sampler)
+    {
+        D3D11_SAMPLER_DESC sampler{};
+        sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampler.MaxLOD = D3D11_FLOAT32_MAX;
+        HW.pDevice->CreateSamplerState(&sampler, &vr_lens_sampler);
+    }
+    UINT viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    D3D11_VIEWPORT previous_viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    HW.pContext->RSGetViewports(&viewport_count, previous_viewports);
+    HW.pContext->ClearState();
+    HW.pContext->OMSetRenderTargets(1, &vr_scope_rtv, nullptr);
+    D3D11_VIEWPORT viewport{0, 0, float(vr_scope_width), float(vr_scope_height), 0, 1};
+    HW.pContext->RSSetViewports(1, &viewport);
+    HW.pContext->IASetInputLayout(nullptr);
+    HW.pContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    HW.pContext->VSSetShader(vr_thermal_vs, nullptr, 0);
+    HW.pContext->PSSetShader(vr_thermal_ps, nullptr, 0);
+    HW.pContext->PSSetConstantBuffers(0, 1, &vr_thermal_constants);
+    HW.pContext->PSSetSamplers(0, 1, &vr_lens_sampler);
+    HW.pContext->PSSetShaderResources(0, 3, views);
+    HW.pContext->Draw(3, 0);
+    ID3D11ShaderResourceView* empty[3] = {nullptr, nullptr, nullptr};
+    HW.pContext->PSSetShaderResources(0, 3, empty);
+    HW.pContext->ClearState();
+    RCache.ResetExternalState();
+    RCache.set_RT(HW.pBaseRT); RCache.set_ZB(HW.pBaseZB);
+    RCache.set_xform_view(Device.mView); RCache.set_xform_project(Device.mProject);
+    HW.pContext->RSSetViewports(viewport_count, previous_viewports);
+    return true;
 }
 void vr_comfort_vignette(const float* params)
 {
@@ -1192,6 +1541,114 @@ void vr_comfort_vignette(const float* params)
     RCache.set_xform_view(Device.mView); RCache.set_xform_project(Device.mProject);
     HW.pContext->RSSetViewports(viewport_count, previous_viewports);
 }
+void vr_night_vision_tubes(ID3D11RenderTargetView* target, ID3D11ShaderResourceView* image,
+    ID3D11ShaderResourceView* blur, const vr::NightVisionParams& params)
+{
+    // Beef's night vision has just processed the whole eye into target
+    // (rendertarget_phase_nightvision); image still holds the eye unprocessed.
+    // The tubes are cut from it by angle (vr::NightVisionTubes): inside, the
+    // processed image darkened at the rim as Beef's vignette; beyond, what
+    // Beef shows there (blurred, black or plain). One blend:
+    // target = beyond + target * inside.
+    static bool failed = false;
+    if (failed || !target || !image) return;
+    if (!vr_night_vision_vs)
+    {
+        static const char shader[] =
+            "cbuffer C:register(b0){float4 projection; float4 tubes; float4 params;};"
+            "Texture2D image:register(t0); Texture2D blur:register(t1); SamplerState linearSampler:register(s0);"
+            "struct V {float4 p:SV_Position; float2 ndc:TEXCOORD0;};"
+            "V vs(uint id:SV_VertexID){V o; float2 uv=float2((id<<1)&2,id&2);"
+            " o.ndc=uv*float2(2,-2)+float2(-1,1); o.p=float4(o.ndc,0,1); return o;}"
+            "float cube(float x){return x*x*x;}"
+            "float4 ps(V i):SV_Target{"
+            " float2 t=float2((i.ndc.x-projection.z)/projection.x,(i.ndc.y-projection.w)/projection.y);"
+            " float r=params.y, v=max(params.z,1e-4);"
+            " float d0=length(t-tubes.xy), d1=length(t-tubes.zw);"
+            " float w0=max(fwidth(d0),1e-6), w1=max(fwidth(d1),1e-6);"
+            " float m0=params.x>0.5?saturate((r-d0)/w0+0.5):0;"
+            " float m1=params.x>1.5?saturate((r-d1)/w1+0.5):0;"
+            " float g0=m0*cube(smoothstep(r,r-v,d0)), g1=m1*cube(smoothstep(r,r-v,d1));"
+            " float inside=1-(1-m0)*(1-m1), glow=1-(1-g0)*(1-g1);"
+            " float2 uv=i.ndc*float2(0.5,-0.5)+0.5;"
+            " float3 beyond=params.w<0.5?blur.SampleLevel(linearSampler,uv,0).rgb:"
+            "  params.w<1.5?float3(0,0,0):image.SampleLevel(linearSampler,uv,0).rgb;"
+            " return float4(saturate(beyond)*(1-inside),glow);}";
+        ID3DBlob* vs = nullptr; ID3DBlob* ps = nullptr; ID3DBlob* errors = nullptr;
+        HRESULT result = D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "vs", "vs_4_0", 0, 0, &vs, &errors);
+        if (SUCCEEDED(result)) result = D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "ps", "ps_4_0", 0, 0, &ps, &errors);
+        if (FAILED(result) && errors) Msg("! [VR] night-vision tubes shader: %s", (const char*)errors->GetBufferPointer());
+        _RELEASE(errors);
+        if (SUCCEEDED(result)) result = HW.pDevice->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vr_night_vision_vs);
+        if (SUCCEEDED(result)) result = HW.pDevice->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &vr_night_vision_ps);
+        _RELEASE(vs); _RELEASE(ps);
+        D3D11_BUFFER_DESC buffer{};
+        buffer.ByteWidth = sizeof(float) * 12; buffer.Usage = D3D11_USAGE_DEFAULT;
+        buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        if (SUCCEEDED(result)) result = HW.pDevice->CreateBuffer(&buffer, nullptr, &vr_night_vision_constants);
+        D3D11_BLEND_DESC blend{};
+        auto& tubes = blend.RenderTarget[0]; tubes.BlendEnable = TRUE;
+        tubes.SrcBlend = D3D11_BLEND_ONE; tubes.DestBlend = D3D11_BLEND_SRC_ALPHA; tubes.BlendOp = D3D11_BLEND_OP_ADD;
+        tubes.SrcBlendAlpha = D3D11_BLEND_ZERO; tubes.DestBlendAlpha = D3D11_BLEND_ONE; tubes.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        tubes.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        if (SUCCEEDED(result)) result = HW.pDevice->CreateBlendState(&blend, &vr_night_vision_blend);
+        if (FAILED(result))
+        {
+            Msg("! [VR] night-vision tubes initialization failed: %08x; the goggles fill the eye", result);
+            vr_night_vision_release();
+            failed = true;
+            return;
+        }
+    }
+    if (!vr_lens_sampler)
+    {
+        D3D11_SAMPLER_DESC sampler{};
+        sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampler.MaxLOD = D3D11_FLOAT32_MAX;
+        HW.pDevice->CreateSamplerState(&sampler, &vr_lens_sampler);
+    }
+    ID3D11Resource* resource = nullptr;
+    target->GetResource(&resource);
+    D3D11_TEXTURE2D_DESC size{};
+    if (resource) static_cast<ID3D11Texture2D*>(resource)->GetDesc(&size);
+    _RELEASE(resource);
+    if (!size.Width || !size.Height) return;
+    // The eye's projection (asymmetric): a tube lies on the eye's own axis.
+    const Fmatrix& P = Device.mProject;
+    if (P._11 == 0.f || P._22 == 0.f) return;
+    const vr::NightVisionEye eye = vr::NightVisionTubes(params, g_vr_eye_index, (1.f - P._32) / P._22);
+    // Blurred beyond with no blur target: the plain image.
+    const int beyond = params.outside == 0 && !blur ? 2 : params.outside;
+    const float constants[12] = {P._11, P._22, P._31, P._32,
+        eye.tube[0].x, eye.tube[0].y, eye.tube[1].x, eye.tube[1].y,
+        float(eye.count), eye.radius, eye.vignette, float(beyond)};
+    HW.pContext->UpdateSubresource(vr_night_vision_constants, 0, nullptr, constants, 0, 0);
+    ID3D11ShaderResourceView* views[2] = {image, blur ? blur : image};
+    UINT viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    D3D11_VIEWPORT previous_viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    HW.pContext->RSGetViewports(&viewport_count, previous_viewports);
+    HW.pContext->ClearState();
+    HW.pContext->OMSetRenderTargets(1, &target, nullptr);
+    D3D11_VIEWPORT viewport{0, 0, float(size.Width), float(size.Height), 0, 1};
+    HW.pContext->RSSetViewports(1, &viewport);
+    HW.pContext->OMSetBlendState(vr_night_vision_blend, nullptr, 0xffffffff);
+    HW.pContext->IASetInputLayout(nullptr);
+    HW.pContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    HW.pContext->VSSetShader(vr_night_vision_vs, nullptr, 0);
+    HW.pContext->PSSetShader(vr_night_vision_ps, nullptr, 0);
+    HW.pContext->PSSetConstantBuffers(0, 1, &vr_night_vision_constants);
+    HW.pContext->PSSetSamplers(0, 1, &vr_lens_sampler);
+    HW.pContext->PSSetShaderResources(0, 2, views);
+    HW.pContext->Draw(3, 0);
+    ID3D11ShaderResourceView* empty[2] = {nullptr, nullptr};
+    HW.pContext->PSSetShaderResources(0, 2, empty);
+    HW.pContext->ClearState();
+    RCache.ResetExternalState();
+    RCache.set_RT(target); RCache.set_ZB(nullptr);
+    RCache.set_xform_view(Device.mView); RCache.set_xform_project(Device.mProject);
+    HW.pContext->RSSetViewports(viewport_count, previous_viewports);
+}
 void vr_copy_eye_depth(void* texture)
 {
     if (!texture || !vr_depth) return;
@@ -1208,6 +1665,7 @@ void vr_renderer_release()
     vr_ui_blend_release();
     vr_scope_release();
     vr_vignette_release();
+    vr_night_vision_release();
     _RELEASE(vr_depth); _RELEASE(vr_blit_vs); _RELEASE(vr_blit_ps);
     _RELEASE(vr_blit_sampler); _RELEASE(vr_blit_blend);
     vr_renderer_mode(false);
@@ -1225,8 +1683,10 @@ bool vr_render_target(void*, unsigned, unsigned) { return false; }
 bool vr_scope_target(unsigned, unsigned) { return false; }
 bool vr_scope_resize_begin(unsigned) { return false; }
 void vr_scope_resize_end() {}
-void vr_scope_lens(const float*, const float*) {}
-void vr_scope_reticle(const char*, const float*) {}
+void vr_scope_lens(const float*, const float*, const float*) {}
+void vr_scope_reticle(const char*, const float*, const float*) {}
+void vr_reflex_reticle(const char*, const float*, bool) {}
+bool vr_scope_thermal(int) { return false; }
 void vr_comfort_vignette(const float*) {}
 void vr_copy_eye_depth(void*) {}
 void vr_mirror(void*, bool) {}

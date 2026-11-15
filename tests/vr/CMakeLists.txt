@@ -1,6 +1,16 @@
 cmake_minimum_required(VERSION 3.20)
 project(xray_vr_tests LANGUAGES CXX)
 enable_testing()
+add_executable(vr_debug_lines_tests debug_lines_tests.cpp)
+target_compile_features(vr_debug_lines_tests PRIVATE cxx_std_17)
+add_test(NAME vr_debug_lines COMMAND vr_debug_lines_tests)
+add_executable(vr_hand_anatomy_tests hand_anatomy_tests.cpp)
+target_compile_features(vr_hand_anatomy_tests PRIVATE cxx_std_17)
+add_test(NAME vr_hand_anatomy COMMAND vr_hand_anatomy_tests)
+
+add_executable(vr_hand_grip_tests hand_grip_tests.cpp)
+target_compile_features(vr_hand_grip_tests PRIVATE cxx_std_17)
+add_test(NAME vr_hand_grip COMMAND vr_hand_grip_tests)
 add_executable(vr_tests tests.cpp
     ../../src/xrEngine/Vr/vr_tracking.cpp
     ../../src/xrEngine/Vr/vr_swapchain.cpp
@@ -72,6 +82,13 @@ add_test(NAME vr_body_tracking COMMAND vr_body_tracking_tests)
 add_executable(vr_mechanics_kind_tests mechanics_tests.cpp)
 target_compile_features(vr_mechanics_kind_tests PRIVATE cxx_std_17)
 add_test(NAME vr_weapon_mechanics COMMAND vr_mechanics_kind_tests)
+
+add_executable(vr_scope_optics_tests scope_optics_tests.cpp)
+target_compile_features(vr_scope_optics_tests PRIVATE cxx_std_17)
+add_test(NAME vr_scope_optics COMMAND vr_scope_optics_tests)
+add_executable(vr_night_vision_tests night_vision_tests.cpp)
+target_compile_features(vr_night_vision_tests PRIVATE cxx_std_17)
+add_test(NAME vr_night_vision COMMAND vr_night_vision_tests)
 
 add_executable(vr_performance_tests performance_tests.cpp
     ../../src/xrEngine/Vr/vr_performance.cpp)

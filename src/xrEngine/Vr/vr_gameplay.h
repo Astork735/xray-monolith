@@ -1,9 +1,14 @@
 #pragma once
+#include "vr_scope_optics.h"
 
+struct SPPInfo;
 // Engine/game bridge: no OpenXR or renderer dependency in desktop game builds.
 namespace vr
 {
 ENGINE_API bool GameplayActive();
+// Update-safe diagnostics. GPU drawing happens later, in each eye's world
+// overlay pass with a valid shader/input layout. Main-thread callers only.
+ENGINE_API void QueueDebugLine(const Fvector& a,const Fvector& b,u32 color);
 // The head's forward in the body's yaw-only frame, NOT world space: for
 // steering in the actor's own movement basis. World code uses HeadTransform.
 ENGINE_API bool HeadDirectionInBody(Fvector& direction);
@@ -102,18 +107,28 @@ ENGINE_API bool BodyVisible();
 // in lens units, shades that side).
 // lens: the lens' apparent angle (degrees) from the eye, which sets the
 // size the view is rendered at (vr_scope_quality); 0 renders it at eye size.
-// reticle: the scope's own reticle texture (its flat-screen scope texture),
-// drawn over the view on the lens; none draws a plain duplex crosshair.
-// reticle_rect: the part of that texture it is (texels x1, y1, x2, y2, as
-// the UI texture list gives it); null for the whole texture.
-ENGINE_API void SetScopeView(const Fmatrix& camera, float fov, float lens = 0.f, LPCSTR reticle = nullptr,
-    const float* reticle_rect = nullptr);
+// optics: the scope's own reticle and image (vr_scope_optics.h); null or no
+// reticle draws a plain duplex crosshair over a normal image.
+// post: the scope's own post-process (a flat-screen scope_nightvision
+// effector's colour, gray and noise), applied to the scope's view only;
+// eyes_post: the camera's own, put back after it.
+ENGINE_API void SetScopeView(const Fmatrix& camera, float fov, float lens = 0.f, const ScopeOptics* optics = nullptr,
+    const SPPInfo* post = nullptr, const SPPInfo* eyes_post = nullptr);
+// Without a current view (the head not behind the eyepiece and along it)
+// the lens is drawn as dark glass, as a real scope looks from off its axis;
+// false then. rect: a rectangular lens (a digital sight's screen).
 ENGINE_API bool DrawScopeLens(const Fvector& centre, const Fvector& right, const Fvector& up,
-    float brightness, float offset_x, float offset_y);
+    float brightness, float offset_x, float offset_y, bool rect = false);
 // A red-dot sight's dot on a quad (centre, half-extent axes); depth: hidden
 // behind nearer scene depth (the sight's frame), else drawn over the scene.
+// texture: the sight's own reticle (a holographic sight's ring and dot),
+// filling the quad; null draws a plain dot. window: where the sight's glass
+// is in the quad (centre x, y and half width, height, in the quad's -1..1
+// coordinates, y down): the texture is seen only through it.
+// atlas: the texture holds several marks, the mark switch's one is shown
+// (3DSS mark_adjust).
 ENGINE_API void DrawReflexDot(const Fvector& centre, const Fvector& right, const Fvector& up, float alpha,
-    bool depth);
+    bool depth, LPCSTR texture = nullptr, const float* window = nullptr, bool atlas = false);
 // vr_scope_zoom: magnified scopes show the game's zoom times this.
 ENGINE_API float ScopeZoomScale();
 // vr_scope_size: the scope's lens image is drawn this much larger than the

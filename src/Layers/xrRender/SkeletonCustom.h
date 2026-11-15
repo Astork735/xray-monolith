@@ -179,6 +179,7 @@ public:
 	bool PickBone(const Fmatrix& parent_xform, IKinematics::pick_result& r, float dist, const Fvector& start,
 	              const Fvector& dir, u16 bone_id);
 	virtual void EnumBoneVertices(SEnumVerticesCallback& C, u16 bone_id);
+	virtual void EnumChildVertices(SEnumVerticesCallback& C, u16 child);
 public:
 	CKinematics();
 	virtual ~CKinematics();

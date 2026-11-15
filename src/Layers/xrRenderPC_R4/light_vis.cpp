@@ -1,6 +1,7 @@
 #include "StdAfx.h"
 #include "../xrRender/light.h"
 #include "../../xrEngine/cl_intersect.h"
+#include "../../xrEngine/Vr/vr_performance.h"
 
 const u32 delay_small_min = 1;
 const u32 delay_small_max = 3;
@@ -11,6 +12,7 @@ const u32 cullfragments = 4;
 void light::vis_prepare()
 {
 	if (int(indirect_photons) != ps_r2_GI_photons) gi_generate();
+	if (g_vr_rendering_eye && vr::PerfCullActive()) vr_dry_test();
 
 	//	. test is sheduled for future	= keep old result
 	//	. test time comes :)
@@ -62,6 +64,38 @@ void light::vis_prepare()
 		RCache.set_Stencil(TRUE, D3DCMP_LESSEQUAL, 0x01, 0xff, 0x00);
 	RImplementation.Target->draw_volume(this);
 	RImplementation.occq_end(vis.query_id);
+}
+
+bool light::vr_testable()
+{
+	float safe_area = VIEWPORT_NEAR;
+	{
+		float a0 = deg2rad(Device.fFOV * Device.fASPECT / 2.f);
+		float a1 = deg2rad(Device.fFOV / 2.f);
+		float x0 = VIEWPORT_NEAR / _cos(a0);
+		float x1 = VIEWPORT_NEAR / _cos(a1);
+		float c = _sqrt(x0 * x0 + x1 * x1);
+		safe_area = _max(_max(VIEWPORT_NEAR, _max(x0, x1)), c);
+	}
+	// The desktop calls a light visible without a test when the camera is in it.
+	return Device.vCameraPosition.distance_to(spatial.sphere.P) > spatial.sphere.R * 1.01f + safe_area;
+}
+
+// VR culling capture: the desktop's occlusion test of this light (the eyes
+// skip it), every eye and frame, counted by the capture and never acted on.
+void light::vr_dry_test()
+{
+	if (!vr_testable()) return;
+	const int query = vr::PerfLightQueryBegin(flags.bShadow);
+	if (query < 0) return;
+	xform_calc();
+	RCache.set_xform_world(m_xform);
+	if ((flags.type == IRender_Light::SPOT) && flags.bShadow && flags.bVolumetric)
+		RCache.set_Stencil(FALSE);
+	else
+		RCache.set_Stencil(TRUE, D3DCMP_LESSEQUAL, 0x01, 0xff, 0x00);
+	RImplementation.Target->draw_volume(this);
+	vr::PerfLightQueryEnd(query);
 }
 
 void light::vis_update()
