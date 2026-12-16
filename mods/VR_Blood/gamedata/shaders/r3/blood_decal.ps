@@ -3,7 +3,23 @@
 
 // The physical page cache of the blood virtual texture.
 Texture2DArray s_blood_pages;
-uniform float4 blood_params;	// page size, dry time, tile size
+// Clamped (wrapping, a page's mips would take stains from its far edge) and
+// trilinear, read at a level chosen here (CBlender_blood_decal).
+sampler smp_blood;
+uniform float4 blood_params;	// page size, dry time, tile size, grass reach over floor stains (m)
+
+// Grass and foliage in the G-buffer's material channel. Screen Space Shaders
+// tag them (deffer_grass.ps, MAT_FLORA 0.15); a shader set whose grass is not
+// tagged never matches, and its grass stays clean.
+#ifdef MAT_FLORA
+#define BLOOD_FLORA MAT_FLORA
+#else
+#define BLOOD_FLORA 0.15
+#endif
+// The value the G-buffer holds for it: 5 bits, truncated (gbuf_pack_hemi_mtl),
+// 0.129 for 0.15. Its neighbours are 0.043 away (models of the default
+// material store 0.086): match that value alone.
+static const float blood_flora_stored = floor(BLOOD_FLORA / 1.333333333 * 31.0) / 31.0 * 1.333333333;
 
 struct p_blood_decal
 {
@@ -11,6 +27,35 @@ struct p_blood_decal
 	nointerpolation float4 page : TEXCOORD0;
 	nointerpolation float4 extent : TEXCOORD1;
 };
+
+float2 blood_tap(float2 uv, float slice)
+{
+	return s_blood_pages.SampleLevel(smp_blood, float3(uv, slice), 0.0).rg;
+}
+
+// The page's fluid (R amount, G wet amount) at uv for a pixel `lod` mip
+// levels coarser than a texel. Close up (most of what VR shows at one's
+// feet) a cubic B-spline of the page: thresholded into a stain's edge,
+// bilinear filtering's contours are diamonds and squares.
+float2 blood_fluid(float2 uv, float slice, float lod, float size)
+{
+	float2 t = uv * size - 0.5;
+	float2 i = floor(t);
+	float2 f = t - i;
+	float2 f2 = f * f, f3 = f2 * f;
+	float2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+	float2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+	float2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+	float2 w3 = f3 / 6.0;
+	float2 g0 = w0 + w1, g1 = w2 + w3;
+	// One bilinear tap per pair of texels, placed to weight them.
+	float2 p0 = (i - 0.5 + w1 / g0) / size;
+	float2 p1 = (i + 1.5 + w3 / g1) / size;
+	float2 c = g0.y * (g0.x * blood_tap(p0, slice) + g1.x * blood_tap(float2(p1.x, p0.y), slice))
+		+ g1.y * (g0.x * blood_tap(float2(p0.x, p1.y), slice) + g1.x * blood_tap(p1, slice));
+	// Towards the first mip, so nothing jumps where the level reaches one.
+	return lod > 0.0 ? lerp(c, s_blood_pages.SampleLevel(smp_blood, float3(uv, slice), 1.0).rg, lod) : c;
+}
 
 // Drawn into the albedo target (gloss in alpha) after the G-buffer: the
 // scene position comes from the position target, so the stain lies exactly
@@ -29,29 +74,54 @@ float4 main(p_blood_decal I) : SV_Target
 	int t1, t2;
 	blood_tangent_axes(main_axis, t1, t2);
 	float tile = I.extent.w;
+	float size = blood_params.x;
 
 	// Only the surface inside this page's box: its tile, slab and the
-	// stained height range (the box's front faces are not drawn).
+	// stained height range (the box's front faces are not drawn). Over a
+	// floor stain the box also holds the grass, which took the blood too.
 	float2 tc = float2(Pw[t1], Pw[t2]);
 	float2 uv = tc / tile - I.page.zw;
 	if (any(uv < 0.0) || any(uv > 1.0)) discard;
+	float reach = axis == 2 ? blood_params.w : 0.0;
+	bool flora = reach > 0.0 && abs(gbuf_unpack_mtl(G.w) - blood_flora_stored) <= 0.02;
 	// Half-open, so a surface on a slab boundary is drawn by one page only.
 	float along = Pw[main_axis];
-	if (along < I.extent.y || along >= I.extent.z) discard;
+	if (along < I.extent.y || along >= I.extent.z + (flora ? reach : 0.0)) discard;
+
+	// Mip level: the pixel's footprint on the surface in page texels, wider
+	// where the view grazes it. (Derivatives of the G-buffer position jump at
+	// every silhouette and grass blade, and picked the coarsest mips there.)
+	float facing = max(abs(dot(Nv, normalize(Pv))), 0.25);
+	float pixel_m = G.z * abs(pos_decompression_params.z) * rsqrt(facing);
+	float lod = max(log2(pixel_m * size / tile), 0.0);
+
 	// Most of a page box is clean: read the page first and stop there, before
 	// the relief and noise.
-	float half_texel = 0.5 / blood_params.x;
+	float half_texel = 0.5 / size;
 	uv = clamp(uv, half_texel, 1.0 - half_texel);
-	float4 s = s_blood_pages.Sample(smp_rtlinear, float3(uv, I.page.y));
+	float slice = I.page.y;
+	float2 s = s_blood_pages.SampleLevel(smp_blood, float3(uv, slice), lod >= 1.0 ? lod : 0.0).rg;
+	if (lod < 1.0)
+	{
+		// Wider than a bilinear tap: a texel's worth more round a stain.
+		if (s.r < 0.002 && s_blood_pages.SampleLevel(smp_blood, float3(uv, slice), 1.0).r < 0.002) discard;
+		s = blood_fluid(uv, slice, lod, size);
+	}
 	float amount = s.r;
 	if (amount < 0.004) discard;
-	// Not on surfaces behind the one the blood landed on: the page projects
-	// straight through, and a floor a few centimetres below a stained board
-	// lies in the same box. Surfaces in front of it (grass blades, litter on
-	// the floor) take the blood as before. The texel's own height,
+	// Only on the surface the blood landed on: the page projects straight
+	// through its box. Not behind it (a floor a few centimetres below a
+	// stained board), nor in front of it: stains land on the static level
+	// only, and a hand, a boot or an arm held over a pool is not in the blood,
+	// bar the lowest centimetre or so of what rests in it. Grass blades over a
+	// floor stain are the exception (below). The texel's own height,
 	// unfiltered (mips and bilinear would mix it with clean texels).
-	int2 texel = clamp(int2(uv * blood_params.x), 0, int(blood_params.x) - 1);
-	float stored = s_blood_pages.Load(int4(texel, I.page.y, 0)).a;
+	int2 texel = clamp(int2(uv * size), 0, int(size) - 1);
+	float stored = s_blood_pages.Load(int4(texel, slice, 0)).a;
+	float base = I.extent.y;	// height of the stained surface, if unknown the box's floor
+	float front = 0.0;			// how far the pixel stands out of that surface
+	// The position target is half precision: about a millimetre per metre.
+	float slack = 0.02 + G.z * 0.001;						// blood::kFrontTolerance
 	if (stored > 0.5 / 255.0)
 	{
 		float slab = tile * 0.25;							// blood::SlabSize
@@ -60,19 +130,29 @@ float4 main(p_blood_decal I) : SV_Target
 		// Behind: below a floor stain, above a ceiling one, into a wall.
 		float behind = (axis & 1) == 0 ? surface - along : along - surface;
 		if (behind > 0.03) discard;							// blood::kHeightTolerance
+		front = -behind;
+		if (!flora && front > slack) discard;
+		base = surface;
 	}
-	float weight = blood_axis_weight(Nw, axis);
+	// Grass blades stand at any angle: they take blood whatever their normal.
+	float weight = flora ? 1.0 : blood_axis_weight(Nw, axis);
 	if (weight <= 0.001) discard;
 	float wet = saturate(s.g / max(amount, 1e-3));
 
 	// Thin films gather in the low parts of the surface relief; fine noise
 	// breaks up their edges so no two stains repeat. Both only shape blood
-	// that is there: a hollow alone shows nothing.
+	// that is there: a hollow alone shows nothing. The noise fades out where
+	// a pixel spans its cells (it would shimmer).
 	float h = blood_surface_height(tc, float(axis));
 	float n = blood_noise(tc * 60.0);
+	float detail = saturate(1.5 - pixel_m * 60.0);
 	float present = saturate(amount * 8.0);
-	float film = amount + ((0.5 - h) * 0.10 + (n - 0.5) * 0.03) * present;
-	float coverage = smoothstep(0.035, 0.12, film);
+	float film = amount + ((0.5 - h) * 0.10 + (n - 0.5) * 0.03 * detail) * present;
+	// The edge: a sharp threshold close up. Where a pixel spans texels the
+	// mips average specks with clean floor, and thin spatter would fall
+	// below the threshold and vanish: there the thickness is the coverage.
+	float far = saturate(lod - 0.5);
+	float coverage = lerp(smoothstep(0.035, 0.12, film), saturate(film / 0.12), far);
 	if (coverage <= 0.0) discard;
 
 	// Fresh blood is bright and wet; as it dries it darkens to brown and
@@ -83,5 +163,19 @@ float4 main(p_blood_decal I) : SV_Target
 
 	// Alpha also blends the gloss channel: wet, thick blood reads glossy.
 	float alpha = coverage * weight * lerp(0.75, 0.97, thick) * lerp(0.85, 1.0, wet);
+	if (flora)
+	{
+		// Grass over the stain: the blades caught drops on their way down,
+		// most near the ground, spotted rather than coated.
+		float rise = saturate((along - base) / reach);
+		float spots = blood_noise(float2(tc.x * 140.0 + along * 53.0, tc.y * 140.0 - along * 31.0));
+		spots = lerp(smoothstep(0.3, 0.6, spots), 0.45, far);
+		alpha *= (1.0 - rise) * (1.0 - rise) * spots;
+	}
+	else
+	{
+		// What rests in the blood takes it at its very bottom, fading upwards.
+		alpha *= 1.0 - smoothstep(slack * 0.4, slack, front);
+	}
 	return float4(colour, alpha);
 }

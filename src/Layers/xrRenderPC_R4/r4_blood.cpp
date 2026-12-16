@@ -23,11 +23,16 @@ const u32 kMaxQuadsPerDraw = 1024;
 const float kFlowTime = 15.f;		// seconds a page keeps spreading after a deposit
 const float kFlowStep = 1.f / 10.f;	// fluid step interval per page
 const float kDryStep = 3.f;			// drying-only step interval per page
-const float kResidencyMargin = 5.f;	// metres of hysteresis around the resident set
 const int kMaxMipsPerFrame = 8;		// deferred mip rebuilds per frame
 const float kGravity = 9.81f;
 const float kDrag = 0.35f;
 const float kBoxMargin = 0.06f;		// decal box beyond the stained surface extent
+const float kFloraReach = 0.3f;		// grass over a floor stain takes its blood up to this height (m)
+const float kStampPad = 1.5f;		// texels round a stamp's shape: room for its soft edge
+// Under load (GPU budget) blood thins out to these shares, never further:
+// the stain range, and the droplets' count and range.
+const float kStainRangeFloor = 0.8f;
+const float kDropletFloor = 0.5f;
 
 struct GpuParticle { float pos[3]; float age; float vel[3]; float life; float size; u32 color; u32 seed; float pad; };
 struct GpuEmitter { float pos[3]; u32 first; float vel[3]; u32 count; float spread; float life; float size; u32 seed; float pad[4]; };
@@ -43,7 +48,8 @@ struct FlowConstants
 	float dt, dry_rate, flow, axis;				// flow: 0 drying only, 1 spreading
 	u32 size;
 	float seed;									// differs per step: dithers the drying
-	u32 origin_x, origin_y;						// first texel of the stepped rectangle
+	u32 origin_x, origin_y;						// first texel of the dispatched groups
+	u32 rect_x0, rect_y0, rect_x1, rect_y1;		// texels stepped (end exclusive): walls round them
 };
 static_assert(sizeof(GpuParticle) == 48, "blood particle layout");
 static_assert(sizeof(GpuEmitter) == 64, "blood emitter layout");
@@ -106,8 +112,11 @@ void GiveToTexture(ref_texture& t, ID3D11Resource* res, ID3D11ShaderResourceView
 // Timestamp pairs per section, read four frames later without waiting.
 struct CBlood::GpuTimer
 {
-	enum { Update, Particles, Decals, Sections };
-	static const int kFrames = 4, kPairs = 8;
+	// Update holds the four stages after it (each timed inside it as well).
+	enum { Update, Particles, Decals, Stamps, Flow, Mips, Step, Sections };
+	// Update and its four stages, then the droplets and stains of each view
+	// (two eyes and a scope: 11).
+	static const int kFrames = 4, kPairs = 16;
 	struct Frame
 	{
 		ID3D11Query* disjoint = nullptr;
@@ -119,6 +128,7 @@ struct CBlood::GpuTimer
 	Frame frames[kFrames];
 	int current = -1;
 	float ms[Sections] = {};
+	int calls[Sections] = {};	// pairs summed in ms: views drawn (the eyes, a scope)
 	bool fresh = false;
 
 	bool Create()
@@ -165,17 +175,21 @@ struct CBlood::GpuTimer
 		if (HW.pContext->GetData(f.disjoint, &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK || dj.Disjoint)
 			return;
 		float sum[Sections] = {};
+		int count[Sections] = {};
 		for (int i = 0; i < f.pairs; ++i)
 		{
 			UINT64 a = 0, b = 0;
 			if (HW.pContext->GetData(f.ts[i * 2], &a, sizeof(a), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) return;
 			if (HW.pContext->GetData(f.ts[i * 2 + 1], &b, sizeof(b), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) return;
 			if (b > a) sum[f.section[i]] += float(double(b - a) * 1000.0 / double(dj.Frequency));
+			++count[f.section[i]];
 		}
-		for (int s = 0; s < Sections; ++s) ms[s] = sum[s];
+		for (int s = 0; s < Sections; ++s) { ms[s] = sum[s]; calls[s] = count[s]; }
 		fresh = true;
 	}
 	float Total() const { return ms[Update] + ms[Particles] + ms[Decals]; }
+	// A section's time per view that drew it.
+	float PerView(int s) const { return calls[s] > 0 ? ms[s] / float(calls[s]) : 0.f; }
 };
 
 // ------------------------------------------------------------------ lifetime
@@ -339,6 +353,7 @@ bool CBlood::Create(const Config& c)
 		sv.Buffer.NumElements = kMaxEmitters;
 		if (FAILED(HW.pDevice->CreateShaderResourceView(m_emitters, &sv, &m_emitters_srv))) return false;
 		m_dead_initialised = false;
+		m_droplets_left = 0.f;	// the new buffers hold no droplets
 	}
 
 	m_timer = xr_new<GpuTimer>();
@@ -430,8 +445,9 @@ void CBlood::Clear()
 	m_emits.clear();
 	m_pending.clear();
 	m_stamps.clear();
-	m_restore.clear();
-	m_visible.clear();
+	m_residency.visible.clear();
+	m_residency.restores.clear();
+	m_residency.wanted = m_residency.missing = 0;
 	blood::StoreLimits limits;
 	limits.slots = m_config.pages;
 	m_store.Reset(limits);
@@ -471,23 +487,53 @@ void CBlood::FrameUpdate()
 	m_timer->BeginFrame();
 	if (m_timer->fresh)
 	{
-		const float* ms = m_timer->ms;
-		m_backoff.Push(ms[GpuTimer::Decals] + ms[GpuTimer::Update], ps_r__blood_gpu_budget * 0.75f);
-		m_backoff_drops.Push(ms[GpuTimer::Particles], ps_r__blood_gpu_budget * 0.25f);
+		// The budget is per view: in VR the eyes (and a scope) each draw the
+		// droplets and stains, and are each held to what one desktop view is.
+		const GpuTimer& t = *m_timer;
+		if (ps_r__blood_stats)
+		{
+			m_update_sum += t.ms[GpuTimer::Update];
+			++m_update_samples;
+			if (t.ms[GpuTimer::Update] > m_update_peak[0])
+			{
+				const int stages[5] = {GpuTimer::Update, GpuTimer::Stamps, GpuTimer::Flow, GpuTimer::Mips, GpuTimer::Step};
+				for (int i = 0; i < 5; ++i) m_update_peak[i] = t.ms[stages[i]];
+			}
+		}
+		const int stains = m_backoff.level, drops = m_backoff_drops.level;
+		const float stains_ms = t.ms[GpuTimer::Update] + t.PerView(GpuTimer::Decals);
+		const float drops_ms = t.PerView(GpuTimer::Particles);
+		m_backoff.Push(stains_ms, ps_r__blood_gpu_budget * 0.75f);
+		m_backoff_drops.Push(drops_ms, ps_r__blood_gpu_budget * 0.25f);
+		if (m_backoff.level != stains || m_backoff_drops.level != drops)
+			Msg("* [blood] GPU budget backoff: stains %d (range %.0f%%), droplets %d (%.0f%%): "
+			    "stains %.2f ms, droplets %.2f ms per view, budget %.2f ms",
+			    m_backoff.level, m_backoff.Scale(kStainRangeFloor) * 100.f, m_backoff_drops.level,
+			    m_backoff_drops.Scale(kDropletFloor) * 100.f, stains_ms, drops_ms, ps_r__blood_gpu_budget);
 	}
 
 	D3D11_VIEWPORT saved[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
 	UINT saved_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
 	HW.pContext->RSGetViewports(&saved_count, saved);
 
-	const int pair = m_timer->Begin(GpuTimer::Update);
 	RunBench();
 	UpdateResidency(now);
 	LandSplats(now);
+	// GPU work only: the CPU steps above stay outside the timestamps (at the
+	// start of a frame the GPU can be idle, and would count them as its own).
+	const int pair = m_timer->Begin(GpuTimer::Update);
+	int stage = m_timer->Begin(GpuTimer::Stamps);
 	DrawStamps(now);
+	m_timer->End(stage);
+	stage = m_timer->Begin(GpuTimer::Flow);
 	RunFlow(now);
+	m_timer->End(stage);
+	stage = m_timer->Begin(GpuTimer::Mips);
 	BuildMips();
+	m_timer->End(stage);
+	stage = m_timer->Begin(GpuTimer::Step);
 	RunParticles(dt);
+	m_timer->End(stage);
 	m_timer->End(pair);
 
 	HW.pContext->RSSetViewports(saved_count, saved);
@@ -499,95 +545,15 @@ void CBlood::FrameUpdate()
 	Report(m_cpu_ms);
 }
 
+// The nearest pages in range are drawn; those not resident are restored a
+// few per frame, nearest first (blood::SelectResident).
 void CBlood::UpdateResidency(float now)
 {
-	m_visible.clear();
-	m_restore.clear();
-	const float tile = m_config.tile;
-	const float range = ps_r__blood_range * (0.5f + 0.5f * m_backoff.Scale());
-	const blood::Vec cam = ToVec(Device.vCameraPosition);
-
-	xr_vector<std::pair<float, int>>& candidates = m_candidates;
-	candidates.clear();
-	for (int id = 0; id < m_store.RecordCount(); ++id)
-	{
-		const blood::PageRecord& r = m_store.Record(id);
-		if (!r.used) continue;
-		int t1, t2;
-		blood::TangentAxes(blood::MainAxis(r.key.axis), t1, t2);
-		// Distance from the camera to the page box.
-		float lo[3], hi[3];
-		lo[t1] = float(r.key.u) * tile; hi[t1] = lo[t1] + tile;
-		lo[t2] = float(r.key.v) * tile; hi[t2] = lo[t2] + tile;
-		lo[blood::MainAxis(r.key.axis)] = r.lo; hi[blood::MainAxis(r.key.axis)] = r.hi;
-		float d2 = 0;
-		for (int i = 0; i < 3; ++i)
-		{
-			const float c = blood::Comp(cam, i);
-			const float d = c < lo[i] ? lo[i] - c : (c > hi[i] ? c - hi[i] : 0.f);
-			d2 += d * d;
-		}
-		if (d2 <= range * range) candidates.push_back({d2, id});
-	}
-	std::sort(candidates.begin(), candidates.end());
-
-	// More pages in range than slots: resident pages a little beyond the
-	// nearest-N cut stay resident, and only pages clearly nearer than that
-	// cut replace them, so walking about does not churn restores.
-	const u32 slots = u32(m_config.pages);
-	float keep_d2 = range * range, take_d2 = range * range, cut_d2 = range * range;
-	if (candidates.size() > slots)
-	{
-		const float cut = _sqrt(candidates[slots - 1].first);
-		cut_d2 = _sqr(cut);
-		keep_d2 = _sqr(cut + kResidencyMargin);
-		take_d2 = _sqr(_max(cut - kResidencyMargin, 0.f));
-	}
-	// Resident pages within the cut are drawn. Those only kept by the margin
-	// beyond it are marked after the restores: a page clearly nearer can
-	// take their slots (marked first, nothing could be evicted, and a page
-	// next to the camera waited until the camera had moved on).
-	xr_vector<int>& margin = m_margin;
-	margin.clear();
-	for (const auto& c : candidates)
-	{
-		const blood::PageRecord& r = m_store.Record(c.second);
-		if (r.slot < 0 || c.first > keep_d2) continue;
-		if (c.first > cut_d2)
-		{
-			margin.push_back(c.second);
-			continue;
-		}
-		bool fresh = false;
-		m_store.Acquire(c.second, m_frame, cam, tile, fresh);
-		m_visible.push_back(c.second);
-	}
-
-	int restores = 0;
-	for (const auto& c : candidates)
-	{
-		const blood::PageRecord& r = m_store.Record(c.second);
-		if (r.slot >= 0 || c.first > take_d2) continue;
-		if (restores >= kMaxRestoresPerFrame) break;
-		bool fresh = false;
-		const int slot = m_store.Acquire(c.second, m_frame, cam, tile, fresh);
-		if (slot < 0) break;
-		if (fresh)
-		{
-			m_restore.push_back(slot);
-			m_slot_flow_time[slot] = now;
-			++restores;
-			++m_stats_restores;
-		}
-		m_visible.push_back(c.second);
-	}
-	for (int id : margin)
-	{
-		if (m_store.Record(id).slot < 0) continue;	// gave its slot to a nearer page
-		bool fresh = false;
-		m_store.Acquire(id, m_frame, cam, tile, fresh);
-		m_visible.push_back(id);
-	}
+	const float range = ps_r__blood_range * m_backoff.Scale(kStainRangeFloor);
+	blood::SelectResident(m_store, ToVec(Device.vCameraPosition), range, m_config.tile, m_frame,
+	                      kMaxRestoresPerFrame, m_residency);
+	for (int slot : m_residency.restores) m_slot_flow_time[slot] = now;
+	m_stats_restores += u32(m_residency.restores.size());
 }
 
 void CBlood::LandSplats(float now)
@@ -627,11 +593,14 @@ void CBlood::LandSplats(float now)
 		for (int i = 0; i < n; ++i)
 		{
 			int evicted = -1;
-			const int id = m_store.Deposit(touches[i].key, s, tile, cam, evicted);
+			// What the log now holds: a drop that joined a pool stamps the
+			// grown pool, as a restore will replay it.
+			blood::Splat drawn;
+			const int id = m_store.Deposit(touches[i].key, s, tile, cam, evicted, &drawn);
 			const blood::PageRecord& r = m_store.Record(id);
 			if (r.slot >= 0)
 			{
-				m_stamps.push_back({r.slot, s, r.key, 1.f});
+				m_stamps.push_back({r.slot, drawn, r.key, 1.f});
 				m_slot_flow_time[r.slot] = now;
 			}
 		}
@@ -649,14 +618,14 @@ void CBlood::DrawStamps(float now)
 	// frame's new splats.
 	xr_vector<u8>& restoring = m_restoring;
 	restoring.assign(m_config.pages, 0);
-	for (int slot : m_restore)
+	for (int slot : m_residency.restores)
 	{
 		restoring[slot] = 1;
 		HW.pContext->ClearRenderTargetView(m_slice_rtv[slot], zero);
 	}
 	m_stamps.erase(std::remove_if(m_stamps.begin(), m_stamps.end(),
 	                              [&restoring](const Stamp& s) { return restoring[s.slot] != 0; }), m_stamps.end());
-	for (int slot : m_restore)
+	for (int slot : m_residency.restores)
 	{
 		const int owner = m_store.SlotOwner(slot);
 		if (owner < 0) continue;
@@ -694,6 +663,9 @@ void CBlood::DrawStamps(float now)
 
 	xr_vector<u8>& dirty = m_dirty;
 	dirty.assign(m_config.pages, 0);
+	// Each quad is padded round the shape: room for its soft, anti-aliased
+	// edge (blood_stamp.ps), which matters on stains a few texels across.
+	const float pad = kStampPad * tile / float(m_config.page_size);
 	for (u32 begin = 0; begin < m_stamps.size();)
 	{
 		const int slot = m_stamps[begin].slot;
@@ -712,11 +684,11 @@ void CBlood::DrawStamps(float now)
 		{
 			const Stamp& st = m_stamps[i];
 			const blood::Splat& sp = st.splat;
-			const blood::StampQuad q = blood::QuadInPage(sp, st.key, tile);
+			const blood::StampQuad q = blood::QuadInPage(sp, st.key, tile, pad);
 			// Quad half-axes in radii: the shader's coordinates (blood_stamp.ps).
 			const float r = _max(sp.radius, 1e-4f);
-			const float major = blood::MajorExtent(sp) / (r * _max(sp.elongation, 1.f));
-			const float minor = blood::MinorExtent(sp) / r;
+			const float major = (blood::MajorExtent(sp) + pad) / (r * _max(sp.elongation, 1.f));
+			const float minor = (blood::MinorExtent(sp) + pad) / r;
 			const float seed = float(sp.seed & 0xffff) / 65535.f;
 			const int main_axis = blood::MainAxis(st.key.axis);
 			static const float corners[4][2] = {{-1, -1}, {-1, 1}, {1, -1}, {1, 1}};
@@ -746,7 +718,7 @@ void CBlood::DrawStamps(float now)
 	for (int slot = 0; slot < m_config.pages; ++slot)
 		if (dirty[slot])
 		{
-			if (restoring[slot]) { HW.pContext->GenerateMips(m_slice_srv[slot]); m_mips_due[slot] = 0; }
+			if (restoring[slot]) { HW.pContext->GenerateMips(m_slice_srv[slot]); m_mips_due[slot] = 0; ++m_stats_mips; }
 			else m_mips_due[slot] = 1;
 		}
 }
@@ -765,6 +737,7 @@ void CBlood::BuildMips()
 		m_mips_due[slot] = 0;
 		++built;
 	}
+	m_stats_mips += u32(built);
 	m_mips_cursor = (m_mips_cursor + _max(built, 1)) % _max(pages, 1);
 }
 
@@ -794,11 +767,15 @@ void CBlood::RunFlow(float now)
 		// page is clean and a step changes nothing.
 		float ru0, rv0, ru1, rv1;
 		if (!blood::PageStore::StainedRect(r, m_config.tile, blood::kStainMargin, ru0, rv0, ru1, rv1)) continue;
-		// Texel rectangle, starting on a group boundary; the groups cover it.
-		const u32 x0 = u32(ru0 * float(size)) & ~15u, y0 = u32(rv0 * float(size)) & ~15u;
-		const u32 x1 = _min(u32(ceilf(ru1 * float(size))), size), y1 = _min(u32(ceilf(rv1 * float(size))), size);
-		if (x1 <= x0 || y1 <= y0) continue;
-		const u32 groups_x = (x1 - x0 + 15) / 16, groups_y = (y1 - y0 + 15) / 16;
+		// The texels stepped: that rectangle, walled in like the page's edges
+		// (blood_flow.cs), so blood reaching it stays instead of draining
+		// away along a straight line. The groups start on a group boundary
+		// and cover it; their texels outside it are written back unchanged.
+		const u32 rx0 = u32(ru0 * float(size)), ry0 = u32(rv0 * float(size));
+		const u32 rx1 = _min(u32(ceilf(ru1 * float(size))), size), ry1 = _min(u32(ceilf(rv1 * float(size))), size);
+		if (rx1 <= rx0 || ry1 <= ry0) continue;
+		const u32 x0 = rx0 & ~15u, y0 = ry0 & ~15u;
+		const u32 groups_x = (rx1 - x0 + 15) / 16, groups_y = (ry1 - y0 + 15) / 16;
 		const u32 w = _min(groups_x * 16, size - x0), h = _min(groups_y * 16, size - y0);
 		m_slot_flow_time[slot] = now;
 
@@ -813,6 +790,8 @@ void CBlood::RunFlow(float now)
 		fc.seed = blood::Hash01(m_frame * 31u + u32(slot));
 		fc.origin_x = x0;
 		fc.origin_y = y0;
+		fc.rect_x0 = rx0; fc.rect_y0 = ry0;
+		fc.rect_x1 = rx1; fc.rect_y1 = ry1;
 		D3D11_MAPPED_SUBRESOURCE m;
 		if (FAILED(HW.pContext->Map(m_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
 		CopyMemory(m.pData, &fc, sizeof(fc));
@@ -835,6 +814,7 @@ void CBlood::RunFlow(float now)
 		const D3D11_BOX box = {x0, y0, 0, x0 + w, y0 + h, 1};
 		HW.pContext->CopySubresourceRegion(m_pages, D3D11CalcSubresource(0, slot, d.MipLevels), x0, y0, 0, m_scratch, 0, &box);
 		m_mips_due[slot] = 1;
+		++m_stats_flow;
 		work += _max(float(w * h) / float(size * size), 0.05f);
 	}
 	m_flow_cursor = (m_flow_cursor + 1) % _max(pages, 1);
@@ -865,13 +845,14 @@ void CBlood::RunParticles(float dt)
 	// Emitters: total droplets this frame, scaled down while over budget.
 	u32 total = 0;
 	u32 count = 0;
+	float longest = 0.f;	// the longest life emitted (blood_emit.cs: at most the emitter's, 0.05 s or more)
 	if (!m_frame_emits.empty())
 	{
 		D3D11_MAPPED_SUBRESOURCE m;
 		if (SUCCEEDED(HW.pContext->Map(m_emitters, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)))
 		{
 			GpuEmitter* e = (GpuEmitter*)m.pData;
-			const float scale = m_backoff_drops.Scale();
+			const float scale = m_backoff_drops.Scale(kDropletFloor);
 			for (const BloodEmit& src : m_frame_emits)
 			{
 				const u32 n = _max(u32(float(src.count) * scale + 0.5f), 1u);
@@ -883,16 +864,30 @@ void CBlood::RunParticles(float dt)
 				g.spread = src.spread; g.life = src.life; g.size = src.size;
 				g.seed = blood::Hash(m_frame * 977u + count);
 				total += n;
+				longest = _max(longest, _max(src.life, 0.05f));
 			}
 			HW.pContext->Unmap(m_emitters, 0);
 		}
 	}
 	m_frame_emits.clear();
 
+	// Nothing alive (no droplet outlives its emitter's life, and every one
+	// emitted has been stepped past it): no step, no draw. The margin covers
+	// rounding between the GPU's ages and this sum. The first frame steps
+	// anyway: it starts the free list's counter, which emission reads.
+	if (total) m_droplets_left = _max(m_droplets_left, longest + 0.1f);
+	m_droplets_live = m_droplets_left > 0.f || !m_dead_initialised;
+	if (!m_droplets_live)
+	{
+		m_alive_estimate = 0;
+		return;
+	}
+	m_droplets_left -= dt;
+
 	SimConstants sc = {};
 	sc.dt = dt; sc.gravity = kGravity; sc.drag = kDrag; sc.time = Device.fTimeGlobal;
 	sc.cam[0] = Device.vCameraPosition.x; sc.cam[1] = Device.vCameraPosition.y; sc.cam[2] = Device.vCameraPosition.z;
-	const float range = ps_r__blood_particle_range * m_backoff_drops.Scale();
+	const float range = ps_r__blood_particle_range * m_backoff_drops.Scale(kDropletFloor);
 	sc.range_sq = range * range;
 	sc.max_particles = N; sc.emit_total = total; sc.emitter_count = count; sc.frame = m_frame;
 	D3D11_MAPPED_SUBRESOURCE m;
@@ -948,10 +943,14 @@ void CBlood::RunParticles(float dt)
 }
 
 // ------------------------------------------------------------------ drawing
+bool CBlood::CanDraw() const
+{
+	return m_ready && !RImplementation.o.dx10_msaa;
+}
+
 void CBlood::RenderParticles()
 {
-	// MSAA can come on while a level is loaded (reset_end, leaving VR).
-	if (!m_ready || !ps_r__blood || m_frame != Device.dwFrame || RImplementation.o.dx10_msaa) return;
+	if (!CanDraw() || !ps_r__blood || m_frame != Device.dwFrame || !m_droplets_live) return;
 	BindUserTextures();
 	const int pair = m_timer->Begin(GpuTimer::Particles);
 	RCache.set_xform_world(Fidentity);
@@ -964,7 +963,8 @@ void CBlood::RenderParticles()
 
 void CBlood::RenderDecals()
 {
-	if (!m_ready || !ps_r__blood || m_frame != Device.dwFrame || m_visible.empty() || RImplementation.o.dx10_msaa)
+	const std::vector<int>& visible = m_residency.visible;
+	if (!CanDraw() || !ps_r__blood || m_frame != Device.dwFrame || visible.empty())
 		return;
 	BindUserTextures();
 	const int pair = m_timer->Begin(GpuTimer::Decals);
@@ -975,7 +975,8 @@ void CBlood::RenderDecals()
 	RCache.set_xform_project(Device.mProject);
 	RCache.set_Element(m_s_decal->E[0]);
 	RCache.set_Geometry(m_g_decal);
-	RCache.set_c("blood_params", float(m_config.page_size), ps_r__blood_dry_time, tile, 0.f);
+	// w: how far above a floor stain grass takes its blood (blood_decal.ps).
+	RCache.set_c("blood_params", float(m_config.page_size), ps_r__blood_dry_time, tile, kFloraReach);
 	// Back faces behind the scene surface: the surface lies inside the box
 	// whether the camera is inside or outside it. The shader rejects
 	// surfaces in front of the box.
@@ -987,15 +988,15 @@ void CBlood::RenderDecals()
 		0, 1, 2, 2, 1, 3, 4, 6, 5, 5, 6, 7, 0, 4, 1, 1, 4, 5,
 		2, 3, 6, 6, 3, 7, 0, 2, 4, 4, 2, 6, 1, 5, 3, 3, 5, 7};
 	const u32 boxes_per_draw = 256;
-	for (u32 begin = 0; begin < m_visible.size(); begin += boxes_per_draw)
+	for (u32 begin = 0; begin < visible.size(); begin += boxes_per_draw)
 	{
-		const u32 end = _min(u32(m_visible.size()), begin + boxes_per_draw);
+		const u32 end = _min(u32(visible.size()), begin + boxes_per_draw);
 		u32 offset = 0;
 		DecalVertex* v = (DecalVertex*)RCache.Vertex.Lock((end - begin) * 36, m_g_decal->vb_stride, offset);
 		u32 written = 0;
 		for (u32 i = begin; i < end; ++i)
 		{
-			const blood::PageRecord& r = m_store.Record(m_visible[i]);
+			const blood::PageRecord& r = m_store.Record(visible[i]);
 			if (r.slot < 0) continue;
 			const int main = blood::MainAxis(r.key.axis);
 			int t1, t2;
@@ -1012,9 +1013,13 @@ void CBlood::RenderDecals()
 			lo[main] = _max(r.lo - kBoxMargin, slab_lo);
 			hi[main] = _min(r.hi + kBoxMargin, slab_lo + slab);
 			if (hi[main] <= lo[main]) continue;
+			// A floor's box also holds the grass over the stain, which takes
+			// its blood; every other surface keeps the tight bound (extent).
+			float top[3] = {hi[0], hi[1], hi[2]};
+			if (r.key.axis == blood::AxisPosY) top[main] += kFloraReach;
 			Fvector mn, mx, centre;
 			mn.set(lo[0], lo[1], lo[2]);
-			mx.set(hi[0], hi[1], hi[2]);
+			mx.set(top[0], top[1], top[2]);
 			centre.add(mn, mx).mul(0.5f);
 			if (!RImplementation.ViewBase.testSphere_dirty(centre, mn.distance_to(mx) * 0.5f)) continue;
 			Fvector corners[8];
@@ -1116,11 +1121,23 @@ void CBlood::Report(float cpu_ms)
 	m_report_time = Device.fTimeGlobal + 2.f;
 	int resident = 0;
 	for (int slot = 0; slot < m_config.pages; ++slot) resident += m_store.SlotOwner(slot) >= 0;
-	Msg("- [blood] cpu %.3f ms | gpu update %.3f, droplets %.3f, stains %.3f ms | ~%u droplets drawn | "
-	    "pages %d known, %d/%d resident, %d in range | %u splats, %u stamps, %u restores (2 s) | "
-	    "backoff stains %d, droplets %d",
+	// "waiting": pages among the nearest in range with no slot yet (restores
+	// are a few per frame); it stays above 0 only for a moment.
+	// Timings are one frame's (the last measured), except the update's
+	// average and worst frame over the 2 s, the worst split by stage.
+	const float* peak = m_update_peak;
+	Msg("- [blood] cpu %.3f ms | gpu update %.3f, droplets %.3f, stains %.3f ms (%d views) | "
+	    "update avg %.3f, peak %.3f (stamps %.3f, flow %.3f, mips %.3f, droplet step %.3f) | ~%u droplets drawn | "
+	    "pages %d known, %d in range, %d/%d resident, %d drawn, %d waiting | "
+	    "%u splats, %u stamps, %u restores, %u flow steps, %u mip builds (2 s) | backoff stains %d, droplets %d",
 	    cpu_ms, m_timer->ms[GpuTimer::Update], m_timer->ms[GpuTimer::Particles], m_timer->ms[GpuTimer::Decals],
-	    m_alive_estimate, m_store.Live(), resident, m_config.pages, int(m_visible.size()),
-	    m_stats_splats, m_stats_stamps, m_stats_restores, m_backoff.level, m_backoff_drops.level);
-	m_stats_splats = m_stats_stamps = m_stats_restores = 0;
+	    m_timer->calls[GpuTimer::Decals], m_update_samples ? m_update_sum / float(m_update_samples) : 0.f,
+	    peak[0], peak[1], peak[2], peak[3], peak[4], m_alive_estimate, m_store.Live(),
+	    int(m_residency.candidates.size()), resident, m_config.pages, int(m_residency.visible.size()),
+	    m_residency.missing, m_stats_splats, m_stats_stamps, m_stats_restores, m_stats_flow, m_stats_mips,
+	    m_backoff.level, m_backoff_drops.level);
+	m_stats_splats = m_stats_stamps = m_stats_restores = m_stats_flow = m_stats_mips = 0;
+	m_update_sum = 0.f;
+	m_update_samples = 0;
+	for (float& p : m_update_peak) p = 0.f;
 }

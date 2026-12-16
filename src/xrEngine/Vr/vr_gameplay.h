@@ -103,8 +103,8 @@ ENGINE_API bool BodyVisible();
 // objective (camera frame, vertical field of view in degrees); the stereo
 // renderer draws it every other frame, and DrawScopeLens shows the latest
 // one on the eyepiece in the eye being rendered (centre, half-extent axes,
-// 0..1 brightness; the eye's offset from the exit pupil across the lens,
-// in lens units, shades that side).
+// 0..1 brightness; the eye's place behind the lens, from the eye being
+// rendered, sets the exit pupil's shading and the view through it).
 // lens: the lens' apparent angle (degrees) from the eye, which sets the
 // size the view is rendered at (vr_scope_quality); 0 renders it at eye size.
 // optics: the scope's own reticle and image (vr_scope_optics.h); null or no
@@ -118,7 +118,7 @@ ENGINE_API void SetScopeView(const Fmatrix& camera, float fov, float lens = 0.f,
 // the lens is drawn as dark glass, as a real scope looks from off its axis;
 // false then. rect: a rectangular lens (a digital sight's screen).
 ENGINE_API bool DrawScopeLens(const Fvector& centre, const Fvector& right, const Fvector& up,
-    float brightness, float offset_x, float offset_y, bool rect = false);
+    float brightness, bool rect = false);
 // A red-dot sight's dot on a quad (centre, half-extent axes); depth: hidden
 // behind nearer scene depth (the sight's frame), else drawn over the scene.
 // texture: the sight's own reticle (a holographic sight's ring and dot),

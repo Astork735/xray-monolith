@@ -1,4 +1,5 @@
 #include "pch_script.h"
+#include "../xrEngine/Vr/vr_performance.h"
 #include "xrEngine/FDemoRecord.h"
 #include "xrEngine/FDemoPlay.h"
 #include "xrEngine/Environment.h"
@@ -1062,6 +1063,8 @@ void CLevel::OnFrame()
 		Device.Statistic->netClient1.End();
 	}
 	
+	{
+	vr::PerfScope events_timing(vr::PerfStage::SimEvents);
 	ProcessGameEvents();
 #ifdef SPAWN_ANTIFREEZE
 	{
@@ -1077,6 +1080,7 @@ void CLevel::OnFrame()
 		}
 	}
 #endif
+	}
 
 	if (m_bNeed_CrPr)
 		make_NetCorrectionPrediction();
@@ -1191,7 +1195,10 @@ void CLevel::OnFrame()
 	g_pGamePersistent->Environment().SetGameTime(GetEnvironmentGameDayTimeSec(),
 	                                             game->GetEnvironmentGameTimeFactor());
 	if (!g_dedicated_server)
+	{
+		vr::PerfScope timing(vr::PerfStage::SimScripts);
 		ai().script_engine().script_process(ScriptEngine::eScriptProcessorLevel)->update();
+	}
 	m_ph_commander->update();
 	m_ph_commander_scripts->update();
 	Device.Statistic->TEST0.Begin();
@@ -1251,6 +1258,7 @@ void CLevel::script_gc()
 	if (!(psLua_ParallelGC && Device.LuaGC))
 	{	
 		PROF_EVENT();	
+		vr::PerfScope timing(vr::PerfStage::SimLuaGC);
 		lua_gc(ai().script_engine().lua(), LUA_GCSTEP, psLUA_GCSTEP);
 	}
 }
@@ -1344,6 +1352,13 @@ bool CLevel::VrUiPointerActive() const
     CUIDialogWnd* target=CurrentGameUI()->TopInputReceiver();
     if (!target && VrInventoryOpen()) target=&CurrentGameUI()->GetActorMenu();
     return target && target->IsShown() && target->IsEnabled() && target->NeedCursor();
+}
+
+unsigned CLevel::VrUiReceiverGeneration() const
+{
+    // The actor menu shown without being the receiver is the other target
+    // (VrUiPointer): its opening and closing count too.
+    return CDialogHolder::InputReceiversGeneration()*2u + (VrInventoryOpen() ? 1u : 0u);
 }
 
 bool CLevel::VrUiPointer(float u, float v, int button, int right, bool transfer)
@@ -1738,7 +1753,7 @@ void CLevel::OnRenderVrExtras()
         // holds lit the take ring as well as the one putting it back).
         if (pouch_weapon && !storing[support] && vr::HandTransform(support,false,hand) &&
             hand.c.distance_to(pouch)<=vr_pouch_reach && pouch_weapon->VrPouchHasAmmo() &&
-            !VrHandHoldsItem(*actor,support) && !VrFloorMagazineHand(support) &&
+            !VrHandsHoldItem(*actor,support) &&
             !(pouch_weapon->VrInteraction() && pouch_weapon->VrInteraction()->HoldsMagazine()))
             ring(pouch,vr_pouch_reach,0xFFFFD870);
         // Brief world-anchored feedback, projected separately for each eye.

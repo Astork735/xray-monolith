@@ -14,6 +14,18 @@ void light::vis_prepare()
 	if (int(indirect_photons) != ps_r2_GI_photons) gi_generate();
 	if (g_vr_rendering_eye && vr::PerfCullActive()) vr_dry_test();
 
+	// VR: a light with a predicate this view (CRender::vr_light_predicate,
+	// made just before) is tested on the GPU already: its draws are skipped
+	// there when no sample of its volume passes. The desktop test would only
+	// repeat that, and read its answer by stalling the CPU until the GPU has
+	// drawn this view's G-buffer. Drawn, as the predicate decides.
+	if (g_vr_rendering_eye && vr_predicate && !vr::PerfLegacy())
+	{
+		vis.visible = true;
+		vis.pending = false;
+		return;
+	}
+
 	//	. test is sheduled for future	= keep old result
 	//	. test time comes :)
 	//		. camera inside light volume	= visible,	shedule for 'small' interval

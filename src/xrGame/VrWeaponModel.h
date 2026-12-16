@@ -254,7 +254,8 @@ struct VrNameTables
     // it, and is taken as the cycling part when no animation moves one.
     xr_vector<xr_string> bolt_bones=NameList({"zatvor","bolt","carrier"});
     // A charging handle (not a bare "handle": that also names carry handles).
-    xr_vector<xr_string> charging_handle_bones=NameList({"charg","cocking","rukoyat"});
+    // "raczka": GAMMA's M4A1 Siber and XM4 T-handles (the AK 5C's has no mesh).
+    xr_vector<xr_string> charging_handle_bones=NameList({"charg","cocking","rukoyat","raczka"});
     // The trigger: the grip, the bore's centre line (BoreX) and the magazine
     // well are found from it. "spusk" is a GAMMA SIG 550's (its "trigger" in
     // Russian, as "spust").
@@ -285,6 +286,9 @@ struct VrNameTables
     xr_vector<xr_string> mouse_tuned_devices=NameList({"detector_radio"});
     // A grenade's pin (with its ring under it): a stock grenade's "eka".
     xr_vector<xr_string> grenade_pin_bones=NameList({"eka","pin","ring"});
+    // The barrel's end: where the flash is when the HUD section's fire point
+    // lies past the drawn barrel (GAMMA's TT-33, 5 cm ahead of it).
+    xr_vector<xr_string> muzzle_bones=NameList({"muzzle"});
 };
 // [vr_derivation] from the overrides file over the defaults, read once.
 const VrNameTables& VrNames();

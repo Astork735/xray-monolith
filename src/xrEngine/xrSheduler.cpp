@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "xrSheduler.h"
+#include "Vr/vr_performance.h"
 #include "xr_object.h"
 
 //#define DEBUG_SCHEDULER
@@ -365,7 +366,9 @@ void CSheduler::ProcessStep()
 
 		m_current_step_obj = T.Object;
 		// try {
+		const std::int64_t perf_start = vr::PerfNow();
 		T.Object->shedule_Update(clampr(Elapsed, u32(1), u32(_max(u32(T.Object->shedule.t_max), u32(1000)))));
+		vr::PerfSlowCheck(vr::PerfStage::SimScheduler, perf_start, [&] { return T.scheduled_name.c_str(); });
 		if (!m_current_step_obj)
 		{
 #ifdef DEBUG_SCHEDULER
@@ -476,7 +479,12 @@ void CSheduler::Update()
         VERIFY(T.Object->dbg_startframe != Device.dwFrame);
         T.Object->dbg_startframe = Device.dwFrame;
 #endif
+		// VR capture: a slow scheduled object is named (its name kept in the
+		// item: the object may be gone after its update).
+		const std::int64_t perf_start = vr::PerfNow();
+		const shared_str perf_name = perf_start ? T.scheduled_name : shared_str();
 		T.Object->shedule_Update(Elapsed);
+		vr::PerfSlowCheck(vr::PerfStage::SimScheduler, perf_start, [&] { return perf_name.c_str(); });
 		T.dwTimeOfLastExecute = dwTime;
 	}
 

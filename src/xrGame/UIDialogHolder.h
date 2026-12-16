@@ -61,6 +61,11 @@ public:
 	// with its holder alive) is dropped without being touched again.
 	void ForgetDialog(CUIDialogWnd* pDialog);
 	static bool IsAlive(const CDialogHolder* holder);
+	// Counts every change of any holder's input receivers (a dialog opened,
+	// closed or replaced), so input sampled for one dialog is never given to
+	// the next, even one that reuses its address (the VR pointer's deferred
+	// clicks).
+	static u32 InputReceiversGeneration();
 
 	virtual void StartDialog(CUIDialogWnd* pDialog, bool bDoHideIndicators);
 	virtual void StopDialog(CUIDialogWnd* pDialog);

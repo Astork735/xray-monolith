@@ -181,13 +181,13 @@ CWeapon::~CWeapon()
 	delete_data(m_scopes);
 }
 
-CVrWeaponInteraction* CWeapon::VrInteraction() const
+CVrWeaponInteraction* CWeapon::VrCreateInteraction()
 {
     if (!VrUsesGenericInteraction() || !g_vr_owns_present || !IsGameTypeSingle() ||
         !H_Parent() || H_Parent()!=Level().CurrentControlEntity() ||
         !smart_cast<CActor*>(H_Parent())) return m_vr_interaction;
     if (!m_vr_interaction)
-        m_vr_interaction=xr_new<CVrWeaponInteraction>(const_cast<CWeapon*>(this));
+        m_vr_interaction=xr_new<CVrWeaponInteraction>(this);
     return m_vr_interaction;
 }
 bool CWeapon::VrSupported() const
@@ -229,7 +229,7 @@ void CWeapon::VrUpdateProps()
 }
 void CWeapon::VrInteract(CActor& actor)
 {
-    auto* interaction=VrInteraction();
+    auto* interaction=VrCreateInteraction();
     if (interaction) interaction->Interact(actor);
 }
 bool CWeapon::VrHolsterGrabDistance(CActor& actor, const Fvector& hand, float& distance) const
@@ -282,17 +282,21 @@ bool CWeapon::VrLoadShell()
     iAmmoElapsed=int(m_magazine.size());
     return true;
 }
-bool CWeapon::VrLeftHandBusy() const
+bool CWeapon::VrLauncherByHand() const
 {
-    return m_vr_interaction && m_vr_interaction->LeftHandBusy();
+    return m_vr_interaction && m_vr_interaction->LauncherLoadsByHand();
 }
-void CWeapon::VrPrepareSave()
+bool CWeapon::VrSupportBusy() const
 {
-    if (m_vr_interaction) m_vr_interaction->PrepareSave();
+    return m_vr_interaction && m_vr_interaction->SupportBusy();
 }
-void CWeapon::VrPrepareDrop()
+void CWeapon::VrResetMechanism()
 {
-    if (m_vr_interaction) m_vr_interaction->PrepareSave(true);
+    if (m_vr_interaction) m_vr_interaction->ResetMechanism();
+}
+void CWeapon::VrLeaveInventory()
+{
+    if (m_vr_interaction) m_vr_interaction->LeaveInventory();
 }
 void CWeapon::VrPrepareSnapshot()
 {
@@ -425,7 +429,16 @@ bool CWeapon::VrBreakAction() const
 bool CWeapon::VrPlayShellSound()
 {
     // Tri-state shotguns have their own; others report none so the VR
-    // interaction plays its short generic one.
+    // interaction plays its short generic one. So does one silenced
+    // ("$no_sound": GAMMA's SPAS-12, Benelli, Mossberg 590, Winchester 1892), whose
+    // sound a script plays with the reload animation (scripted_snd_add_cartridge,
+    // the whole stroke, its click 0.5-0.9 s in: late for a hand-loaded shell).
+    if (pSettings->line_exist(cNameSect(), "snd_add_cartridge"))
+    {
+        string256 name;
+        _GetItem(pSettings->r_string(cNameSect(), "snd_add_cartridge"), 0, name);
+        if (!xr_strcmp(name, "$no_sound")) return false;
+    }
     if (!m_sounds.FindSoundItem("sndAddCartridge", false) && pSettings->line_exist(cNameSect(), "snd_add_cartridge"))
         m_sounds.LoadSound(cNameSect().c_str(), "snd_add_cartridge", "sndAddCartridge", false, ESoundTypes(SOUND_TYPE_WEAPON_SHOOTING));
     if (!m_sounds.FindSoundItem("sndAddCartridge", false)) return false;
@@ -449,6 +462,10 @@ bool CWeapon::VrHolsterPoint(CActor& actor, Fvector& point, float& range)
 bool CWeapon::VrSupportHandOverride(Fmatrix& grip) const
 {
     return m_vr_interaction && m_vr_interaction->SupportHandOverride(grip);
+}
+bool CWeapon::VrCarriedHandOverride(Fmatrix& grip) const
+{
+    return m_vr_interaction && m_vr_interaction->CarriedHandOverride(grip);
 }
 bool CWeapon::VrAuthoredBones(int side, VrHandBones& bones) const
 {
@@ -1519,7 +1536,7 @@ void CWeapon::net_Destroy()
 	// Not while the level is torn down (CLevel::net_Stop clears bReady
 	// first): the owner's inventory may already be gone, and the rounds are
 	// discarded with the level anyway.
-	if (H_Parent() && g_pGameLevel && g_pGameLevel->bReady) VrPrepareSave();
+	if (H_Parent() && g_pGameLevel && g_pGameLevel->bReady) VrResetMechanism();
 	if (m_vr_interaction) m_vr_interaction->Destroy();
 	inherited::net_Destroy();
 
@@ -1698,8 +1715,8 @@ void CWeapon::OnH_B_Independent(bool just_before_destroy)
 	// be destroyed, it keeps its measured model for the next pickup.
 	if (g_pGameLevel && g_pGameLevel->bReady)
 	{
-		if (just_before_destroy) VrPrepareSave();
-		else VrPrepareDrop();
+		if (just_before_destroy) VrResetMechanism();
+		else VrLeaveInventory();
 	}
 	RemoveShotEffector();
 
@@ -1732,6 +1749,8 @@ void CWeapon::OnH_A_Chield()
 {
 	inherited::OnH_A_Chield();
 	UpdateAddonsVisibility();
+	// Taken by the VR player: its interaction from now, before anything asks.
+	VrCreateInteraction();
 };
 
 void CWeapon::OnActiveItem()

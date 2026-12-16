@@ -1120,6 +1120,15 @@ public:
 		Msg("Game save overhead  : %f milliseconds", timer.GetElapsed_sec()*1000.f);
 #endif
 		StaticDrawableWrapper* _s = CurrentGameUI()->AddCustomStatic("game_saved", true);
+		// The server has handled the request by now (single player): a save
+		// that was not written says so and keeps the old save's picture.
+		if (ai().get_alife() && !ai().alife().last_save_ok())
+		{
+			LPSTR failed;
+			STRCONCAT(failed, "Game NOT saved (see the log): ", S);
+			_s->wnd()->TextItemControl()->SetText(failed);
+			return;
+		}
 		LPSTR save_name;
 		STRCONCAT(save_name, CStringTable().translate("st_game_saved").c_str(), ": ", S);
 		_s->wnd()->TextItemControl()->SetText(save_name);

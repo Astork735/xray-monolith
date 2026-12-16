@@ -203,8 +203,8 @@ VrStore VrStoreTarget(CActor& actor, const Fvector& hand, bool ammunition, Fvect
 
 Fvector VrPouchPoint(CActor& actor)
 {
-    // Fixed above the left thigh, beside the central PDA. Both weapon-hand
-    // arrangements use the same station; the pistol holster keeps its rule.
+    // Above the support hand's thigh, beside the central PDA: the left for
+    // a right weapon hand, the right for a left one.
     auto* weapon=smart_cast<CWeapon*>(actor.inventory().ActiveItem());
     const int support=weapon ? 1-weapon->VrWeaponHand() : 1-vr::DominantHand();
     return VrHipPoint(actor,support==1,true);

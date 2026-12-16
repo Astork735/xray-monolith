@@ -40,6 +40,10 @@ struct WeaponMechanics
     // takes it from its own side. Models that put the second knob in the
     // receiver mesh only show one; one part with both is found by itself.
     bool ambidextrous_handle = false;
+    // Fires from an open bolt (vr::OpenBolt): found from where the idle or
+    // the model rests the bolt; an override names one the model does not
+    // show (a MAC-10's telescoping bolt reaches past the magazine's mouth).
+    bool open_bolt = false;
     bool magazine_removable = false;
     // False: the game's own reload (no VR reload is offered).
     bool vr_reload_supported = false;
@@ -145,8 +149,11 @@ inline WeaponMechanics Classify(const MechanicsEvidence& e)
         m.feed = e.detachable_magazine ? FeedKind::Detachable : FeedKind::InternalRounds;
     }
     // A lever gun feeds from a tube: a part swinging below the receiver of
-    // a gun with a detachable magazine is its hammer or catch.
-    else if (e.lever_part && !self_cycling && !e.detachable_magazine)
+    // a gun with a detachable magazine is its hammer or catch. Loaded a round
+    // at a time (tri-state), it is a lever gun however fast its shot animation
+    // cycles the bolt (the lever works it in the animation too): GAMMA's
+    // Winchester 1873 was read as a self-loader that cycles itself.
+    else if (e.lever_part && !e.detachable_magazine && !e.automatic_mode && (e.tri_state || !self_cycling))
     {
         m.family = WeaponFamily::LeverAction; m.action = ActionKind::Lever; m.feed = FeedKind::Tube;
     }
@@ -381,6 +388,7 @@ inline bool ApplyMechanicsValue(WeaponMechanics& m, const char* key, const char*
     if (is("has_dust_cover")) return flag(m.has_dust_cover);
     if (is("handle_notch")) return flag(m.handle_notch);
     if (is("ambidextrous_handle")) return flag(m.ambidextrous_handle);
+    if (is("open_bolt")) return flag(m.open_bolt);
     if (is("vr_reload_supported")) return flag(m.vr_reload_supported);
     return false;
 }

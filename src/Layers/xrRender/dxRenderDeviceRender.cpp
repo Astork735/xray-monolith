@@ -168,7 +168,7 @@ void dxRenderDeviceRender::Reset(HWND hWnd, u32& dwWidth, u32& dwHeight, float& 
 	fWidth_2 = float(dwWidth / 2);
 	fHeight_2 = float(dwHeight / 2);
 #if defined(USE_DX11)
-    if (vr_engine_start(HW.pDevice, HW.m_ChainDesc.Width, HW.m_ChainDesc.Height, int(HW.m_ChainDesc.Format)))
+    if (vr_engine_start(HW.pDevice))
     {
         vr_engine_dimensions(dwWidth, dwHeight);
         fWidth_2 = float(dwWidth) / 2; fHeight_2 = float(dwHeight) / 2;
@@ -283,8 +283,9 @@ void dxRenderDeviceRender::Create(HWND hWnd, u32& dwWidth, u32& dwHeight, float&
 #if defined(USE_DX11)
 	// The engine's D3D11 device and backbuffer size are known - attempt to enter
 	// native OpenXR VR (no-op unless requested with -vr / vr_enabled). The eye
-	// swapchains are matched to the backbuffer so it can be copied into them.
-	if (vr_engine_start(HW.pDevice, HW.m_ChainDesc.Width, HW.m_ChainDesc.Height, (int)HW.m_ChainDesc.Format))
+	// swapchains take the runtime's recommended size; the device then takes
+	// theirs (vr_engine_dimensions).
+	if (vr_engine_start(HW.pDevice))
     {
         vr_engine_dimensions(dwWidth, dwHeight);
         fWidth_2 = float(dwWidth) / 2; fHeight_2 = float(dwHeight) / 2;
@@ -735,6 +736,7 @@ bool dxRenderDeviceRender::SwitchOutputMonitor(HMONITOR hTargetMon, HWND hWnd,
 #if defined(USE_DX11)
 #include <d3dcompiler.h>
 #include "../../xrEngine/Vr/vr_night_vision.h"
+#include "../../xrEngine/Vr/vr_ui_policy.h"
 // 3DSS's illumination and mode switch (console markswitch_*, set by scripts):
 // an illuminated reticle's colour, and a scope's image mode (0 on; NV 1 off;
 // thermal 1 black-hot, 2 off).
@@ -751,6 +753,34 @@ namespace
     ID3D11PixelShader* vr_blit_ps = nullptr;
     ID3D11SamplerState* vr_blit_sampler = nullptr;
     ID3D11BlendState* vr_blit_blend = nullptr;
+    // A mirror whose resources could not be made stays off until the next
+    // renderer reset: the headset's images and settings do not depend on it.
+    bool vr_mirror_failed = false;
+    // The same for the scope's lens, its thermal image, the comfort vignette
+    // and the night-vision tubes: off after a failed setup until the renderer
+    // is released (a device reset, VR started again), then tried again.
+    bool vr_lens_failed = false, vr_thermal_failed = false, vr_vignette_failed = false, vr_nvg_failed = false;
+    // Each mirrored image's shader view, made the first time it is mirrored
+    // (it was made and released twice a frame). Keyed by the image's render
+    // target view, which lives as long as the session: they are let go
+    // before the session's swapchains are destroyed (vr_mirror_forget).
+    struct VrMirrorView
+    {
+        void* target = nullptr;
+        ID3D11ShaderResourceView* view = nullptr;
+        float width = 0.f, height = 0.f;
+    };
+    VrMirrorView vr_mirror_views[8];
+    void vr_mirror_views_release()
+    {
+        for (VrMirrorView& entry : vr_mirror_views) { _RELEASE(entry.view); entry = VrMirrorView{}; }
+    }
+    void vr_mirror_release()
+    {
+        vr_mirror_views_release();
+        _RELEASE(vr_blit_vs); _RELEASE(vr_blit_ps);
+        _RELEASE(vr_blit_sampler); _RELEASE(vr_blit_blend);
+    }
     bool vr_settings_saved = false;
     u32 vr_saved_msaa = 0;
     int vr_saved_hdr = 0;
@@ -932,7 +962,7 @@ void vr_world_overlay_color(u32 color)
 }
 void vr_mirror(void* target, bool overlay)
 {
-    if (!target || !vr_desktop_rt) return;
+    if (!target || !vr_desktop_rt || vr_mirror_failed) return;
     if (!vr_blit_vs)
     {
         static const char shader[] =
@@ -957,43 +987,72 @@ void vr_mirror(void* target, bool overlay)
         rt.SrcBlendAlpha = D3D11_BLEND_ONE; rt.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA; rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
         rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
         if (SUCCEEDED(result)) result = HW.pDevice->CreateBlendState(&blend, &vr_blit_blend);
-        if (FAILED(result)) { Msg("! [VR] mirror shader initialization failed: %08x", result); vr_renderer_release(); return; }
+        if (FAILED(result))
+        {
+            // Only the mirror's own resources: the eye, scope, vignette and
+            // night-vision resources and the VR render settings belong to the
+            // OpenXR session, which keeps presenting.
+            Msg("! [VR] mirror shader initialization failed: %08x; desktop mirror off until the next VR renderer reset", result);
+            vr_mirror_release();
+            vr_mirror_failed = true;
+            return;
+        }
     }
-    ID3D11Resource* source = nullptr;
-    static_cast<ID3D11RenderTargetView*>(target)->GetResource(&source);
-    // The image's own proportions: an eye's image (about square on a
-    // Quest 2) was stretched to the 16:9 window, so screenshots showed round
-    // scope lenses as wide ellipses. It now covers the window at its own
-    // aspect, its top and bottom cropped.
-    float source_width = float(HW.m_ChainDesc.Width), source_height = float(HW.m_ChainDesc.Height);
+    VrMirrorView* entry = nullptr;
+    for (VrMirrorView& cached : vr_mirror_views)
+        if (cached.target == target) { entry = &cached; break; }
+    if (!entry)
     {
+        for (VrMirrorView& cached : vr_mirror_views)
+            if (!cached.target) { entry = &cached; break; }
+        // More images than a runtime keeps: start the cache again.
+        if (!entry) { vr_mirror_views_release(); entry = &vr_mirror_views[0]; }
+        ID3D11Resource* source = nullptr;
+        static_cast<ID3D11RenderTargetView*>(target)->GetResource(&source);
+        // The image's own proportions: an eye's image (about square on a
+        // Quest 2) was stretched to the 16:9 window, so screenshots showed
+        // round scope lenses as wide ellipses. It covers the window at its
+        // own aspect, its top and bottom cropped (0.8.2 showed it whole
+        // between black bars, which read as the view cut off at the sides).
+        // The UI is drawn over it at its panel's 16:9, whole (0.8.0 cropped
+        // the menu with the eye).
+        float width = float(HW.m_ChainDesc.Width), height = float(HW.m_ChainDesc.Height);
         ID3D11Texture2D* source_texture = nullptr;
         if (source && SUCCEEDED(source->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&source_texture))))
         {
             D3D11_TEXTURE2D_DESC source_description{};
             source_texture->GetDesc(&source_description);
-            source_width = float(source_description.Width); source_height = float(source_description.Height);
+            width = float(source_description.Width); height = float(source_description.Height);
             _RELEASE(source_texture);
         }
+        D3D11_RENDER_TARGET_VIEW_DESC view{};
+        static_cast<ID3D11RenderTargetView*>(target)->GetDesc(&view);
+        D3D11_SHADER_RESOURCE_VIEW_DESC description{};
+        description.Format = view.Format; description.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        description.Texture2D.MipLevels = 1;
+        const HRESULT result = source ? HW.pDevice->CreateShaderResourceView(source, &description, &entry->view) : E_FAIL;
+        _RELEASE(source);
+        if (FAILED(result)) { entry->view = nullptr; return; }
+        entry->target = target; entry->width = width; entry->height = height;
     }
-    ID3D11ShaderResourceView* texture = nullptr;
-    D3D11_RENDER_TARGET_VIEW_DESC view{};
-    static_cast<ID3D11RenderTargetView*>(target)->GetDesc(&view);
-    D3D11_SHADER_RESOURCE_VIEW_DESC description{};
-    description.Format = view.Format; description.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    description.Texture2D.MipLevels = 1;
-    HRESULT result = HW.pDevice->CreateShaderResourceView(source, &description, &texture);
-    _RELEASE(source);
-    if (FAILED(result)) return;
+    float source_width = entry->width, source_height = entry->height;
+    // The UI's texture is eye-sized (nearly square) but laid out for, and
+    // shown in the headset on, a 16:9 panel (vr::kUiPanelAspect): it is shown
+    // at the panel's proportions, filling a 16:9 window, or the menu looks
+    // squeezed sideways.
+    if (overlay) source_height = source_width * vr::kUiPanelAspect;
+    ID3D11ShaderResourceView* texture = entry->view;
     UINT viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     D3D11_VIEWPORT previous_viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
     HW.pContext->RSGetViewports(&viewport_count, previous_viewports);
     HW.pContext->ClearState();
     HW.pContext->OMSetRenderTargets(1, &vr_desktop_rt, nullptr);
     const float window_width = float(HW.m_ChainDesc.Width), window_height = float(HW.m_ChainDesc.Height);
-    const float cover = (source_width > 0.f && source_height > 0.f) ?
-        std::max(window_width / source_width, window_height / source_height) : 1.f;
-    const float shown_width = source_width * cover, shown_height = source_height * cover;
+    // The eye covers the window; the UI fits inside it, never cropped.
+    const float scale_x = source_width > 0.f ? window_width / source_width : 1.f;
+    const float scale_y = source_height > 0.f ? window_height / source_height : 1.f;
+    const float scale = overlay ? std::min(scale_x, scale_y) : std::max(scale_x, scale_y);
+    const float shown_width = source_width * scale, shown_height = source_height * scale;
     D3D11_VIEWPORT viewport{0.5f * (window_width - shown_width), 0.5f * (window_height - shown_height),
         shown_width, shown_height, 0, 1};
     HW.pContext->RSSetViewports(1, &viewport);
@@ -1011,7 +1070,6 @@ void vr_mirror(void* target, bool overlay)
     HW.pContext->Draw(3, 0);
     ID3D11ShaderResourceView* empty = nullptr;
     HW.pContext->PSSetShaderResources(0, 1, &empty);
-    _RELEASE(texture);
     HW.pContext->ClearState();
     RCache.ResetExternalState();
     RCache.set_RT(HW.pBaseRT); RCache.set_ZB(HW.pBaseZB);
@@ -1054,8 +1112,9 @@ void vr_scope_lens(const float* clip, const float* params, const float* geometry
     // sight's own reticle (vr_reflex_reticle), added over the scene.
     // params[3]: test against the scene's depth (no writes).
     const bool dot = params[4] > 0.5f;
-    // Set up once: a failure is not retried (and logged) every eye of every frame.
-    static bool failed = false;
+    // Set up once: a failure is not retried (and logged) every eye of every
+    // frame, only after the renderer is released (vr_renderer_release).
+    bool& failed = vr_lens_failed;
     if (failed) return;
     if (!vr_lens_vs)
     {
@@ -1368,7 +1427,8 @@ bool vr_scope_thermal(int image)
     ID3D11ShaderResourceView* views[3] = {
         heat && heat->pTexture._get() ? heat->pTexture->get_SRView() : nullptr,
         position && position->pTexture._get() ? position->pTexture->get_SRView() : nullptr, nullptr};
-    static bool failed = false, warned = false;
+    static bool warned = false;
+    bool& failed = vr_thermal_failed;
     if (failed || !views[0] || !views[1]) return false;
     D3D11_SHADER_RESOURCE_VIEW_DESC desc;
     views[0]->GetDesc(&desc);
@@ -1481,7 +1541,7 @@ void vr_comfort_vignette(const float* params)
     // the same directions. params: _11, _22, _31, _32 of the projection,
     // the strength (0 none .. 1 a narrow tunnel), and a fade of the whole eye
     // to black (0..1).
-    static bool failed = false;
+    bool& failed = vr_vignette_failed;
     if (failed) return;
     if (!vr_vignette_vs)
     {
@@ -1541,39 +1601,35 @@ void vr_comfort_vignette(const float* params)
     RCache.set_xform_view(Device.mView); RCache.set_xform_project(Device.mProject);
     HW.pContext->RSSetViewports(viewport_count, previous_viewports);
 }
-void vr_night_vision_tubes(ID3D11RenderTargetView* target, ID3D11ShaderResourceView* image,
-    ID3D11ShaderResourceView* blur, const vr::NightVisionParams& params)
+void vr_night_vision_tubes(ID3D11RenderTargetView* target, const vr::NightVisionEyePlan& plan)
 {
-    // Beef's night vision has just processed the whole eye into target
-    // (rendertarget_phase_nightvision); image still holds the eye unprocessed.
-    // The tubes are cut from it by angle (vr::NightVisionTubes): inside, the
-    // processed image darkened at the rim as Beef's vignette; beyond, what
-    // Beef shows there (blurred, black or plain). One blend:
-    // target = beyond + target * inside.
-    static bool failed = false;
-    if (failed || !target || !image) return;
+    // Beef's night vision has just drawn the eye into target
+    // (rendertarget_phase_nightvision): its circle (just holding the tubes)
+    // in night vision, black beyond it. Inside the tubes, on the eye's axis,
+    // the image stays, darkened at the rim as Beef's vignette; all else goes
+    // black (the rest of Beef's circle, which is not on the eye's axis).
+    // One blend: target *= factor.
+    bool& failed = vr_nvg_failed;
+    if (failed || !target) return;
     if (!vr_night_vision_vs)
     {
         static const char shader[] =
             "cbuffer C:register(b0){float4 projection; float4 tubes; float4 params;};"
-            "Texture2D image:register(t0); Texture2D blur:register(t1); SamplerState linearSampler:register(s0);"
             "struct V {float4 p:SV_Position; float2 ndc:TEXCOORD0;};"
             "V vs(uint id:SV_VertexID){V o; float2 uv=float2((id<<1)&2,id&2);"
             " o.ndc=uv*float2(2,-2)+float2(-1,1); o.p=float4(o.ndc,0,1); return o;}"
             "float cube(float x){return x*x*x;}"
             "float4 ps(V i):SV_Target{"
             " float2 t=float2((i.ndc.x-projection.z)/projection.x,(i.ndc.y-projection.w)/projection.y);"
+            " float3 n=normalize(float3(t,1));"
             " float r=params.y, v=max(params.z,1e-4);"
-            " float d0=length(t-tubes.xy), d1=length(t-tubes.zw);"
-            " float w0=max(fwidth(d0),1e-6), w1=max(fwidth(d1),1e-6);"
-            " float m0=params.x>0.5?saturate((r-d0)/w0+0.5):0;"
-            " float m1=params.x>1.5?saturate((r-d1)/w1+0.5):0;"
-            " float g0=m0*cube(smoothstep(r,r-v,d0)), g1=m1*cube(smoothstep(r,r-v,d1));"
-            " float inside=1-(1-m0)*(1-m1), glow=1-(1-g0)*(1-g1);"
-            " float2 uv=i.ndc*float2(0.5,-0.5)+0.5;"
-            " float3 beyond=params.w<0.5?blur.SampleLevel(linearSampler,uv,0).rgb:"
-            "  params.w<1.5?float3(0,0,0):image.SampleLevel(linearSampler,uv,0).rgb;"
-            " return float4(saturate(beyond)*(1-inside),glow);}";
+            " float a0=acos(saturate(dot(n,normalize(float3(tubes.xy,1)))));"
+            " float a1=acos(saturate(dot(n,normalize(float3(tubes.zw,1)))));"
+            " float w0=max(fwidth(a0),1e-6), w1=max(fwidth(a1),1e-6);"
+            " float m0=params.x>0.5?saturate((r-a0)/w0+0.5):0;"
+            " float m1=params.x>1.5?saturate((r-a1)/w1+0.5):0;"
+            " float g0=m0*cube(smoothstep(r,r-v,a0)), g1=m1*cube(smoothstep(r,r-v,a1));"
+            " return float4(0,0,0,1-(1-g0)*(1-g1));}";
         ID3DBlob* vs = nullptr; ID3DBlob* ps = nullptr; ID3DBlob* errors = nullptr;
         HRESULT result = D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "vs", "vs_4_0", 0, 0, &vs, &errors);
         if (SUCCEEDED(result)) result = D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "ps", "ps_4_0", 0, 0, &ps, &errors);
@@ -1588,25 +1644,17 @@ void vr_night_vision_tubes(ID3D11RenderTargetView* target, ID3D11ShaderResourceV
         if (SUCCEEDED(result)) result = HW.pDevice->CreateBuffer(&buffer, nullptr, &vr_night_vision_constants);
         D3D11_BLEND_DESC blend{};
         auto& tubes = blend.RenderTarget[0]; tubes.BlendEnable = TRUE;
-        tubes.SrcBlend = D3D11_BLEND_ONE; tubes.DestBlend = D3D11_BLEND_SRC_ALPHA; tubes.BlendOp = D3D11_BLEND_OP_ADD;
+        tubes.SrcBlend = D3D11_BLEND_ZERO; tubes.DestBlend = D3D11_BLEND_SRC_ALPHA; tubes.BlendOp = D3D11_BLEND_OP_ADD;
         tubes.SrcBlendAlpha = D3D11_BLEND_ZERO; tubes.DestBlendAlpha = D3D11_BLEND_ONE; tubes.BlendOpAlpha = D3D11_BLEND_OP_ADD;
         tubes.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
         if (SUCCEEDED(result)) result = HW.pDevice->CreateBlendState(&blend, &vr_night_vision_blend);
         if (FAILED(result))
         {
-            Msg("! [VR] night-vision tubes initialization failed: %08x; the goggles fill the eye", result);
+            Msg("! [VR] night-vision tubes initialization failed: %08x; Beef's whole circle shows", result);
             vr_night_vision_release();
             failed = true;
             return;
         }
-    }
-    if (!vr_lens_sampler)
-    {
-        D3D11_SAMPLER_DESC sampler{};
-        sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sampler.MaxLOD = D3D11_FLOAT32_MAX;
-        HW.pDevice->CreateSamplerState(&sampler, &vr_lens_sampler);
     }
     ID3D11Resource* resource = nullptr;
     target->GetResource(&resource);
@@ -1617,14 +1665,10 @@ void vr_night_vision_tubes(ID3D11RenderTargetView* target, ID3D11ShaderResourceV
     // The eye's projection (asymmetric): a tube lies on the eye's own axis.
     const Fmatrix& P = Device.mProject;
     if (P._11 == 0.f || P._22 == 0.f) return;
-    const vr::NightVisionEye eye = vr::NightVisionTubes(params, g_vr_eye_index, (1.f - P._32) / P._22);
-    // Blurred beyond with no blur target: the plain image.
-    const int beyond = params.outside == 0 && !blur ? 2 : params.outside;
     const float constants[12] = {P._11, P._22, P._31, P._32,
-        eye.tube[0].x, eye.tube[0].y, eye.tube[1].x, eye.tube[1].y,
-        float(eye.count), eye.radius, eye.vignette, float(beyond)};
+        plan.tube[0].x, plan.tube[0].y, plan.tube[1].x, plan.tube[1].y,
+        float(plan.count), plan.radius, plan.vignette, 0.f};
     HW.pContext->UpdateSubresource(vr_night_vision_constants, 0, nullptr, constants, 0, 0);
-    ID3D11ShaderResourceView* views[2] = {image, blur ? blur : image};
     UINT viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     D3D11_VIEWPORT previous_viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
     HW.pContext->RSGetViewports(&viewport_count, previous_viewports);
@@ -1638,11 +1682,7 @@ void vr_night_vision_tubes(ID3D11RenderTargetView* target, ID3D11ShaderResourceV
     HW.pContext->VSSetShader(vr_night_vision_vs, nullptr, 0);
     HW.pContext->PSSetShader(vr_night_vision_ps, nullptr, 0);
     HW.pContext->PSSetConstantBuffers(0, 1, &vr_night_vision_constants);
-    HW.pContext->PSSetSamplers(0, 1, &vr_lens_sampler);
-    HW.pContext->PSSetShaderResources(0, 2, views);
     HW.pContext->Draw(3, 0);
-    ID3D11ShaderResourceView* empty[2] = {nullptr, nullptr};
-    HW.pContext->PSSetShaderResources(0, 2, empty);
     HW.pContext->ClearState();
     RCache.ResetExternalState();
     RCache.set_RT(target); RCache.set_ZB(nullptr);
@@ -1658,6 +1698,10 @@ void vr_copy_eye_depth(void* texture)
     if (source) HW.pContext->CopyResource(static_cast<ID3D11Resource*>(texture), source);
     _RELEASE(source);
 }
+void vr_mirror_forget()
+{
+    vr_mirror_views_release();
+}
 void vr_ui_blend_release();
 void vr_renderer_release()
 {
@@ -1666,8 +1710,10 @@ void vr_renderer_release()
     vr_scope_release();
     vr_vignette_release();
     vr_night_vision_release();
-    _RELEASE(vr_depth); _RELEASE(vr_blit_vs); _RELEASE(vr_blit_ps);
-    _RELEASE(vr_blit_sampler); _RELEASE(vr_blit_blend);
+    _RELEASE(vr_depth);
+    vr_mirror_release();
+    vr_mirror_failed = false;
+    vr_lens_failed = vr_thermal_failed = vr_vignette_failed = vr_nvg_failed = false;
     vr_renderer_mode(false);
 }
 bool vr_scope_resize_begin(unsigned size)
@@ -1690,6 +1736,7 @@ bool vr_scope_thermal(int) { return false; }
 void vr_comfort_vignette(const float*) {}
 void vr_copy_eye_depth(void*) {}
 void vr_mirror(void*, bool) {}
+void vr_mirror_forget() {}
 void vr_world_overlay() {}
 void vr_world_overlay_color(u32) {}
 void vr_renderer_release() {}

@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "Vr/vr_performance.h"
+#include <typeinfo>
 #include "../xrCDB/frustum.h"
 #include "xr_ioconsole.h"
 #include "xr_input.h"
@@ -82,12 +83,12 @@ void vr_engine_dimensions(unsigned& width, unsigned& height)
 // Entry point used by the render layer (dxRenderDeviceRender::Create) once the
 // D3D11 device exists. Compiled in every configuration; only does work under
 // VR_ENABLED and when VR was requested.
-bool vr_engine_start(void* d3d11_device, unsigned width, unsigned height, int dxgi_format)
+bool vr_engine_start(void* d3d11_device)
 {
 #ifdef VR_ENABLED
-	return vr::StartVr(reinterpret_cast<ID3D11Device*>(d3d11_device), width, height, dxgi_format);
+	return vr::StartVr(reinterpret_cast<ID3D11Device*>(d3d11_device));
 #else
-	(void)d3d11_device; (void)width; (void)height; (void)dxgi_format;
+	(void)d3d11_device;
 	return false;
 #endif
 }
@@ -409,6 +410,8 @@ float GetMonitorRefresh()
 }
 
 extern int ps_framelimiter;
+extern int vr_half_rate; // Vr/vr_config.h
+static void RunFrameWorkTimed(xr_vector<fastdelegate::FastDelegate0<>>&, CRegistrator<pureFrame>&);
 extern u32 g_screenmode;
 
 CTimer FreezeTimer;
@@ -483,9 +486,11 @@ void CRenderDevice::on_idle()
 #ifdef VR_ENABLED
     // Cap VR frame starts before xrWaitFrame predicts tracking, never between
     // sampling the poses and submitting the eyes. Runtime pacing still applies.
+    // vr_half_rate paces on the runtime's display clock instead
+    // (CVrSystem::PrepareFrame); this wall-clock cap is for when it is off.
     using FrameClock = std::chrono::steady_clock;
     static FrameClock::time_point last_vr_frame{};
-    if (CVrSystem::Get().IsActive() && ps_framelimiter > 0)
+    if (CVrSystem::Get().IsActive() && ps_framelimiter > 0 && !(vr_half_rate && !vr::PerfLegacy()))
     {
         const auto interval = std::chrono::duration_cast<FrameClock::duration>(
             std::chrono::duration<double>(1.0 / ps_framelimiter));
@@ -573,11 +578,15 @@ void CRenderDevice::on_idle()
     if (serial_vr_work)
     {
         vr::PerfScope timing(vr::PerfStage::FrameWork);
-        vr::RunFrameWork(seqParallel, [&] { seqFrameMT.Process(rp_Frame); });
+        if (vr::PerfFrameActive()) RunFrameWorkTimed(seqParallel, seqFrameMT);
+        else vr::RunFrameWork(seqParallel, [&] { seqFrameMT.Process(rp_Frame); });
         if (psLua_ParallelGC && LuaGC)
         {
+            vr::PerfScope gc_timing(vr::PerfStage::SimLuaGC);
+            const std::int64_t start = vr::PerfNow();
             ++LuaGCCount;
             LuaGCDone = LuaGC() == 1;
+            vr::PerfSlowCheck(vr::PerfStage::SimLuaGC, start, [] { return "Lua GC step (parallel GC)"; });
         }
     }
     else
@@ -780,6 +789,69 @@ void CRenderDevice::Run()
 u32 app_inactive_time = 0;
 u32 app_inactive_time_start = 0;
 
+// VR capture (version 7): seqFrame.Process, the same steps, each callback
+// timed and a slow one named by its class (taken before the call: a callback
+// may destroy its object).
+static void ProcessFrameTimed(CRegistrator<pureFrame>& seq, vr::PerfStage stage = vr::PerfStage::FrameCallback)
+{
+	seq.in_process = true;
+	if (seq.R.empty()) return;
+	const auto call = [stage](void* object)
+	{
+		const char* name = typeid(*static_cast<pureFrame*>(object)).name();
+		const std::int64_t start = vr::PerfNow();
+		rp_Frame(object);
+		vr::PerfSlowCheck(stage, start, [name] { return name; });
+	};
+	if (seq.R[0].Prio == REG_PRIORITY_CAPTURE) call(seq.R[0].Object);
+	else
+	{
+		for (u32 i = 0; i < seq.R.size(); i++)
+			if (seq.R[i].Prio != REG_PRIORITY_INVALID)
+				call(seq.R[i].Object);
+	}
+	if (seq.changed) seq.Resort();
+	seq.in_process = false;
+}
+
+// A queued job's name for the capture: the code address it calls, as
+// module+offset, resolved afterwards against the build's PDB
+// (tools/vr_perf_report.py --symbols). Its object may be of any class, often
+// one without RTTI, so no name is read from it. FastDelegate's MSVC layout:
+// the object pointer, then the single-inheritance member function pointer.
+static const char* JobName(const fastdelegate::FastDelegate0<>& job)
+{
+	static_assert(sizeof(job) >= 2 * sizeof(void*), "FastDelegate layout");
+	static string128 name;
+	const char* code = nullptr;
+	std::memcpy(&code, reinterpret_cast<const char*>(&job) + sizeof(void*), sizeof(code));
+	HMODULE module = nullptr;
+	char path[MAX_PATH] = "?";
+	if (code && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		code, &module))
+		GetModuleFileNameA(module, path, sizeof(path));
+	const char* file = strrchr(path, '\\');
+	file = file ? file + 1 : path;
+	xr_sprintf(name, "job %s+0x%llx", file,
+		static_cast<unsigned long long>(module ? code - reinterpret_cast<const char*>(module) : reinterpret_cast<uintptr_t>(code)));
+	return name;
+}
+// VR capture: the frame work (vr::RunFrameWork, the same steps), each queued
+// job and each worker-frame callback timed, a slow one named.
+static void RunFrameWorkTimed(xr_vector<fastdelegate::FastDelegate0<>>& parallel, CRegistrator<pureFrame>& frame)
+{
+	for (unsigned task = 0; task < parallel.size(); ++task)
+	{
+		// A job may queue more (the vector can grow): call a copy.
+		const fastdelegate::FastDelegate0<> job = parallel[task];
+		const std::int64_t start = vr::PerfNow();
+		job();
+		vr::PerfSlowCheck(vr::PerfStage::FrameWork, start, [&] { return JobName(job); });
+	}
+	parallel.clear_not_free();
+	ProcessFrameTimed(frame);
+}
+
 void CRenderDevice::FrameMove()
 {
 	PROF_EVENT();
@@ -835,7 +907,8 @@ void CRenderDevice::FrameMove()
 	// TODO: HACK to test loading screen.
 	//if(!g_bLoaded)
 	START_PROFILE("Process seqFrame");
-	Device.seqFrame.Process(rp_Frame);
+	if (vr::PerfFrameActive()) ProcessFrameTimed(Device.seqFrame);
+	else Device.seqFrame.Process(rp_Frame);
 	STOP_PROFILE;
 	g_bLoaded = TRUE;
 	//else

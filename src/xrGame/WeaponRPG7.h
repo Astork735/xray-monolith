@@ -18,6 +18,8 @@ public:
 	virtual void OnStateSwitch(u32 S, u32 oldState);
 	virtual void OnEvent(NET_Packet& P, u16 type);
 	virtual void ReloadMagazine();
+	// VR: a rocket pushed into the tube by hand.
+	bool VrLoadShell() override;
 	virtual void Load(LPCSTR section);
 	virtual void switch2_Fire();
 	virtual void FireTrace(const Fvector& P, const Fvector& D);
@@ -35,6 +37,10 @@ protected:
 	virtual void PlayAnimReload();
 
 	shared_str m_sRocketSection;
+private:
+	// Launches the tube's rocket; only from FireTrace, as its round is spent.
+	void LaunchLoadedRocket();
+public:
 
 DECLARE_SCRIPT_REGISTER_FUNCTION
 };

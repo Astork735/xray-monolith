@@ -411,8 +411,6 @@ void CTexture::Load()
 
 	Preload();
 
-	bool bCreateView = true;
-
 	// Check for OGM
 	string_path fn;
 	if (FS.exist(fn, "$game_textures$", *cName, ".ogm"))
@@ -578,25 +576,62 @@ void CTexture::Load()
 	{
 		// Normal texture
 		u32 mem = 0;
-		//pSurface = ::RImplementation.texture_load	(*cName,mem);
-		pSurface = ::RImplementation.texture_load(*cName, mem, true);
-
-		if (GetUsage() == D3D_USAGE_STAGING)
-		{
-			flags.bLoadedAsStaging = TRUE;
-			bCreateView = false;
-		}
-
-		// Calc memory usage and preload into vid-mem
-		if (pSurface)
-		{
-			// pSurface->SetPriority	(PRIORITY_NORMAL);
-			flags.MemoryUsage = mem;
-		}
-		
-		if (pSurface && bCreateView)
-			CHK_DX(HW.pDevice->CreateShaderResourceView(pSurface, NULL, &m_pSRView));
+		ID3DBaseTexture* surface = LoadSurface(*cName, mem);
+		AdoptSurface(surface, mem);
 	}
+	PostLoad();
+}
+
+bool CTexture::LoadsPlain(LPCSTR name)
+{
+	if (!name || !*name || 0 == stricmp(name, "$null") || strstr(name, "$user$")) return false;
+	string_path fn;
+	for (LPCSTR other : {".ogm", ".avi", ".seq", ".gif"})
+		if (FS.exist(fn, "$game_textures$", name, other)) return false;
+	return true;
+}
+
+ID3DBaseTexture* CTexture::LoadSurface(LPCSTR name, u32& mem)
+{
+	mem = 0;
+	return ::RImplementation.texture_load(name, mem, true);
+}
+
+void CTexture::AdoptSurface(ID3DBaseTexture* surface, u32 mem)
+{
+	pSurface = surface;
+	bool bCreateView = true;
+	if (GetUsage() == D3D_USAGE_STAGING)
+	{
+		flags.bLoadedAsStaging = TRUE;
+		bCreateView = false;
+	}
+
+	// Calc memory usage and preload into vid-mem
+	if (pSurface)
+	{
+		// pSurface->SetPriority	(PRIORITY_NORMAL);
+		flags.MemoryUsage = mem;
+	}
+
+	if (pSurface && bCreateView)
+		CHK_DX(HW.pDevice->CreateShaderResourceView(pSurface, NULL, &m_pSRView));
+}
+
+void CTexture::LoadFrom(ID3DBaseTexture* surface, u32 mem)
+{
+	// Loaded meanwhile (bound before it was taken in): the copy is let go.
+	if (flags.bLoaded || pSurface)
+	{
+		_RELEASE(surface);
+		return;
+	}
+	flags.bLoaded = true;
+	desc_cache = 0;
+	flags.bUser = false;
+	flags.MemoryUsage = 0;
+	Preload();
+	AdoptSurface(surface, mem);
 	PostLoad();
 }
 

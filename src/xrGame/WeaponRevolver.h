@@ -7,7 +7,9 @@ class CWeaponRevolver :
 	typedef CWeaponCustomPistol inherited;
 public:
 	CWeaponRevolver();
-    bool VrPhysicalMechanismAvailable() const override { return false; }
+    // VR loads its cylinder by hand where the reload shows it open (MeasureRevolver);
+    // the profile otherwise leaves it to the game's own reload.
+    bool VrPhysicalMechanismAvailable() const override { return true; }
 	virtual ~CWeaponRevolver();
 
 	virtual void Load(LPCSTR section);

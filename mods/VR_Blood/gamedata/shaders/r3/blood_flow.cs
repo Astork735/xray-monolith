@@ -21,7 +21,8 @@ cbuffer BloodFlow : register(b0)
 	float page_axis;
 	float page_size_bits;	// uint bits: the engine parses float constants only
 	float flow_seed;		// differs per step
-	float2 flow_origin_bits;	// uint bits: first texel of the stepped rectangle
+	float2 flow_origin_bits;	// uint bits: first texel of the dispatched groups
+	float4 flow_rect_bits;		// uint bits: texels stepped, x0 y0 x1 y1 (end exclusive)
 };
 #define page_size asuint(page_size_bits)
 
@@ -32,16 +33,24 @@ RWTexture2D<unorm float4> dst : register(u0);	// scratch page, copied back
 #define APRON 2
 #define WIDE (TILE + 2 * APRON)
 #define RING (TILE + 2)
+#define WALL 1e3	// head of a texel nothing flows to or from
 
 groupshared float2 g_fluid[WIDE * WIDE];
 groupshared float g_height[WIDE * WIDE];
 groupshared float g_head[WIDE * WIDE];
 groupshared float g_share[RING * RING];
 
-static const int2 neighbours[4] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
+// Floors flow to all eight neighbours, the diagonals with a smaller share
+// (the 9-point Laplacian's 4 and 1, over 6): on four only, a spreading front
+// grew into a diamond. The first four are the sides.
+static const int2 neighbours[8] = {
+	int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, -1), int2(1, -1), int2(-1, 1)};
+static const float weights[8] = {
+	2.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0};
 
 int at(int2 l) { return l.x + l.y * WIDE; }
 int ring_at(int2 l) { return (l.x - 1) + (l.y - 1) * RING; }
+bool open_at(int2 l) { return g_head[at(l)] < WALL * 0.5; }
 
 float mobile(float2 f, float film)
 {
@@ -54,9 +63,9 @@ float rate()
 	return saturate(flow_dt * 4.0) * 0.25;
 }
 
-float floor_flux(int2 from, int2 to)
+float floor_flux(int2 from, int2 to, float weight)
 {
-	return max(g_head[at(from)] - g_head[at(to)], 0.0) * rate();
+	return max(g_head[at(from)] - g_head[at(to)], 0.0) * rate() * weight;
 }
 
 float rivulet(int x)
@@ -68,25 +77,36 @@ float rivulet(int x)
 [numthreads(TILE, TILE, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
-	// Only the page's stained rectangle is stepped (CBlood::RunFlow).
+	// Only the page's stained rectangle is stepped (CBlood::RunFlow). The
+	// texels round it are walls like those past the page's edges: blood that
+	// reaches them stays, instead of draining away along a straight line.
 	int2 base = int2(gid.xy) * TILE - APRON + int2(asuint(flow_origin_bits));
+	int4 rect = int4(asuint(flow_rect_bits));
 	int size = int(page_size);
+	bool floor_page = int(page_axis + 0.5) == 2;
+	bool flowing = flow_on > 0.5;
+	// The head (relief plus fluid) drives only the floor flow. Elsewhere (a
+	// wall's drips, a drying step) it only marks the walls, and the relief,
+	// three octaves of noise per texel, would be most of the step's cost.
+	bool relief = flowing && floor_page;
 	for (uint k = gi; k < WIDE * WIDE; k += TILE * TILE)
 	{
 		int2 p = base + int2(k % WIDE, k / WIDE);
 		bool inside = all(p >= 0) && all(p < size);
+		bool open = inside && all(p >= rect.xy) && all(p < rect.zw);
 		float4 t = inside ? src.Load(int4(p, 0, 0)) : float4(0.0, 0.0, 0.0, 0.0);
 		float2 f = t.rg;
-		float2 tc = (float2(origin_u, origin_v) + (float2(p) + 0.5) * texel) * tile;
 		g_fluid[k] = f;
 		g_height[k] = t.a;
-		// Outside the page is a wall: nothing flows across page edges.
-		g_head[k] = inside ? blood_surface_height(tc, page_axis) * blood_relief + f.x : 1e3;
+		float head = 0.0;
+		if (open && relief)
+		{
+			float2 tc = (float2(origin_u, origin_v) + (float2(p) + 0.5) * texel) * tile;
+			head = blood_surface_height(tc, page_axis) * blood_relief + f.x;
+		}
+		g_head[k] = open ? head : WALL;
 	}
 	GroupMemoryBarrierWithGroupSync();
-
-	bool floor_page = int(page_axis + 0.5) == 2;
-	bool flowing = flow_on > 0.5;
 	if (flowing && floor_page)
 	{
 		// Share of its potential outflow each cell can actually give.
@@ -94,8 +114,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
 		{
 			int2 l = int2(k % RING, k / RING) + 1;
 			float out_total = 0.0;
-			[unroll] for (int n = 0; n < 4; ++n) out_total += floor_flux(l, l + neighbours[n]);
-			g_share[k] = out_total > 1e-6 ? min(1.0, mobile(g_fluid[at(l)], blood_floor_film) / out_total) : 0.0;
+			[unroll] for (int n = 0; n < 8; ++n) out_total += floor_flux(l, l + neighbours[n], weights[n]);
+			g_share[k] = open_at(l) && out_total > 1e-6 ? min(1.0, mobile(g_fluid[at(l)], blood_floor_film) / out_total) : 0.0;
 		}
 	}
 	GroupMemoryBarrierWithGroupSync();
@@ -104,6 +124,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
 	int2 p = base + l;
 	if (any(p >= size)) return;
 	float2 me = g_fluid[at(l)];
+	// A wall texel of the dispatched groups goes back as it was.
+	if (!open_at(l))
+	{
+		dst[p] = float4(me, 0.0, g_height[at(l)]);
+		return;
+	}
 	float amount = me.x;
 	float wet = me.y;
 
@@ -111,11 +137,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
 	{
 		float my_share = g_share[ring_at(l)];
 		float my_wet = me.y / max(me.x, 1e-3);
-		[unroll] for (int n = 0; n < 4; ++n)
+		[unroll] for (int n = 0; n < 8; ++n)
 		{
 			int2 o = l + neighbours[n];
-			float out_n = floor_flux(l, o) * my_share;
-			float in_n = floor_flux(o, l) * g_share[ring_at(o)];
+			float out_n = floor_flux(l, o, weights[n]) * my_share;
+			float in_n = floor_flux(o, l, weights[n]) * g_share[ring_at(o)];
 			float2 other = g_fluid[at(o)];
 			amount += in_n - out_n;
 			wet += in_n * (other.y / max(other.x, 1e-3)) - out_n * my_wet;
@@ -123,11 +149,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
 	}
 	else if (flowing && !floor_page)
 	{
-		// Row y + 1 is higher on a wall; blood runs to lower rows.
+		// Row y + 1 is higher on a wall; blood runs to lower rows, never
+		// into a wall texel or out of one.
 		float k_wall = saturate(flow_dt * 2.5);
-		float out_down = mobile(me, blood_wall_film) * k_wall * rivulet(p.x);
-		float2 above = g_fluid[at(l + int2(0, 1))];
-		float in_above = mobile(above, blood_wall_film) * k_wall * rivulet(p.x);
+		int2 down = l - int2(0, 1), up = l + int2(0, 1);
+		float out_down = open_at(down) ? mobile(me, blood_wall_film) * k_wall * rivulet(p.x) : 0.0;
+		float2 above = g_fluid[at(up)];
+		float in_above = open_at(up) ? mobile(above, blood_wall_film) * k_wall * rivulet(p.x) : 0.0;
 		amount += in_above - out_down;
 		wet += in_above * (above.y / max(above.x, 1e-3)) - out_down * (me.y / max(me.x, 1e-3));
 	}
@@ -135,14 +163,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
 	wet *= exp(-dry_rate);
 	// Half a step of dither: on 8 bits a slow decay would otherwise round back
 	// to the same value and the stain would stop drying.
-	if (wet > 0.0) wet += (blood_hash2(float2(p) * texel + flow_seed) - 0.5) / 255.0;
+	if (wet > 0.0) wet += (blood_hash_cell(p, asuint(flow_seed)) - 0.5) / 255.0;
 	if (amount < 1.5 / 255.0) amount = wet = 0.0;
 	// Blood that flowed in takes the height of the surface it came from;
 	// past an edge that is not this texel's surface, so it is not drawn there.
 	float height = g_height[at(l)];
 	if (height <= 0.0 && amount > 0.0)
 	{
-		[unroll] for (int n = 0; n < 4; ++n) height = max(height, g_height[at(l + neighbours[n])]);
+		[unroll] for (int n = 0; n < 8; ++n) height = max(height, g_height[at(l + neighbours[n])]);
 	}
 	dst[p] = float4(saturate(amount), saturate(min(wet, amount)), 0.0, amount > 0.0 ? height : 0.0);
 }

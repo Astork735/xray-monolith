@@ -1,4 +1,5 @@
 #include "pch_script.h"
+#include "../xrEngine/Vr/vr_performance.h"
 #include "gamepersistent.h"
 #include "../xrEngine/fmesh.h"
 #include "../xrEngine/xr_ioconsole.h"
@@ -849,7 +850,10 @@ void CGamePersistent::OnFrame()
 	__super::OnFrame();
 
 	if (!Device.Paused())
+	{
+		vr::PerfScope timing(vr::PerfStage::SimScheduler);
 		Engine.Sheduler.Update();
+	}
 
 	// update weathers ambient
 	if (!Device.Paused())

@@ -50,10 +50,6 @@ namespace vr
 	                         XrInstance instance,
 	                         XrSession session,
 	                         XrSystemId system,
-	                         const GraphicsConfig& config,
-	                         unsigned width,
-	                         unsigned height,
-	                         int dxgi_format,
 	                         EyeSwapchain out_eyes[2])
 	{
 		// Enumerate the runtime's supported colour formats for this session.

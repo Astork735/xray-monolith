@@ -1822,7 +1822,7 @@ CClimableObject* CActor::VrLadder()
 	}
 	// A ladder a hand holds is kept after the hand lets go, so the body hangs
 	// there while the other hand reaches for the next rung.
-	if (m_vr_pickup.climb_hand >= 0)
+	if (VrHandOf(*this, vr::Holding::Rung) >= 0)
 		if (auto* held = smart_cast<CClimableObject*>(Level().Objects.net_Find(m_vr_pickup.climb_ladder)))
 		{
 			m_vr_ladder_id = held->ID();
@@ -1874,7 +1874,7 @@ void CActor::VrClimbLadder(CClimableObject* ladder)
 		if (m_vr_hand_climbing) { movement->SetApplyGravity(TRUE); m_vr_hand_climbing = false; }
 		return;
 	}
-	const bool by_hand = m_vr_pickup.climb_hand >= 0;
+	const bool by_hand = VrHandOf(*this, vr::Holding::Rung) >= 0;
 	// The hand's pull, or the stick: forward climbs up, or down while
 	// looking clearly down (as on the desktop); back the other way.
 	float speed = by_hand ? (Device.fTimeDelta > 0.001f ? pulled / Device.fTimeDelta : 0.f) : 0.f;
@@ -1911,7 +1911,7 @@ void CActor::VrClimbLadder(CClimableObject* ladder)
 		m_vr_hand_climbing = false;
 		m_vr_ladder_id = u16(-1);
 		m_vr_ladder_rearm = false;
-		m_vr_pickup.climb_hand = -1;
+		VrHandsLetGoOf(*this, vr::Holding::Rung);
 		return;
 	}
 	Fvector velocity; velocity.set(0.f, by_hand ? 0.f : speed, 0.f);
@@ -1950,7 +1950,7 @@ void CActor::VrClimbLadder(CClimableObject* ladder)
 
 bool CActor::VrLadderDirection(Fvector& direction)
 {
-	if (m_vr_pickup.climb_hand < 0 || m_vr_pickup.climb_ladder == u16(-1)) return false;
+	if (VrHandOf(*this, vr::Holding::Rung) < 0 || m_vr_pickup.climb_ladder == u16(-1)) return false;
 	CObject* ladder = Level().Objects.net_Find(m_vr_pickup.climb_ladder);
 	if (!ladder) return false;
 	direction.sub(ladder->Position(), Position());

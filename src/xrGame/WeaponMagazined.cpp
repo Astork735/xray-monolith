@@ -295,7 +295,7 @@ void CWeaponMagazined::Reload()
 {
 	// Direct engine/script reloads still use the native transaction. Flatten
 	// transient VR magazines first so native ammo counts remain authoritative.
-	if (VrBlockReload()) VrPrepareSave();
+	if (VrBlockReload()) VrResetMechanism();
 	inherited::Reload();
 	TryReload();
 }
@@ -480,7 +480,7 @@ void CWeaponMagazined::UnloadMagazine(bool spawn_ammo)
 
 void CWeaponMagazined::ReloadMagazine()
 {
-	if (VrBlockReload()) VrPrepareSave();
+	if (VrBlockReload()) VrResetMechanism();
 	m_needReload = false;
 	m_BriefInfo_CalcFrame = 0;
 

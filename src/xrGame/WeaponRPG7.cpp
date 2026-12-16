@@ -33,6 +33,10 @@ bool CWeaponRPG7::AllowBore()
 void CWeaponRPG7::FireTrace(const Fvector& P, const Fvector& D)
 {
 	inherited::FireTrace(P, D);
+	// The rocket leaves with the round it spends, in one step: launched at
+	// the state switch, a later update (one VR could cancel, the tracked
+	// launcher lost) spent it, and a save kept the round of a fired rocket.
+	LaunchLoadedRocket();
 	UpdateMissileVisibility();
 }
 
@@ -89,6 +93,17 @@ void CWeaponRPG7::ReloadMagazine()
 		CRocketLauncher::SpawnRocket(m_sRocketSection.c_str(), this);
 }
 
+bool CWeaponRPG7::VrLoadShell()
+{
+	// One rocket from the inventory, and the rocket the tube launches, as
+	// ReloadMagazine gives it.
+	if (!inherited::VrLoadShell()) return false;
+	if (!getRocketCount())
+		CRocketLauncher::SpawnRocket(m_sRocketSection.c_str(), this);
+	UpdateMissileVisibility();
+	return true;
+}
+
 void CWeaponRPG7::SwitchState(u32 S)
 {
 	inherited::SwitchState(S);
@@ -107,7 +122,10 @@ void CWeaponRPG7::switch2_Fire()
 	m_iShotNum = 0;
 	m_bFireSingleShot = true;
 	bWorking = false;
+}
 
+void CWeaponRPG7::LaunchLoadedRocket()
+{
 	if (GetState() == eFire && getRocketCount())
 	{
 		Fvector p1, d1, p;

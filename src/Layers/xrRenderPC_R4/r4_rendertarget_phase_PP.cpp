@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "r4_rendertarget.h"
+#include "../../xrEngine/Vr/vr_frame_work.h"
 
 void CRenderTarget::u_calc_tc_noise(Fvector2& p0, Fvector2& p1)
 {
@@ -10,7 +11,11 @@ void CRenderTarget::u_calc_tc_noise(Fvector2& p0, Fvector2& p1)
 	VERIFY2(tw && th, "Noise scale can't be zero in any way");
 
 	// calculate shift from FPSes
-	im_noise_time -= Device.fTimeDelta;
+	// Once a frame: each VR eye and the scope's view draw this too, and each
+	// took the frame's time (the grain changed 2-3 times as fast, and could
+	// differ between the eyes).
+	static vr::FrameStep noise_step;
+	im_noise_time -= noise_step.Take(Device.dwFrame, Device.fTimeDelta);
 	if (im_noise_time < 0)
 	{
 		im_noise_shift_w = ::Random.randI(tw ? tw : 1);

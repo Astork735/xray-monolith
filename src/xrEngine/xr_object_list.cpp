@@ -4,6 +4,7 @@
 
 #include "xrSheduler.h"
 #include "xr_object_list.h"
+#include "Vr/vr_performance.h"
 #include "std_classes.h"
 
 #include "xr_object.h"
@@ -125,7 +126,16 @@ void CObjectList::SingleUpdate(CObject* O)
 
 	// Msg ("[%d][0x%08x]IAmNotACrowAnyMore (CObjectList::SingleUpdate)", Device.dwFrame, fast_dynamic_cast<void*>(O));
 
+	// VR capture: a slow object update is named (destruction is deferred to
+	// the end of the list's update, so the object is still there after it).
+	const std::int64_t perf_start = vr::PerfNow();
 	O->UpdateCL();
+	vr::PerfSlowCheck(vr::PerfStage::SimObjects, perf_start, [&] {
+		static string128 name;
+		xr_sprintf(name, "%s [%s]", O->cName().c_str() ? O->cName().c_str() : "?",
+			O->cNameSect().c_str() ? O->cNameSect().c_str() : "?");
+		return name;
+	});
 #ifdef DEBUG
 	VERIFY3(O->dbg_update_cl == Device.dwFrame, "Broken sequence of calls to 'UpdateCL'", *O->cName());
 #endif

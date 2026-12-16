@@ -13,8 +13,10 @@
 // the page when it becomes resident again after eviction.
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace blood
@@ -112,10 +114,14 @@ inline void PageUv(const Vec& p, const PageKey& k, float tile, float& u, float& 
 // pool on a board would also show on the floor beside it, a few centimetres
 // lower but inside the same page box. Every stained texel records the height
 // (along the page's main axis) of the surface its stain landed on, and is
-// not drawn on surfaces more than kHeightTolerance behind it (in front of
-// it, grass blades and litter still take the blood). Stored in the page's
-// alpha as 1..255 over the slab; 0 means unknown (drawn anywhere in the box).
+// not drawn on surfaces more than kHeightTolerance behind it, nor more than
+// kFrontTolerance in front of it: stains land on the static level only, and
+// a hand, a boot or a body held a few centimetres over a pool is not in the
+// blood (only what rests in it, its lowest centimetre or so; grass over a
+// floor stain is the exception, blood_decal.ps). Stored in the page's alpha
+// as 1..255 over the slab; 0 means unknown (drawn anywhere in the box).
 constexpr float kHeightTolerance = 0.03f;
+constexpr float kFrontTolerance = 0.02f;
 // Position of the slab's lower boundary along the main axis.
 inline float SlabLow(const PageKey& k, float tile) { return float(k.w)*SlabSize(tile) + SlabOrigin(tile); }
 // 0..1 across the page's slab (outside: the plane leaves the slab there).
@@ -269,33 +275,47 @@ inline Splat ShapeFromImpact(const Vec& pos, const Vec& normal, const Vec& veloc
 }
 
 // Extent of a splat's stamp from its centre (m): along the travel direction,
-// with room for splash satellites, a run's bead and a smear's ragged tail;
-// and across it. The stamp shader works in radii of the same quad.
+// and across it. The stamp shader (blood_stamp.ps) works in radii of the
+// same quad, and every bound holds the farthest its shape reaches: a shape
+// past its quad is cut along the quad's straight edge (square stains).
 inline float MajorExtent(const Splat& s)
 {
     switch (s.kind)
     {
-    case SplatSplash: return s.radius*s.elongation*1.8f;
-    case SplatMist: return s.radius*s.elongation*1.2f;
+    // Satellites up to e*1.7 + 0.28 radii ahead of the centre.
+    case SplatSplash: return s.radius*s.elongation*2.f;
+    // Specks thin out to nothing at 1.2.
+    case SplatMist: return s.radius*s.elongation*1.25f;
+    // From the contact's start to its ragged tail.
     case SplatSmear: return s.radius*(s.elongation + 0.6f);
-    case SplatRun: return s.radius*(s.elongation + 2.f);
-    default: return s.radius*s.elongation*1.3f;
+    // The bead: centred e + 0.2 ahead, 2 radii long.
+    case SplatRun: return s.radius*(s.elongation + 2.25f);
+    // Rim noise (+0.39) and the floor's relief (+0.18).
+    case SplatPool: return s.radius*s.elongation*1.6f;
+    // Droplet: rim up to 1.21, its satellites to 1.32.
+    default: return s.radius*s.elongation*1.35f;
     }
 }
 inline float MinorExtent(const Splat& s)
 {
     switch (s.kind)
     {
-    case SplatMist: return s.radius*1.2f;
+    case SplatMist: return s.radius*1.25f;
+    // The bead (1.6) off the run's meander (0.3).
     case SplatRun: return s.radius*2.f;
-    default: return s.radius*1.3f;
+    case SplatPool: return s.radius*1.6f;
+    case SplatSmear: return s.radius*1.3f;
+    // Droplets and splashes: the rim, up to 1.21.
+    default: return s.radius*1.25f;
     }
 }
 
 // Stamp rectangle of a splat in a page: centre, major half-axis (along the
 // travel direction) and minor half-axis, all in page texture coordinates.
+// `pad` (m) widens both half-axes: room for the stamp's anti-aliased edge (a
+// texel or so) on stains only a few texels across.
 struct StampQuad { float cu, cv, au, av, bu, bv; };
-inline StampQuad QuadInPage(const Splat& s, const PageKey& k, float tile)
+inline StampQuad QuadInPage(const Splat& s, const PageKey& k, float tile, float pad = 0.f)
 {
     StampQuad q;
     PageUv(s.pos, k, tile, q.cu, q.cv);
@@ -303,8 +323,8 @@ inline StampQuad QuadInPage(const Splat& s, const PageKey& k, float tile)
     float du = Comp(s.dir, t1), dv = Comp(s.dir, t2);
     const float l = std::sqrt(du*du + dv*dv);
     if (l < 1e-3f) { du = 1; dv = 0; } else { du /= l; dv /= l; }
-    const float major = MajorExtent(s)/tile;
-    const float minor = MinorExtent(s)/tile;
+    const float major = (MajorExtent(s) + pad)/tile;
+    const float minor = (MinorExtent(s) + pad)/tile;
     q.au = du*major; q.av = dv*major;
     q.bu = -dv*minor; q.bv = du*minor;
     return q;
@@ -391,7 +411,11 @@ public:
 
     // Records a splat on a page, creating the page record if needed.
     // `evicted_slot` reports a resident slot freed to make room (-1 if none).
-    int Deposit(const PageKey& key, const Splat& s, float tile, const Vec& camera, int& evicted_slot)
+    // `drawn`, if given, receives what to stamp on the resident page so that
+    // it matches what a restore replays: the splat itself, or the pool it
+    // joined or became (stamped with the maximum blend, so it grows).
+    int Deposit(const PageKey& key, const Splat& s, float tile, const Vec& camera, int& evicted_slot,
+                Splat* drawn = nullptr)
     {
         evicted_slot = -1;
         int id = Find(key);
@@ -404,14 +428,10 @@ public:
             r.lo = r.hi = along;
         }
         PageRecord& r = m_records[id];
-        AddToLog(r, s);
-        const float along = Comp(s.pos, MainAxis(key.axis));
-        const float n_along = std::fabs(Comp(s.normal, MainAxis(key.axis)));
-        const float spread = s.radius*s.elongation*std::sqrt(std::max(0.f, 1.f - n_along*n_along));
-        r.lo = std::min(r.lo, along - spread);
-        r.hi = std::max(r.hi, along + spread);
+        const int merged = AddToLog(r, s, tile);
+        if (drawn) *drawn = merged >= 0 && r.log[merged].kind == SplatPool ? r.log[merged] : s;
         r.last_deposit = std::max(r.last_deposit, s.time);
-        GrowStained(r, s, tile);
+        Extend(r, s, tile);
         return id;
     }
 
@@ -475,6 +495,21 @@ private:
         r.v0 = std::min(r.v0, Clamp(q.cv - ev, 0.f, 1.f)); r.v1 = std::max(r.v1, Clamp(q.cv + ev, 0.f, 1.f));
     }
 
+    // Grows the page's bounds (its extent along the axis and its stained
+    // rectangle) to hold a splat: one deposited, or a logged one that grew by
+    // a merge. A restore replays the log, and the decal box is cut to these
+    // bounds: a splat outside them shows with straight edges.
+    static void Extend(PageRecord& r, const Splat& s, float tile)
+    {
+        const int main = MainAxis(r.key.axis);
+        const float along = Comp(s.pos, main);
+        const float n_along = std::fabs(Comp(s.normal, main));
+        const float spread = MajorExtent(s)*std::sqrt(std::max(0.f, 1.f - n_along*n_along));
+        r.lo = std::min(r.lo, along - spread);
+        r.hi = std::max(r.hi, along + spread);
+        GrowStained(r, s, tile);
+    }
+
     int Allocate(const PageKey& key)
     {
         int id;
@@ -525,15 +560,23 @@ private:
         return slot;
     }
 
-    void AddToLog(PageRecord& r, const Splat& s)
+    // Logs a splat; returns the index of the logged splat it merged into (its
+    // bounds already grown), or -1 if it was logged as a splat of its own.
+    int AddToLog(PageRecord& r, const Splat& s, float tile)
     {
         const float max_radius = ShapeParams().max_radius;
-        for (Splat& o : r.log)
+        for (size_t i = 0; i < r.log.size(); ++i)
         {
+            Splat& o = r.log[i];
             // The next segment of a run extends the run already logged.
             if (s.kind == SplatRun)
             {
-                if (o.kind == SplatRun && s.group != 0 && o.group == s.group) { ExtendRun(o, s); return; }
+                if (o.kind == SplatRun && s.group != 0 && o.group == s.group)
+                {
+                    ExtendRun(o, s);
+                    Extend(r, o, tile);
+                    return int(i);
+                }
                 continue;
             }
             // Every wipe is its own mark; runs only grow by their segments.
@@ -544,7 +587,8 @@ private:
             {
                 o.radius = std::min(std::sqrt(o.radius*o.radius + s.radius*s.radius*s.elongation), max_radius);
                 o.time = std::max(o.time, s.time);
-                return;
+                Extend(r, o, tile);
+                return int(i);
             }
             // A splat landing on an earlier one merges into it (repeated hits
             // on one spot thicken the stain instead of filling the log).
@@ -562,16 +606,18 @@ private:
                 {
                     o.kind = SplatPool; o.amount = 1.f; o.elongation = 1.f;
                 }
-                return;
+                Extend(r, o, tile);
+                return int(i);
             }
         }
-        if (int(r.log.size()) >= m_limits.log_capacity && !r.log.empty()) Coalesce(r);
+        if (int(r.log.size()) >= m_limits.log_capacity && !r.log.empty()) Coalesce(r, tile);
         r.log.push_back(s);
+        return -1;
     }
 
     // Log full: the oldest splat merges with its nearest neighbour into one
     // wider stain of the same total area, shaped like the larger of the two.
-    static void Coalesce(PageRecord& r)
+    static void Coalesce(PageRecord& r, float tile)
     {
         size_t oldest = 0;
         for (size_t i = 1; i < r.log.size(); ++i) if (r.log[i].time < r.log[oldest].time) oldest = i;
@@ -595,6 +641,7 @@ private:
         merged.time = std::max(a.time, b.time);
         r.log[nearest] = merged;
         r.log.erase(r.log.begin() + long(oldest));
+        Extend(r, merged, tile);
     }
 
     StoreLimits m_limits;
@@ -604,6 +651,112 @@ private:
     std::vector<int> m_slot_owner;
     int m_live = 0;
 };
+
+// ---------------------------------------------------------------- residency
+// Metres of hysteresis round the nearest-N cut (SelectResident).
+constexpr float kResidencyMargin = 5.f;
+
+// Squared distance from a point to a page's box: its tile, and the extent of
+// its stained surface along the axis.
+inline float PageDistanceSq(const PageRecord& r, const Vec& p, float tile)
+{
+    const int main = MainAxis(r.key.axis);
+    int t1, t2; TangentAxes(main, t1, t2);
+    float lo[3], hi[3];
+    lo[t1] = float(r.key.u)*tile; hi[t1] = lo[t1] + tile;
+    lo[t2] = float(r.key.v)*tile; hi[t2] = lo[t2] + tile;
+    lo[main] = r.lo; hi[main] = r.hi;
+    float d2 = 0;
+    for (int i = 0; i < 3; ++i)
+    {
+        const float c = Comp(p, i);
+        const float d = c < lo[i] ? lo[i] - c : (c > hi[i] ? c - hi[i] : 0.f);
+        d2 += d*d;
+    }
+    return d2;
+}
+
+struct ResidencyResult
+{
+    std::vector<int> visible;   // records to draw this frame
+    std::vector<int> restores;  // slots taken fresh: clear them and replay their owner's log
+    int wanted = 0;             // pages among the nearest `slots` in range
+    int missing = 0;            // of those, not resident yet (waiting for a restore)
+    std::vector<std::pair<float, int>> candidates;  // scratch: (distance², record) in range
+};
+
+// The pages to draw and the slots to restore this frame. The nearest `slots`
+// pages within `range` are wanted resident: those resident are drawn, and up
+// to `max_restores` of the others (nearest first) take a slot, a free one or
+// that of the resident page least worth keeping (PageStore::Acquire: out of
+// range first, then the farthest). Resident pages beyond that cut, by up to
+// kResidencyMargin, keep their slots (and are drawn) until a wanted page
+// needs one, so walking about does not churn restores.
+inline void SelectResident(PageStore& store, const Vec& camera, float range, float tile, uint32_t frame,
+                           int max_restores, ResidencyResult& out)
+{
+    out.visible.clear();
+    out.restores.clear();
+    out.missing = 0;
+    std::vector<std::pair<float, int>>& candidates = out.candidates;
+    candidates.clear();
+    const float range_sq = range*range;
+    for (int id = 0; id < store.RecordCount(); ++id)
+    {
+        const PageRecord& r = store.Record(id);
+        if (!r.used) continue;
+        const float d2 = PageDistanceSq(r, camera, tile);
+        if (d2 <= range_sq) candidates.push_back({d2, id});
+    }
+    const size_t slots = size_t(std::max(store.Limits().slots, 0));
+    const size_t wanted = std::min(candidates.size(), slots);
+    out.wanted = int(wanted);
+    // Sorted only as far as it is read: the nearest `slots` (restored nearest
+    // first, drawn in that order), then the pages within the margin past the
+    // cut. After a fight thousands of pages can be in range for 128 slots;
+    // sorting them all every frame was most of the CPU time. (distance², id)
+    // pairs are all distinct, so the order is the same as a full sort's.
+    const auto first = candidates.begin();
+    if (candidates.size() > wanted) std::nth_element(first, first + std::ptrdiff_t(wanted), candidates.end());
+    std::sort(first, first + std::ptrdiff_t(wanted));
+    float keep_sq = range_sq;
+    if (candidates.size() > slots && slots > 0)
+    {
+        const float cut = std::sqrt(candidates[slots - 1].first);
+        keep_sq = (cut + kResidencyMargin)*(cut + kResidencyMargin);
+        const auto kept = std::partition(first + std::ptrdiff_t(wanted), candidates.end(),
+                                         [keep_sq](const std::pair<float, int>& c) { return c.first <= keep_sq; });
+        std::sort(first + std::ptrdiff_t(wanted), kept);
+    }
+    bool fresh = false;
+    // Wanted and resident: drawn, and marked so no restore takes the slot.
+    for (size_t i = 0; i < wanted; ++i)
+    {
+        const int id = candidates[i].second;
+        if (store.Record(id).slot < 0) continue;
+        store.Acquire(id, frame, camera, tile, fresh);
+        out.visible.push_back(id);
+    }
+    // Wanted, not resident: restored, nearest first.
+    int restores = 0;
+    for (size_t i = 0; i < wanted; ++i)
+    {
+        const int id = candidates[i].second;
+        if (store.Record(id).slot >= 0) continue;
+        const int slot = restores < max_restores ? store.Acquire(id, frame, camera, tile, fresh) : -1;
+        if (slot < 0) { ++out.missing; continue; }
+        if (fresh) { out.restores.push_back(slot); ++restores; }
+        out.visible.push_back(id);
+    }
+    // Beyond the cut but within the margin: drawn while they keep their slots.
+    for (size_t i = wanted; i < candidates.size() && candidates[i].first <= keep_sq; ++i)
+    {
+        const int id = candidates[i].second;
+        if (store.Record(id).slot < 0) continue;
+        store.Acquire(id, frame, camera, tile, fresh);
+        out.visible.push_back(id);
+    }
+}
 
 // ---------------------------------------------------------------- hits
 // Rejects a repeated report of one wound (same victim and bone in the same
@@ -649,6 +802,9 @@ struct Backoff
         if (under >= 120 && level > 0) { --level; under = 0; }
     }
     float Scale() const { static const float s[kLevels] = {1.f, 0.6f, 0.35f, 0.2f}; return s[level]; }
+    // The same steps above a floor: under load blood thins out, it is never
+    // all but gone.
+    float Scale(float floor) const { return floor + (1.f - floor)*Scale(); }
 };
 
 struct Quality

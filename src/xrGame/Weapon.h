@@ -60,7 +60,7 @@ class CWeapon : public CHudItemObject,
     friend class CVrWeaponInteraction;
 private:
 	typedef CHudItemObject inherited;
-    mutable CVrWeaponInteraction* m_vr_interaction = nullptr;
+    CVrWeaponInteraction* m_vr_interaction = nullptr;
 
 public:
 	CWeapon();
@@ -98,11 +98,15 @@ public:
     virtual void VrInteract(CActor& actor);
     virtual bool VrHolsterGrabDistance(CActor& actor, const Fvector& hand, float& distance) const;
     virtual void VrReleaseInactiveHeld();
-    virtual bool VrLeftHandBusy() const;
-    virtual void VrPrepareSave();
-    // As VrPrepareSave for a weapon leaving the hand (a drop): the same ammo
-    // normalization, keeping its measured model.
-    void VrPrepareDrop();
+    virtual bool VrSupportBusy() const;
+    // VR state resolved into ordinary ammunition (CVrWeaponInteraction):
+    // a native mechanism takes over (a reload, an upgrade, the launcher
+    // switch, the weapon destroyed); the mechanism is set up again after.
+    virtual void VrResetMechanism();
+    // The weapon leaves the player (a drop): a magazine the support hand grips
+    // stays in it, and the measured model stays for the next pickup.
+    void VrLeaveInventory();
+    // A save: the weapon stays as the player holds it afterwards.
     virtual void VrPrepareSnapshot();
     bool VrModularAttachments() const { return m_modular_attachments; }
     bool VrCanFire() const;
@@ -143,6 +147,9 @@ public:
     void VrDropActionShotLayers();
     virtual bool VrHasShell();
     virtual bool VrLoadShell();
+    // VR's derivation found how a round goes into this launcher: the hand
+    // loads it (CVrWeaponInteraction::LauncherLoadsByHand).
+    bool VrLauncherByHand() const;
     // The weapon's single-cartridge loading sound, for a shell loaded by hand.
     bool VrPlayShellSound();
     // The surfaces a hand (0 left, 1 right) closes on: see
@@ -153,6 +160,8 @@ public:
     // Letting go at the holster now puts it back (its ring shows only then).
     bool VrHolsterArmed() const;
     bool VrSupportHandOverride(Fmatrix& grip) const;
+    // The hand carrying it alone by its own fore-end hold: drawn on that hold.
+    bool VrCarriedHandOverride(Fmatrix& grip) const;
     int VrWeaponHand() const;
     bool VrPrepare();
     void VrRenderSight();
@@ -174,7 +183,14 @@ public:
     bool VrFillingMagazine() const;
     bool VrDeferShellDrop() const;
     void VrCartridgeFired();
-    CVrWeaponInteraction* VrInteraction() const;
+    // The weapon's VR interaction, if it has one: a lookup, never made here,
+    // so render and capability queries cost the same every call.
+    CVrWeaponInteraction* VrInteraction() const { return m_vr_interaction; }
+    // Makes it (once) for a weapon the local VR player holds or carries;
+    // otherwise returns what there is. Called where weapons are updated: the
+    // player taking it (OnH_A_Chield), each frame for every inventory weapon
+    // (UpdateVrWeapons) and the active one's VrInteract.
+    CVrWeaponInteraction* VrCreateInteraction();
     virtual bool VrPhysicalMechanismAvailable() const { return true; }
     virtual bool VrUsesGenericInteraction() const { return true; }
 

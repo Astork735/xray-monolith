@@ -12,6 +12,11 @@ public:
 	~CBlood();
 
 	bool Ready() const { return m_ready; }
+	// Whether its particles and decals can be drawn now: ready, and no MSAA
+	// (which can come on while a level is loaded: reset_end, leaving VR for
+	// the desktop). The game sends blood here only then, else it draws the
+	// stock wallmarks (CRender::blood_active), so no hit goes without blood.
+	bool CanDraw() const;
 	void Emit(const BloodEmit& e);
 	void Splat(const BloodSplatRequest& s);
 	void Clear();
@@ -67,11 +72,9 @@ private:
 	xr_vector<PendingSplat> m_pending;
 	xr_vector<BloodEmit> m_frame_emits;
 	xr_vector<Stamp> m_stamps;
-	xr_vector<int> m_restore;		// slots to clear and replay
-	xr_vector<int> m_visible;		// records drawn this frame
+	// Records drawn this frame, and slots to clear and replay (SelectResident).
+	blood::ResidencyResult m_residency;
 	xr_vector<float> m_slot_flow_time;	// last fluid step of each slot
-	xr_vector<std::pair<float, int>> m_candidates;	// per-frame scratch
-	xr_vector<int> m_margin;		// resident pages kept only by the residency margin
 	xr_vector<PendingSplat> m_due;
 	xr_vector<u8> m_restoring, m_dirty;
 	xr_vector<u8> m_mips_due;		// slices changed since their mips were built
@@ -104,6 +107,10 @@ private:
 	ID3D11Buffer* m_args_readback[3] = {};
 	bool m_dead_initialised = false;
 	u32 m_alive_estimate = 0;
+	// Simulation time until every droplet has landed: none alive after it, so
+	// the step and the draw are skipped (most frames: blood flies for a second).
+	float m_droplets_left = 0;
+	bool m_droplets_live = false;	// stepped this frame: there is something to draw
 
 	ref_cs m_cs_emit, m_cs_sim, m_cs_flow;
 	IBlender* m_b_stamp = nullptr;
@@ -119,5 +126,9 @@ private:
 	int m_bench_left = 0, m_bench_frames = 0;
 	float m_bench_cpu = 0, m_bench_gpu = 0;
 	float m_report_time = 0;
-	u32 m_stats_splats = 0, m_stats_stamps = 0, m_stats_restores = 0;
+	u32 m_stats_splats = 0, m_stats_stamps = 0, m_stats_restores = 0, m_stats_flow = 0, m_stats_mips = 0;
+	// GPU page work over the report window: average, and the worst frame by
+	// stage (GpuTimer sections), to tell steady cost from single heavy frames.
+	float m_update_sum = 0, m_update_peak[5] = {};	// update; stamps, flow, mips, droplet step
+	int m_update_samples = 0;
 };

@@ -63,6 +63,7 @@ static void UpdateVrWield(CActor& actor)
         return;
     case vr::WieldStep::Cancel:
         // Its claim (set while it waited in the hand) lapses: UpdateHandClaim.
+        VrHands(actor).LetGoOf(vr::Holding::Weapon,weapon->ID());
         break;
     case vr::WieldStep::HoldHand:
         weapon->VrSetWeaponHand(pickup.wield_hand);
@@ -77,6 +78,7 @@ static void UpdateVrWield(CActor& actor)
         }
         // Holstered on that hand's side, not drawn: no claim on the hand.
         if (CVrWeaponInteraction* vr=weapon->VrInteraction()) vr->SetWeaponHand(pickup.wield_hand,false);
+        VrHands(actor).LetGoOf(vr::Holding::Weapon,weapon->ID());
         break;
     case vr::WieldStep::Adopt:
         // The game's own pickup already drew it (a free slot is activated,
@@ -158,10 +160,15 @@ struct VrPrewarmed
     bool ready=false;
 };
 xr_vector<VrPrewarmed> g_vr_prewarmed;
+// The holstered weapons last prewarmed (VrPrewarmHolsters), by object id:
+// cleared with the cache, or a reloaded game giving the same ids to the
+// same holsters skipped their prewarm.
+u16 g_vr_prewarm_holster_seen[2]{u16(-1),u16(-1)};
 u32 g_vr_prewarm_frame=u32(-1);
-// Two models at most (a GAMMA rifle's textures are 10-90 MB), each kept
-// 10 s after the last frame a hand or the pointer was on it.
-constexpr size_t vr_prewarm_max=2;
+// Three models at most (a GAMMA rifle's textures are 10-90 MB), each kept
+// 10 s after the last frame a hand, the pointer or a new holster was on it:
+// a weapon just put in a holster and the two a hand and the pointer are on.
+constexpr size_t vr_prewarm_max=3;
 constexpr u32 vr_prewarm_keep_ms=10000;
 // The pointer must rest on a weapon this long before it counts as intent.
 constexpr u32 vr_prewarm_dwell_ms=200;
@@ -259,6 +266,7 @@ void VrPrewarmWait(LPCSTR visual, LPCSTR object)
     entry->ready=true;
     VrNoteWork("waited for its textures, still loading in the background",object,timer.GetElapsed_sec()*1000.f);
 }
+static bool VrPrewarmHud(CWeapon& weapon);
 void VrPrewarmNear(CActor& actor, bool controls, const bool tracked[2], const Fmatrix hands[2])
 {
     VrPrewarmUpdate();
@@ -310,17 +318,74 @@ void VrPrewarmNear(CActor& actor, bool controls, const bool tracked[2], const Fm
         if (nearest) consider(nearest,best);
     }
     std::sort(found,found+count,[](const Candidate& a, const Candidate& b) { return a.distance<b.distance; });
-    for (int n=0;n<count;++n)
+    for (int n=0;n<count;++n) VrPrewarmHud(*found[n].weapon);
+}
+static bool VrPrewarmHud(CWeapon& weapon)
+{
+    const shared_str& hud=weapon.HudSection();
+    if (!pSettings->section_exist(hud) || !pSettings->line_exist(hud,"item_visual")) return false;
+    const shared_str visual=pSettings->r_string(hud,"item_visual");
+    VrPrewarmVisual(visual,weapon.cNameSect().c_str());
+    return VrPrewarmFind(visual.c_str())!=nullptr;
+}
+static void VrPrewarmHolsters(CActor& actor)
+{
+    // A weapon put in a holster from the backpack (the inventory menu) is
+    // often drawn a second later, before the once-a-second preparation of
+    // holstered weapons reaches it: its HUD model was then made on the draw,
+    // its textures loaded there (a GAMMA TT-33's 75 MB stalled 451 ms). So a
+    // weapon new in a holster starts its textures loading at once. Only when
+    // a holster's weapon changes: those kept there are not held loaded.
+    u16 (&seen)[2]=g_vr_prewarm_holster_seen;
+    const u16 slots[2]{INV_SLOT_2,INV_SLOT_3};
+    for (int n=0;n<2;++n)
     {
-        CWeapon& weapon=*found[n].weapon;
-        const shared_str& hud=weapon.HudSection();
-        if (!pSettings->section_exist(hud) || !pSettings->line_exist(hud,"item_visual")) continue;
-        VrPrewarmVisual(pSettings->r_string(hud,"item_visual"),weapon.cNameSect().c_str());
+        auto* weapon=smart_cast<CWeapon*>(actor.inventory().ItemFromSlot(slots[n]));
+        const u16 id=weapon ? weapon->ID() : u16(-1);
+        if (id==seen[n]) continue;
+        // One model a frame (VrPrewarmTakeStep): a holster not started this
+        // frame is tried on the next.
+        if (weapon && weapon!=actor.inventory().ActiveItem() && !VrPrewarmHud(*weapon)) continue;
+        seen[n]=id;
     }
 }
 void VrPrewarmRelease()
 {
     while (!g_vr_prewarmed.empty()) VrPrewarmDrop(g_vr_prewarmed.size()-1);
+    g_vr_prewarm_holster_seen[0]=g_vr_prewarm_holster_seen[1]=u16(-1);
+}
+// A thrown weapon gets the hand's motion once its world physics is live.
+// Off the headset (motion false) it only falls, but a thrown bolt still
+// becomes one that cannot be picked up and expires: the slot's replacement
+// was made when it left the hand.
+static void ServiceVrThrown(CActor::VrPickupState& pickup, bool motion)
+{
+    for (auto& entry:pickup.thrown)
+    {
+        if (entry.id==u16(-1)) continue;
+        auto* thrown=smart_cast<CPhysicsShellHolder*>(Level().Objects.net_Find(entry.id));
+        if (!thrown || int(Device.dwTimeGlobal-entry.expires)>0) entry.id=u16(-1);
+        else if (!thrown->H_Parent() && thrown->PPhysicsShell() && thrown->PPhysicsShell()->isActive())
+        {
+            if (entry.place)
+            {
+                if (motion)
+                {
+                    thrown->PPhysicsShell()->SetGlTransformDynamic(entry.matrix);
+                    thrown->XFORM().set(entry.matrix);
+                    thrown->spatial_move();
+                }
+                if (auto* bolt=smart_cast<CBolt*>(thrown)) bolt->VrPrepareThrown(entry.limited);
+            }
+            if (motion)
+            {
+                thrown->PPhysicsShell()->set_LinearVel(entry.velocity);
+                thrown->PPhysicsShell()->set_AngularVel(entry.angular);
+            }
+            entry.id=u16(-1);
+            entry.place=false;
+        }
+    }
 }
 void UpdateVrWeapons(CActor& actor)
 {
@@ -343,6 +408,7 @@ void UpdateVrWeapons(CActor& actor)
     // VrInteract): a hand's claim lapses once it is no longer on its way.
     VrUpdateHandClaims(actor);
     auto& pickup=actor.m_vr_pickup;
+    VrHandsUpdate(actor);
     if (!g_vr_owns_present)
     {
         ReleaseVrPickup(actor);
@@ -350,22 +416,26 @@ void UpdateVrWeapons(CActor& actor)
         if (pickup.use_pressed) VrUseKey(actor,false);
         if (pickup.native_reload_down) actor.IR_OnKeyboardRelease(kWPN_RELOAD);
         for (int h=0; h<2; ++h) pickup.use_trigger_down[h]=pickup.weapon_grip_armed[h]=false;
-        pickup.pocket_held[0]=pickup.pocket_held[1]=-1;
         pickup.use_pressed=false;
         pickup.native_reload_down=false;
         pickup.native_reload_armed=false;
         pickup.pick_id=u16(-1);
-        pickup.climb_hand=-1;
         actor.m_vr_climb_delta=0.f;
         // Off the headset a carried floor magazine falls; the rest still expire.
         const bool none[2]{};
         const Fmatrix idle[2]{Fidentity,Fidentity};
         UpdateVrFloorMagazines(actor,false,none,idle,none,none,nullptr);
+        ServiceVrThrown(pickup,false);
         for (auto* item : actor.inventory().m_all)
             if (auto* weapon=item->cast_weapon()) weapon->VrInteract(actor);
         VrPrewarmRelease();
         return;
     }
+    // Every weapon the player carries has its interaction before anything this
+    // frame asks for it (VrInteraction only looks): the weapons held when VR
+    // started, and any taken without OnH_A_Chield seeing the player.
+    for (auto* item : actor.inventory().m_all)
+        if (auto* weapon=item->cast_weapon()) weapon->VrCreateInteraction();
     VrPdaUpdate(actor);
     const bool controls_valid=VrControlsFree(actor);
     // Either hand may draw, hold and fire; the other supports. Arrays below
@@ -385,9 +455,17 @@ void UpdateVrWeapons(CActor& actor)
     for (int h=0; h<2; ++h)
     {
         tracked[h]=controls_valid && vr::HandTransform(h,false,hands[h]);
-        grip[h]=tracked[h] && vr::GripHeld(vr::HandSqueeze(h),pickup.grip_held[h]);
-        grip_edge[h]=grip[h] && !pickup.grip_held[h];
-        pickup.grip_held[h]=grip[h];
+        // One rule for a hand out of tracking (ticket 04): losing tracking
+        // never lets go, only opening the hand does. So the closed hand is
+        // read whether or not it is tracked (pickup.grip_held: what holdings
+        // are kept by), and kept as it was while the controls are not the
+        // player's (a menu, a dialog). grip: closed and tracked, for what
+        // needs the hand's place; a grab starts only on a squeeze seen
+        // tracked, never on tracking coming back to a closed hand.
+        const bool held_before=pickup.grip_held[h];
+        if (controls_valid) pickup.grip_held[h]=vr::GripHeld(vr::HandSqueeze(h),held_before);
+        grip[h]=tracked[h] && pickup.grip_held[h];
+        grip_edge[h]=grip[h] && !held_before;
         Fmatrix local;
         const bool local_valid=tracked[h] && body_valid && vr::HandInBody(h,false,local);
         // Smoothed hand velocity, used when a released weapon is thrown.
@@ -405,27 +483,7 @@ void UpdateVrWeapons(CActor& actor)
         if (local_valid) pickup.hand_previous[h]=local;
     }
     UpdateVrWield(actor);
-    // A thrown weapon gets the hand's motion once its world physics is live.
-    for (auto& entry:pickup.thrown)
-    {
-        if (entry.id==u16(-1)) continue;
-        auto* thrown=smart_cast<CPhysicsShellHolder*>(Level().Objects.net_Find(entry.id));
-        if (!thrown || int(Device.dwTimeGlobal-entry.expires)>0) entry.id=u16(-1);
-        else if (!thrown->H_Parent() && thrown->PPhysicsShell() && thrown->PPhysicsShell()->isActive())
-        {
-            if (entry.place)
-            {
-                thrown->PPhysicsShell()->SetGlTransformDynamic(entry.matrix);
-                thrown->XFORM().set(entry.matrix);
-                thrown->spatial_move();
-                if (auto* bolt=smart_cast<CBolt*>(thrown)) bolt->VrPrepareThrown(entry.limited);
-            }
-            thrown->PPhysicsShell()->set_LinearVel(entry.velocity);
-            thrown->PPhysicsShell()->set_AngularVel(entry.angular);
-            entry.id=u16(-1);
-            entry.place=false;
-        }
-    }
+    ServiceVrThrown(pickup,true);
     // A bolt slot emptied by a throw takes the next bolt carried (a new one
     // for unlimited bolts, once it has arrived).
     if (pickup.bolt_refill_until)
@@ -465,7 +523,7 @@ void UpdateVrWeapons(CActor& actor)
         // A squeeze that starts within a holster's reach draws; a hand
         // arriving there already squeezed does not.
         const bool fresh_squeeze=tracked[h] && grip[h] && grip_edge[h] && pickup.weapon_grip_armed[h] &&
-            pickup.grabbed_id[h]==u16(-1) && !VrFloorMagazineHand(h) && pickup.climb_hand!=h;
+            VrHands(actor).Free(vr::SideFromIndex(h));
         float best=FLT_MAX;
         if (fresh_squeeze && !active)
         {
@@ -510,6 +568,7 @@ void UpdateVrWeapons(CActor& actor)
     VrHandItemsUpdate(actor,tracked,grip);
     VrBinocularsUpdate(actor);
     if (controls_valid) VrHeadGestureUpdate(actor,tracked,hands);
+    VrPrewarmHolsters(actor);
     // Sample holstered weapons' first-person grips ahead of the draw, one a
     // second, so drawing does not stall on it.
     if (Device.dwFrame%60==0)
@@ -530,7 +589,7 @@ void UpdateVrWeapons(CActor& actor)
     // next-ammunition key does; the next magazine or shell taken (or the
     // next native reload) holds them. A press begun there is not the reload
     // button, even once the hand has left the pouch with it still held.
-    const bool in_pouch=held_weapon && tracked[support_hand] && !VrHandHoldsItem(actor,support_hand) &&
+    const bool in_pouch=held_weapon && tracked[support_hand] && !VrHandsHoldItem(actor,support_hand) &&
         hands[support_hand].c.distance_to(VrPouchPoint(actor))<=vr_pouch_reach;
     const bool support_button=controls_valid && vr::HandSecondaryButton(support_hand);
     if (support_button && in_pouch && !pickup.pouch_swap_down && !reload_down)
@@ -590,6 +649,8 @@ void UpdateVrWeapons(CActor& actor)
         weapon->VrInteract(actor);
         VrNoteWork("interaction update",weapon->cNameSect().c_str(),interact_timer.GetElapsed_sec()*1000.f);
     }
+    VrHandsNoteSupport(actor);
+    const vr::HandOccupancy& owner=VrHands(actor);
     // A weapon drawn without a grip (inventory, keyboard, a loaded save, a
     // pickup) stays in its hand; letting go of a held grip releases it (see
     // the interaction).
@@ -603,8 +664,8 @@ void UpdateVrWeapons(CActor& actor)
     bool available[2], reach[2], grab[2], at_weapon[2], trigger[2];
     for (int h=0; h<2; ++h)
     {
-        available[h]=tracked[h] && !actor.IsTalking() &&
-            !(holding && (h==held_hand || held_weapon->VrLeftHandBusy()));
+        const vr::Side side=vr::SideFromIndex(h);
+        available[h]=tracked[h] && !actor.IsTalking() && !owner.WorksWeapon(side);
         // A hand at the weapon (on its slide, fore-end, magazine) works the
         // weapon: it starts no grab and no use, though it keeps what it carries.
         // A hand holding a pocket item uses its trigger for that item; one
@@ -615,10 +676,9 @@ void UpdateVrWeapons(CActor& actor)
         // the ground beside the weapon), but points at and uses nothing.
         // `refused` says why not (vr_contact_debug).
         const char* refused=
-            !available[h] ? (actor.IsTalking() ? "talking" : h==held_hand ? "it holds the weapon" : "it supports the weapon") :
-            VrPocketHeld(actor,h) ? "it holds a pocket item" : h==VrMissileHand(actor) ? "it holds a grenade" :
-            h==device_hand ? "it holds the detector or flashlight" : h==pickup.slot_hold_hand ? "it holds a slot item" :
-            h==pickup.bolt_hand ? "it holds a bolt" :
+            !available[h] ? (actor.IsTalking() ? "talking" : owner.Holds(side,vr::Holding::Weapon) ? "it holds the weapon" :
+                !tracked[h] ? "it is not tracked" : "it supports the weapon") :
+            !owner.MayGrab(side) ? vr::HoldingName(owner.Kind(side)) :
             pickup.grabbed_id[h]==u16(-1) && VrHandAtEquipment(actor,hands[h].c,h) ?
                 "it is at the equipment (body slot, holster or pouch)" : nullptr;
         grab[h]=!refused;
@@ -649,13 +709,21 @@ void UpdateVrWeapons(CActor& actor)
     // Ladders: a free hand closing on one climbs it. Free of everything, not
     // only the weapon (available): a hand holding the detector, a pocket
     // item, a grenade, the bolt, a knife or binoculars, or a carried item
-    // neither takes a rung nor keeps one it took (VrHandHoldsItem).
+    // neither takes a rung nor keeps one it took (VrHands MayClimb).
     bool climb_free[2];
-    for (int h=0; h<2; ++h) climb_free[h]=available[h] && !VrHandHoldsItem(actor,h);
-    UpdateVrClimb(actor,climb_free,grip,grip_edge);
+    // The rung held keeps its hand out of tracking while it stays closed.
+    const int climb_before=VrHandOf(actor,vr::Holding::Rung);
+    for (int h=0; h<2; ++h)
+        climb_free[h]=(available[h] || (h==climb_before && !tracked[h])) && owner.MayClimb(vr::SideFromIndex(h));
+    const int climb=UpdateVrClimb(actor,climb_free,pickup.grip_held,grip_edge,climb_before);
+    if (climb!=climb_before)
+    {
+        VrHandsLetGo(actor,climb_before,vr::Holding::Rung);
+        if (climb>=0) VrHandsClaim(actor,climb,vr::Holding::Rung,pickup.climb_ladder);
+    }
     // Physical hands push loose physics objects.
     UpdateVrHandBodies(actor,tracked,hands);
-    if (pickup.climb_hand>=0) available[pickup.climb_hand]=false;
+    if (const int c=VrHandOf(actor,vr::Holding::Rung); c>=0) available[c]=false;
     // The desktop F action: a free hand's trigger, on what that hand points
     // at. The last hand that pulled its trigger points; otherwise the right.
     for (int h=0; h<2; ++h)
@@ -727,4 +795,5 @@ void UpdateVrWeapons(CActor& actor)
     }
     // HUD models of weapons a hand is reaching for, loaded ahead.
     VrPrewarmNear(actor,controls_valid,tracked,hands);
+    VrHandsFinish(actor);
 }

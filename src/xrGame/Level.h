@@ -253,6 +253,7 @@ public:
     bool VrPdaOpen() const override;
     void VrToggleInventory() override;
     bool VrUiPointerActive() const override;
+    unsigned VrUiReceiverGeneration() const override;
     bool VrUiPointer(float u, float v, int button, int right, bool transfer = false) override;
     bool VrUiHandPointer(int hand, float u, float v, bool down) override;
     bool VrOutfitHands() const override;

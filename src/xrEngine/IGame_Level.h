@@ -124,6 +124,10 @@ public:
     virtual bool VrPdaOpen() const { return false; }
     virtual void VrToggleInventory() {}
     virtual bool VrUiPointerActive() const { return false; }
+    // Changes whenever the dialog receiving the pointer may have changed (one
+    // opened, closed or replaced): a click sampled for one dialog is dropped
+    // rather than given to its replacement.
+    virtual unsigned VrUiReceiverGeneration() const { return 0; }
     // button and right: +1 press, -1 release, 0 none (left and right mouse).
     // transfer: a double click at the cursor (quick transfer, use).
     virtual bool VrUiPointer(float u, float v, int button, int right, bool transfer = false) { return false; }

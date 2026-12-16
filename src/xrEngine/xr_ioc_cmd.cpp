@@ -1172,6 +1172,7 @@ void CCC_Register()
     CMD4(CCC_Float, "vr_npc_label_range", &vr_npc_label_range, 0.f, 50.f);
     CMD4(CCC_Float, "vr_cursor_smoothing", &vr_cursor_smoothing, 0.f, 10.f);
     CMD4(CCC_Integer, "vr_shared_shadows", &vr_shared_shadows, 0, 1);
+    CMD4(CCC_Integer, "vr_half_rate", &vr_half_rate, 0, 1);
     CMD4(CCC_Float, "vr_scope_quality", &vr_scope_quality, 0.f, 2.f);
     CMD4(CCC_Integer, "vr_roomscale", &vr_roomscale, 0, 1);
     CMD4(CCC_Float, "vr_torso_deadband", &vr_torso_deadband, 10.f, 120.f);

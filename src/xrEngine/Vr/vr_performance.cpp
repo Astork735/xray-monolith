@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 
 namespace vr
 {
@@ -30,13 +31,25 @@ const char* const names[] = {"wait_frame", "begin_frame", "tracking", "input", "
     "end_frame", "present", "tail", "post_ao", "post_sky", "post_combine", "post_water",
     "post_forward", "post_bloom", "post_scatter", "post_blur", "post_grade", "post_aa", "post_final",
     "light_shadow", "light_accum", "light_volumetric", "light_indirect", "volumetric_blur", "rain_wet",
-    "post_pp", "hom_dry_run"};
+    "post_pp", "hom_dry_run", "geo_hud", "geo_level", "geo_lods", "geo_grass", "wallmarks", "ssfx_sss",
+    "emissive", "sun_cull", "sun_shadow", "sun_grass", "sim_events", "sim_objects", "sim_scheduler",
+    "sim_scripts", "sim_lua_gc", "frame_callback"};
 static_assert(sizeof(names) / sizeof(*names) == PerfStageCount, "Update performance column names");
+const char* const view_names[] = {"right", "scope"};
+// The per-view slot (view_*_ms[view - 1][index]) of a stage recorded in the
+// right eye (view 1) or the scope (view 2); -1 for any other.
+int ViewSlot(unsigned stage, unsigned view)
+{
+    if (view != 1 && view != 2) return -1;
+    for (unsigned i = 0; i < PerfViewStageCount; ++i)
+        if (static_cast<unsigned>(PerfViewStages[i]) == stage) return int(i);
+    return -1;
+}
 struct Event
 {
     ID3D11Query* begin = nullptr;
     ID3D11Query* end = nullptr;
-    unsigned stage = TotalStage;
+    unsigned stage = TotalStage, view = NoView;
     bool ended = false;
 };
 struct Packet
@@ -55,12 +68,24 @@ struct LightQuery
     std::uint64_t generation = 0;
     bool shadowed = false, pending = false;
 };
+// Named slow items of a capture (version 7): enough for several per frame
+// in a bad stretch; the rest are counted, not kept.
+constexpr unsigned SlowCount = 2048;
+struct Slow
+{
+    std::size_t sample = PerfMaxFrames;
+    unsigned stage = 0;
+    float ms = 0;
+    char name[64]{};
+};
 enum class Request { None, Start, Stop };
 struct Capture
 {
     PerfSample samples[PerfMaxFrames];
     Packet packets[PacketCount];
     LightQuery lights[LightQueryCount];
+    Slow slow[SlowCount];
+    unsigned slow_count = 0, slow_dropped = 0;
     ID3D11Device* device = nullptr;
     ID3D11DeviceContext* context = nullptr;
     std::size_t count = 0;
@@ -185,8 +210,10 @@ void PollPacket(Packet& packet)
         return;
     }
     double stages[PerfStageCount]{};
+    double views[2][PerfViewStageCount]{};
     double total = -1;
     std::uint64_t mask = 0;
+    unsigned view_mask = 0;
     for (unsigned i = 0; i < packet.count; ++i)
     {
         UINT64 begin = 0, end = 0;
@@ -205,13 +232,27 @@ void PollPacket(Packet& packet)
         const double elapsed = double(end - begin) * 1000.0 / double(disjoint.Frequency);
         const unsigned stage = packet.events[i].stage;
         if (stage == TotalStage) total = elapsed;
-        else { stages[stage] += elapsed; mask |= std::uint64_t(1) << stage; }
+        else
+        {
+            stages[stage] += elapsed;
+            mask |= std::uint64_t(1) << stage;
+            const unsigned view = packet.events[i].view;
+            const int slot = ViewSlot(stage, view);
+            if (slot >= 0)
+            {
+                views[view - 1][slot] += elapsed;
+                view_mask |= 1u << ((view - 1) * PerfViewStageCount + unsigned(slot));
+            }
+        }
     }
     // An overflowed packet still holds valid events (every one recorded was
     // ended): keep them, and the Overflow state marks the frame as partial.
     std::copy(stages, stages + PerfStageCount, sample->gpu_ms);
+    for (unsigned v = 0; v < 2; ++v)
+        std::copy(views[v], views[v] + PerfViewStageCount, sample->view_gpu_ms[v]);
     sample->gpu_total_ms = total;
     sample->gpu_mask = mask;
+    sample->view_gpu_mask = view_mask;
     if (sample->gpu_state != PerfGpuState::Overflow) sample->gpu_state = PerfGpuState::Ready;
     packet.pending = false;
 }
@@ -266,18 +307,40 @@ void Dump()
     // Msg holds 2048 characters including the prefix.
     char line[2030];
     std::size_t used = 0;
-    Append(line, sizeof(line), used, "capture,%llu,frames,%u,version,5",
-        static_cast<unsigned long long>(capture.generation), static_cast<unsigned>(capture.count));
+    Append(line, sizeof(line), used, "capture,%llu,frames,%u,version,7,slow_dropped,%u",
+        static_cast<unsigned long long>(capture.generation), static_cast<unsigned>(capture.count),
+        capture.slow_dropped);
     Emit(file, line);
+    // The header outgrew one log line in version 6: it starts with "columns"
+    // and goes on in "columns+" lines, each name whole on one of them.
     used = 0;
     Append(line, sizeof(line), used, "columns,sequence,engine_frame,start_ms,interval_ms,elapsed_ms,period_ms,"
         "predicted_time,width,height,should_render,scene_rendered,desktop_active,aborted,wait_result,begin_result,"
         "end_result,gpu_state,gpu_total_ms,cpu_mask,gpu_mask,draws_left,draws_right,draws_scope,shadow_lights,"
         "legacy,cull,lights_point,lights_spot,lights_shadowed,lights_volumetric,hom_tested,hom_hidden,"
         "light_issued,light_tested,light_hidden,shadowed_hidden");
-    for (unsigned stage = 0; stage < PerfStageCount; ++stage) Append(line, sizeof(line), used, ",cpu_%s_ms", names[stage]);
-    for (unsigned stage = 0; stage < PerfStageCount; ++stage) Append(line, sizeof(line), used, ",gpu_%s_ms", names[stage]);
-    if (used < sizeof(line)) Emit(file, line);
+    const auto column = [&](const char* format, const char* a, const char* b) {
+        char name[96];
+        std::snprintf(name, sizeof(name), format, a, b);
+        if (used + std::strlen(name) + 1 >= sizeof(line))
+        {
+            Emit(file, line);
+            used = 0;
+            Append(line, sizeof(line), used, "columns+");
+        }
+        Append(line, sizeof(line), used, ",%s", name);
+    };
+    for (unsigned stage = 0; stage < PerfStageCount; ++stage) column("cpu_%s_ms%s", names[stage], "");
+    for (unsigned stage = 0; stage < PerfStageCount; ++stage) column("gpu_%s_ms%s", names[stage], "");
+    for (unsigned v = 0; v < 2; ++v)
+        for (const char* kind : {"cpu", "gpu"})
+            for (unsigned i = 0; i < PerfViewStageCount; ++i)
+            {
+                char prefix[32];
+                std::snprintf(prefix, sizeof(prefix), "%s_%s", view_names[v], kind);
+                column("%s_%s_ms", prefix, names[static_cast<unsigned>(PerfViewStages[i])]);
+            }
+    Emit(file, line);
     for (std::size_t i = 0; i < capture.count; ++i)
     {
         const auto& s = capture.samples[i];
@@ -296,7 +359,27 @@ void Dump()
             Append(line, sizeof(line), used, ",%.6f", s.cpu_ms[stage]);
         for (unsigned stage = 0; stage < PerfStageCount; ++stage)
             Append(line, sizeof(line), used, ",%.6f", s.gpu_mask & (std::uint64_t(1) << stage) ? s.gpu_ms[stage] : -1.0);
+        for (unsigned v = 0; v < 2; ++v)
+        {
+            for (unsigned i = 0; i < PerfViewStageCount; ++i)
+                Append(line, sizeof(line), used, ",%.4f",
+                    s.view_cpu_mask & (1u << (v * PerfViewStageCount + i)) ? s.view_cpu_ms[v][i] : -1.0);
+            for (unsigned i = 0; i < PerfViewStageCount; ++i)
+                Append(line, sizeof(line), used, ",%.4f",
+                    s.view_gpu_mask & (1u << (v * PerfViewStageCount + i)) ? s.view_gpu_ms[v][i] : -1.0);
+        }
         if (used < sizeof(line)) Emit(file, line);
+    }
+    // Version 7: slow items after the frames, by the frame's sequence.
+    for (unsigned i = 0; i < capture.slow_count; ++i)
+    {
+        const auto& item = capture.slow[i];
+        if (item.sample >= capture.count) continue;
+        used = 0;
+        Append(line, sizeof(line), used, "slow,%llu,%s,%.3f,%s",
+            static_cast<unsigned long long>(capture.samples[item.sample].sequence), names[item.stage],
+            double(item.ms), item.name);
+        Emit(file, line);
     }
     used = 0;
     Append(line, sizeof(line), used, "end,%llu", static_cast<unsigned long long>(capture.generation));
@@ -364,6 +447,7 @@ void PerfBeginFrame(unsigned engine_frame)
         capture.cursor = 0;
         capture.previous = 0;
         capture.dumped = false;
+        capture.slow_count = capture.slow_dropped = 0;
         capture.gpu_available = CreateQueries();
         if (!capture.gpu_available) ReleaseQueries(false);
         capture.cull = capture.request_cull;
@@ -481,6 +565,22 @@ void PerfLightQueryEnd(int index)
     capture.context->End(light.query);
     light.pending = true;
 }
+std::int64_t PerfNow() { return frame ? Ticks() : 0; }
+double PerfSince(std::int64_t start) { return start ? Milliseconds(Ticks() - start) : 0.0; }
+void PerfSlowItem(PerfStage stage, double ms, const char* name)
+{
+    if (!frame || static_cast<unsigned>(stage) >= PerfStageCount) return;
+    if (capture.slow_count == SlowCount) { ++capture.slow_dropped; return; }
+    auto& item = capture.slow[capture.slow_count++];
+    item.sample = std::size_t(frame - capture.samples);
+    item.stage = static_cast<unsigned>(stage);
+    item.ms = float(ms);
+    // One CSV field: separators and control characters become spaces.
+    std::size_t n = 0;
+    for (const char* c = name ? name : "?"; *c && n + 1 < sizeof(item.name); ++c)
+        item.name[n++] = (*c == ',' || static_cast<unsigned char>(*c) < 32) ? ' ' : *c;
+    item.name[n] = 0;
+}
 void PerfSetLegacy(bool value) { capture.legacy = value; }
 bool PerfLegacy() { return capture.legacy; }
 void PerfSetPredicateHint(bool value) { capture.predicate_hint = value; }
@@ -503,6 +603,7 @@ PerfScope::PerfScope(PerfStage stage, bool gpu) : m_stage(static_cast<unsigned>(
         m_event = int(packet.count++);
         auto& event = packet.events[m_event];
         event.stage = m_stage;
+        event.view = m_view;
         event.ended = false;
         capture.context->End(event.begin);
     }
@@ -511,8 +612,15 @@ PerfScope::~PerfScope()
 {
     if (!frame || m_sample >= PerfMaxFrames || frame != &capture.samples[m_sample] ||
         m_generation != capture.generation) return;
-    frame->cpu_ms[m_stage] += Milliseconds(Ticks() - m_start);
+    const double elapsed = Milliseconds(Ticks() - m_start);
+    frame->cpu_ms[m_stage] += elapsed;
     frame->cpu_mask |= std::uint64_t(1) << m_stage;
+    const int slot = ViewSlot(m_stage, m_view);
+    if (slot >= 0)
+    {
+        frame->view_cpu_ms[m_view - 1][slot] += elapsed;
+        frame->view_cpu_mask |= 1u << ((m_view - 1) * PerfViewStageCount + unsigned(slot));
+    }
     if (m_event >= 0 && m_device_generation == capture.device_generation &&
         capture.active_packet == m_packet)
     {
@@ -534,6 +642,19 @@ PerfViewScope::~PerfViewScope()
         view = m_previous;
 }
 #ifdef XR_VR_TEST
+const PerfSlow* PerfSlowItems(std::size_t& count)
+{
+    static PerfSlow copy[SlowCount];
+    for (unsigned i = 0; i < capture.slow_count; ++i)
+    {
+        copy[i].sample = capture.slow[i].sample;
+        copy[i].stage = capture.slow[i].stage;
+        copy[i].ms = capture.slow[i].ms;
+        std::memcpy(copy[i].name, capture.slow[i].name, sizeof(copy[i].name));
+    }
+    count = capture.slow_count;
+    return copy;
+}
 const PerfSample* PerfSamples(std::size_t& count) { count = capture.count; return capture.samples; }
 void PerfResetForTests()
 {
@@ -541,6 +662,7 @@ void PerfResetForTests()
     PerfDetach();
     ++capture.generation;
     capture.count = 0;
+    capture.slow_count = capture.slow_dropped = 0;
     capture.request = Request::None;
     capture.dumped = false;
     capture.previous = 0;
@@ -576,11 +698,15 @@ void PerfSetLegacy(bool) {}
 bool PerfLegacy() { return false; }
 void PerfSetPredicateHint(bool) {}
 bool PerfPredicateHint() { return false; }
+std::int64_t PerfNow() { return 0; }
+double PerfSince(std::int64_t) { return 0.0; }
+void PerfSlowItem(PerfStage, double, const char*) {}
 PerfScope::PerfScope(PerfStage, bool) {}
 PerfScope::~PerfScope() {}
 PerfViewScope::PerfViewScope(unsigned) {}
 PerfViewScope::~PerfViewScope() {}
 #ifdef XR_VR_TEST
+const PerfSlow* PerfSlowItems(std::size_t& count) { count = 0; return nullptr; }
 const PerfSample* PerfSamples(std::size_t& count) { count = 0; return nullptr; }
 void PerfResetForTests() {}
 #endif

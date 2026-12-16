@@ -13,6 +13,9 @@
 #include "../xrphysics/MathUtils.h"
 #include "player_hud.h"
 #include "../build_config_defines.h"
+#include "ai_space.h"
+#include "alife_simulator.h"
+#include "alife_object_registry.h"
 
 #ifdef DEBUG
 #	include "phdebug.h"
@@ -79,6 +82,13 @@ BOOL CWeaponMagazinedWGrenade::net_Spawn(CSE_Abstract* DC)
 		inherited::net_Spawn_install_upgrades(weapon->m_upgrades);
 	}
 
+	// The inactive magazine's type before load() rebuilds that magazine from
+	// its count (inside inherited::net_Spawn), and after the upgrades that
+	// reset it: rebuilt with the first type, a launcher hand-loaded with its
+	// second grenade type came back with the first (see save()).
+	m_ammoType2 = weapon->a_elapsed_grenades.grenades_type;
+	if (m_ammoType2 >= m_ammoTypes2.size()) m_ammoType2 = 0;
+
 	BOOL l_res = inherited::net_Spawn(DC);
 
 	UpdateGrenadeVisibility(!!iAmmoElapsed);
@@ -86,6 +96,13 @@ BOOL CWeaponMagazinedWGrenade::net_Spawn(CSE_Abstract* DC)
 
 	iAmmoElapsed2 = weapon->a_elapsed_grenades.grenades_count;
 	m_ammoType2 = weapon->a_elapsed_grenades.grenades_type;
+	if (m_ammoType2 >= m_ammoTypes2.size()) m_ammoType2 = 0;
+	// Saved in launcher mode, load() swapped the types before rebuilding the
+	// rifle's magazine here: its cartridges take the restored rifle type.
+	if (IsGameTypeSingle() && !m_ammoTypes2.empty())
+		for (CCartridge& cartridge : m_magazine2)
+			if (cartridge.m_LocalAmmoType != m_ammoType2)
+				cartridge.Load(m_ammoTypes2[m_ammoType2].c_str(), m_ammoType2);
 
 	m_DefaultCartridge2.Load(m_ammoTypes2[m_ammoType2].c_str(), m_ammoType2);
 
@@ -217,7 +234,7 @@ void CWeaponMagazinedWGrenade::PerformSwitchGL()
 {
 	// Normalize any detached rifle magazine before swapping m_magazine with the
 	// launcher's separate cartridge vector. VR data never enters grenade state.
-	if (VrMode()) VrPrepareSave();
+	if (VrMode()) VrResetMechanism();
 	m_bGrenadeMode = !m_bGrenadeMode;
 
 	if (useSeparateUBGLKeybind) {
@@ -306,7 +323,7 @@ bool CWeaponMagazinedWGrenade::Action(u16 cmd, u32 flags)
 		{
 			if (iAmmoElapsed)
 				LaunchGrenade();
-			else
+			else if (!VrBlockReload()) // VR: loaded by hand
 				Reload();
 
 			if (GetState() == eIdle)
@@ -524,6 +541,89 @@ void CWeaponMagazinedWGrenade::OnMagazineEmpty()
 	}
 }
 
+// The launcher's state in the weapon's place and back again, as the mode
+// switch exchanges them, without the switch itself (no normalizing, zoom,
+// sound or animation): a grenade is loaded or launched while the rifle stays
+// selected.
+void CWeaponMagazinedWGrenade::VrExchangeLauncher()
+{
+	m_bGrenadeMode = !m_bGrenadeMode;
+	iMagazineSize = m_bGrenadeMode ? 1 : iMagazineSize2;
+	m_ammoTypes.swap(m_ammoTypes2);
+	std::swap(m_ammoType, m_ammoType2);
+	std::swap(m_DefaultCartridge, m_DefaultCartridge2);
+	m_magazine.swap(m_magazine2);
+	iAmmoElapsed = int(m_magazine.size());
+}
+
+bool CWeaponMagazinedWGrenade::VrHasGrenade()
+{
+	if (m_bGrenadeMode) return VrHasShell();
+	if (m_ammoTypes2.empty()) return false;
+	VrExchangeLauncher();
+	const bool has = VrHasShell();
+	VrExchangeLauncher();
+	return has;
+}
+
+bool CWeaponMagazinedWGrenade::VrLoadGrenade()
+{
+	if (m_bGrenadeMode) return VrLoadShell();
+	if (m_ammoTypes2.empty() || !IsGrenadeLauncherAttached()) return false;
+	VrExchangeLauncher();
+	const bool loaded = CWeapon::VrLoadShell();
+	if (loaded && !getRocketCount())
+	{
+		shared_str fake_grenade_name = pSettings->r_string(m_ammoTypes[m_ammoType].c_str(), "fake_grenade_name");
+		CRocketLauncher::SpawnRocket(*fake_grenade_name, this);
+	}
+	VrExchangeLauncher();
+	iAmmoElapsed2 = u8(m_magazine2.size());
+	m_BriefInfo_CalcFrame = 0;
+	return loaded;
+}
+
+bool CWeaponMagazinedWGrenade::VrFireLauncher()
+{
+	if (IsPending() || !getRocketCount()) return false;
+	if (m_bGrenadeMode)
+	{
+		if (!iAmmoElapsed) return false;
+		LaunchGrenade();
+		return true;
+	}
+	if (m_magazine2.empty() || !IsGrenadeLauncherAttached()) return false;
+	VrExchangeLauncher();
+	LaunchGrenade();
+	VrExchangeLauncher();
+	iAmmoElapsed2 = u8(m_magazine2.size());
+	m_BriefInfo_CalcFrame = 0;
+	return true;
+}
+
+shared_str CWeaponMagazinedWGrenade::VrGrenadeSection() const
+{
+	if (m_bGrenadeMode) return m_ammoTypes.empty() ? shared_str() : m_ammoTypes[m_ammoType];
+	return m_ammoTypes2.empty() ? shared_str() : m_ammoTypes2[m_ammoType2 < m_ammoTypes2.size() ? m_ammoType2 : 0];
+}
+
+bool CWeaponMagazinedWGrenade::VrLoadShell()
+{
+	if (!m_bGrenadeMode) return inherited::VrLoadShell();
+	// One grenade from the inventory into the launcher (its vector is the
+	// weapon's in launcher mode), and the round it launches, as
+	// ReloadMagazine gives it.
+	if (!inherited::VrLoadShell()) return false;
+	if (!getRocketCount())
+	{
+		shared_str fake_grenade_name = pSettings->r_string(m_ammoTypes[m_ammoType].c_str(), "fake_grenade_name");
+		CRocketLauncher::SpawnRocket(*fake_grenade_name, this);
+	}
+	UpdateGrenadeVisibility(true);
+	m_BriefInfo_CalcFrame = 0;
+	return true;
+}
+
 void CWeaponMagazinedWGrenade::ReloadMagazine()
 {
 	inherited::ReloadMagazine();
@@ -568,7 +668,8 @@ void CWeaponMagazinedWGrenade::OnAnimationEnd(u32 state)
 		break;
 	case eFire:
 		{
-			if (m_bGrenadeMode)
+			// VR: the hand loads the next grenade.
+			if (m_bGrenadeMode && !VrBlockReload())
 				Reload();
 		}
 		break;
@@ -1023,6 +1124,14 @@ void CWeaponMagazinedWGrenade::save(NET_Packet& output_packet)
 	inherited::save(output_packet);
 	save_data(m_bGrenadeMode, output_packet);
 	save_data(m_magazine2.size(), output_packet);
+	// The inactive magazine's type (the launcher's with the rifle selected)
+	// goes in the server object's native field, saved with its state and read
+	// back by net_Spawn before load(): the count above carries no type, and
+	// this client data cannot grow (the script binder's follows it). Two bits:
+	// a fifth type and beyond reloads as the first, as before.
+	if (IsGameTypeSingle() && ai().get_alife())
+		if (auto* weapon = smart_cast<CSE_ALifeItemWeapon*>(ai().alife().objects().object(ID(), true)))
+			weapon->a_elapsed_grenades.grenades_type = m_ammoType2 < 4 ? m_ammoType2 : 0;
 }
 
 void CWeaponMagazinedWGrenade::load(IReader& input_packet)
@@ -1041,6 +1150,8 @@ void CWeaponMagazinedWGrenade::load(IReader& input_packet)
 	u32 sz;
 	load_data(sz, input_packet);
 
+	if (m_ammoTypes2.empty()) return;
+	if (m_ammoType2 >= m_ammoTypes2.size()) m_ammoType2 = 0;
 	CCartridge l_cartridge;
 	l_cartridge.Load(m_ammoTypes2[m_ammoType2].c_str(), m_ammoType2);
 

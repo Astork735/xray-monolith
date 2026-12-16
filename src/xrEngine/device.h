@@ -532,7 +532,7 @@ extern ENGINE_API bool g_vr_owns_present;
 // enter native OpenXR VR if it was requested. width/height/dxgi_format describe
 // the desktop backbuffer; eye dimensions come from OpenXR. Returns true when a VR
 // session was started. Always compiled; returns false otherwise.
-extern ENGINE_API bool vr_engine_start(void* d3d11_device, unsigned width, unsigned height, int dxgi_format);
+extern ENGINE_API bool vr_engine_start(void* d3d11_device);
 
 // Renderer/engine boundary, kept free of OpenXR and D3D types for other backends.
 extern ENGINE_API bool vr_engine_prepare(unsigned long& low, long& high, unsigned& minimum_feature);

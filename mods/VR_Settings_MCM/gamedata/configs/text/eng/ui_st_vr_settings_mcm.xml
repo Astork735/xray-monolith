@@ -104,6 +104,8 @@
 	<string id="ui_mcm_vr_shared_shadows"><text>Shared Sun Shadows</text></string>
 	<string id="ui_mcm_vr_legacy_water"><text>Simple Water</text></string>
 	<string id="ui_mcm_vr_legacy_water_desc"><text>Draws water in VR with the standard Anomaly water shader (sky reflection only) instead of the Screen Space Shaders water (screen-space reflections, waves, caustics). Much cheaper when a lot of water is in view, and plainer looking. Takes effect immediately.</text></string>
+	<string id="ui_mcm_vr_half_rate"><text>Steady Half Rate</text></string>
+	<string id="ui_mcm_vr_half_rate_desc"><text>Shows every frame for two of the headset's refreshes (45 fps at 90 Hz), timed on the headset's own clock, instead of letting the frame rate wander between 90, 45 and 30. Smoother when frames take around 11 to 22 ms. Turn off to let frames run as fast as they can.</text></string>
 	<string id="ui_mcm_vr_shared_shadows_desc"><text>Render the sun's shadows once for both eyes instead of once per eye. Faster outdoors; turn off to compare.</text></string>
 	<string id="ui_mcm_vr_scope_quality"><text>Scope View Quality</text></string>
 	<string id="ui_mcm_vr_ui_distance"><text>Menu Distance (m)</text></string>

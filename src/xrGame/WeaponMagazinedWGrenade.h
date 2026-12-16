@@ -12,7 +12,23 @@ class CWeaponMagazinedWGrenade : public CWeaponMagazined,
 	typedef CWeaponMagazined inherited;
 public:
 	CWeaponMagazinedWGrenade(ESoundTypes eSoundType = SOUND_TYPE_WEAPON_SUBMACHINEGUN);
-    bool VrPhysicalMechanismAvailable() const override { return !m_bGrenadeMode; }
+    // Launcher mode is VR's too where the hand loads the launcher (its
+    // grenade's way in is known): held and aimed as the rifle, not drawn as
+    // the world model.
+    bool VrPhysicalMechanismAvailable() const override { return !m_bGrenadeMode || VrLauncherByHand(); }
+    // A grenade pushed into the launcher by hand (launcher mode only).
+    bool VrLoadShell() override;
+    // VR keeps the rifle selected: the launcher is worked by its own grip
+    // (CVrWeaponInteraction's launcher lease), never by a mode switch. These
+    // load, count and fire its grenades in either mode.
+    bool VrHasGrenade();
+    bool VrLoadGrenade();
+    bool VrFireLauncher();
+    int VrGrenadeCount() const { return int(m_bGrenadeMode ? m_magazine.size() : m_magazine2.size()); }
+    shared_str VrGrenadeSection() const;
+private:
+    void VrExchangeLauncher();
+public:
 	virtual ~CWeaponMagazinedWGrenade();
 
 	virtual void Load(LPCSTR section);

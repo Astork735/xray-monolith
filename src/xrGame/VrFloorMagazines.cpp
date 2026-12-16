@@ -4,6 +4,7 @@
 #include "Weapon.h"
 #include "Actor.h"
 #include "Level.h"
+#include "VrBodySlots.h"
 #include "../xrEngine/Vr/vr_gameplay.h"
 #include "../Include/xrRender/RenderVisual.h"
 #include "../xrPhysics/PhysicsShell.h"
@@ -30,11 +31,13 @@ void RenderVrFloorMagazines()
 }
 void ReleaseVrFloorMagazines()
 {
+    if (g_actor) VrHandsLetGoOf(*g_actor,vr::Holding::FloorMagazine);
     for (auto& magazine:g_floor_magazines) RetireFloorMagazine(magazine);
     g_floor_magazines.clear();
 }
 static void LetGoFloorMagazine(VrFloorMagazine& magazine, const Fvector& velocity, const Fvector& angular)
 {
+    if (g_actor && magazine.hand>=0) VrHandsLetGo(*g_actor,magazine.hand,vr::Holding::FloorMagazine);
     magazine.hand=-1;
     magazine.expires=Device.dwTimeGlobal+floor_magazine_life;
     magazine.shell->EnableCollision();
@@ -82,6 +85,10 @@ void UpdateVrFloorMagazines(CActor& actor, bool controls_valid, const bool track
     const Fmatrix hands[2], const bool down[2], const bool may_grab[2], CWeapon* held_weapon)
 {
     static bool armed[2]{};
+    // Where each hand last held its magazine, to keep it there out of
+    // tracking.
+    static Fmatrix held_at[2];
+    static bool held_at_valid[2]{};
     const auto& pickup=actor.m_vr_pickup;
     for (auto it=g_floor_magazines.begin();it!=g_floor_magazines.end();)
     {
@@ -100,11 +107,37 @@ void UpdateVrFloorMagazines(CActor& actor, bool controls_valid, const bool track
         {
             VrFloorMagazine& magazine=*carried;
             armed[h]=false;
-            if (!valid) { LetGoFloorMagazine(magazine,Fvector().set(0,0,0),Fvector().set(0,0,0)); continue; }
+            if (!valid)
+            {
+                // Out of tracking (behind the back) or in a menu: still where
+                // it was while the hand stays closed; opened, back in the
+                // pouch, as at its ring: never dropped (ticket 04).
+                if (pickup.grip_held[h] || vr::TriggerPulled(vr::HandTrigger(h)))
+                {
+                    if (held_at_valid[h])
+                    {
+                        magazine.shell->SetGlTransformDynamic(held_at[h]);
+                        magazine.shell->set_LinearVel(Fvector().set(0,0,0));
+                    }
+                    continue;
+                }
+                Msg("* [VR weapon] floor magazine put away from a hand out of tracking (%u rounds)",
+                    unsigned(magazine.cartridges.size()));
+                ReturnRoundsToActor(actor,magazine.cartridges);
+                VrHandsLetGo(actor,h,vr::Holding::FloorMagazine);
+                RetireFloorMagazine(magazine);
+                g_floor_magazines.erase(carried);
+                held_at_valid[h]=false;
+                continue;
+            }
             Fmatrix world; world.mul_43(hands[h],magazine.in_hand);
+            held_at[h]=world; held_at_valid[h]=true;
             CVrWeaponInteraction* weapon=h==support ? held_weapon->VrInteraction() : nullptr;
             if (weapon && weapon->TakeFloorMagazine(magazine.kind,magazine.cartridges))
             {
+                // Into the weapon: the support hand works it from here, never
+                // free in between (spec decision 7).
+                if (!VrHands(actor).PassIntoWeapon()) VrHandsLetGo(actor,h,vr::Holding::FloorMagazine);
                 RetireFloorMagazine(magazine);
                 g_floor_magazines.erase(carried);
                 vr::HandHaptic(h,0.15f);
@@ -121,6 +154,7 @@ void UpdateVrFloorMagazines(CActor& actor, bool controls_valid, const bool track
             {
                 Msg("* [VR weapon] floor magazine put away (%u rounds)",unsigned(magazine.cartridges.size()));
                 ReturnRoundsToActor(actor,magazine.cartridges);
+                VrHandsLetGo(actor,h,vr::Holding::FloorMagazine);
                 RetireFloorMagazine(magazine);
                 g_floor_magazines.erase(carried);
                 vr::HandHaptic(h,0.22f);
@@ -128,6 +162,7 @@ void UpdateVrFloorMagazines(CActor& actor, bool controls_valid, const bool track
             else LetGoFloorMagazine(magazine,pickup.hand_velocity[h],pickup.hand_angular[h]);
             continue;
         }
+        held_at_valid[h]=false;
         // Only a squeeze that starts here takes one.
         if (!valid) { armed[h]=false; continue; }
         if (!down[h]) { armed[h]=true; continue; }
@@ -165,7 +200,7 @@ void UpdateVrFloorMagazines(CActor& actor, bool controls_valid, const bool track
         const char* why="";
         const bool pulled=!taken && !VrGrabTarget(actor,h,true,on_item,why) &&
             FloorMagazinePointed(actor,h,taken,taken_world);
-        if (!taken) continue;
+        if (!taken || !VrHandsClaim(actor,h,vr::Holding::FloorMagazine)) continue;
         taken->hand=h;
         if (taken->hold_hand==h) taken->in_hand=taken->hold;
         else
@@ -180,3 +215,10 @@ void UpdateVrFloorMagazines(CActor& actor, bool controls_valid, const bool track
     }
 }
 
+
+void VrDropFloorMagazine(CActor& actor, int hand)
+{
+    VrFloorMagazine* magazine=FloorMagazineIn(hand);
+    if (!magazine || !magazine->shell) { VrHandsLetGo(actor,hand,vr::Holding::FloorMagazine); return; }
+    LetGoFloorMagazine(*magazine,actor.m_vr_pickup.hand_velocity[hand],actor.m_vr_pickup.hand_angular[hand]);
+}

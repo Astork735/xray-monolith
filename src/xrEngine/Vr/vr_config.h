@@ -52,6 +52,7 @@ extern float vr_label_range;        // item names shown within this many metres 
 extern float vr_controller_smoothing; // hand pose smoothing, 0 off .. 10 (a 100 ms time constant)
 extern float vr_cursor_smoothing;   // menu cursor smoothing, 0 off .. 10 (100 ms at rest, less while moving)
 extern int vr_shared_shadows;       // 1 = the eyes share one set of sun shadow cascades
+extern int vr_half_rate;            // 1 = every frame shown for two display periods (45 fps at 90 Hz), paced on the runtime's clock
 extern int vr_legacy_water;         // 1 = the eyes use the stock water shader, not SSFX water (defined in device.cpp)
 extern float vr_scope_quality;      // scope view pixels per lens pixel on the eye (0 = eye size)
 extern int vr_roomscale;            // 1 = the actor walks after a head that walked away from it

@@ -98,6 +98,7 @@ function on_mcm_load()
 			track("vr_world_scale", 0.5, 2, 0.05, 2),
 			track("vr_near_plane", 0.01, 0.2, 0.01, 2),
 			check("vr_shared_shadows"),
+			check("vr_half_rate"),
 			check("vr_legacy_water"),
 			track("vr_scope_quality", 0, 2, 0.05, 2),
 			check("vr_depth_layer"),

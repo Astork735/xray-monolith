@@ -20,15 +20,12 @@ namespace vr
 
 	bool QueryGraphicsRequirements(XrInstance instance, XrSystemId system, GraphicsConfig& out);
 
-	// Builds single-sample eye swapchains at a common runtime-recommended size.
+	// Builds single-sample eye swapchains at a common runtime-recommended size
+	// (vr_render_scale), in a supported sRGB format of the runtime's.
 	bool CreateEyeSwapchains(ID3D11Device* device,
 	                         XrInstance instance,
 	                         XrSession session,
 	                         XrSystemId system,
-	                         const GraphicsConfig& config,
-	                         unsigned width,
-	                         unsigned height,
-	                         int dxgi_format,
 	                         EyeSwapchain out_eyes[2]);
 
 	// Depth swapchains matching the eyes, in the eye depth buffer's format

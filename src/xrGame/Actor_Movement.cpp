@@ -20,6 +20,7 @@
 #include "../xrEngine/Vr/vr_crouch_policy.h"
 #include "../xrEngine/Vr/vr_gameplay_policy.h"
 #include "xr_level_controller.h"
+#include "VrBodySlots.h"
 #include "ClimableObject.h"
 #include "../xrphysics/PHCharacter.h"
 #include "UI/UIDialogWnd.h"
@@ -216,7 +217,7 @@ bool CActor::VrRoomscaleRequest()
     // the head (through the ordinary movement and collision), and only on
     // the ground, not on a ladder.
     Fvector head;
-    if (!vr::Roomscale() || !vr::HeadPosition(head) || m_vr_ladder_id!=u16(-1) || m_vr_pickup.climb_hand>=0 ||
+    if (!vr::Roomscale() || !vr::HeadPosition(head) || m_vr_ladder_id!=u16(-1) || VrHandOf(*this,vr::Holding::Rung)>=0 ||
         (mstate_real & (mcFall|mcJump|mcClimb)))
     {
         m_vr_room_following=false;
@@ -374,7 +375,7 @@ void CActor::VrControls(float dt)
     // Ladders are climbed directly (CActor::VrClimbLadder): the stick's
     // forward travel is the climb speed there, and it does not walk.
     m_vr_stick_forward=forward;
-    if (m_vr_ladder_id!=u16(-1) || m_vr_pickup.climb_hand>=0) forward=side=0.f;
+    if (m_vr_ladder_id!=u16(-1) || VrHandOf(*this,vr::Holding::Rung)>=0) forward=side=0.f;
     // Stick walking moves the view: no roomscale follow is taken out of it.
     if (_abs(forward)>EPS_S || _abs(side)>EPS_S) m_vr_room_remaining=0.f;
     else if (!(mstate_wishful & mcAnyMove) && CanMove() && VrRoomscaleRequest()) return;

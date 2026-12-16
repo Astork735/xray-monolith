@@ -2,6 +2,7 @@
 #include "stdafx.h"
 #include "VrWeaponInteractionInternal.h"
 #include "VrItemContactKey.h"
+#include "VrBodySlots.h"
 #include "Actor.h"
 #include "inventory.h"
 #include "PhysicsShellHolder.h"
@@ -501,7 +502,7 @@ bool VrCarriedItemScene(CActor& actor, int side, const Fmatrix& hand, vr::HandSc
     scene.Clear();
     CPhysicsShellHolder* item=CarriedItem(actor,side);
     const bool loose=item!=nullptr;
-    if (!item && actor.m_vr_pickup.bolt_hand==side)
+    if (!item && VrHands(actor).Holds(vr::SideFromIndex(side),vr::Holding::Bolt))
         item=smart_cast<CPhysicsShellHolder*>(actor.inventory().ItemFromSlot(BOLT_SLOT));
     if (!item || !item->Visual()) return false;
     const auto contact=ItemContact(*item);

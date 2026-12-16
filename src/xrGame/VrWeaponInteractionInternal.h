@@ -7,6 +7,7 @@
 #include "VrPickupPolicy.h"
 #include "VrWeaponModel.h"
 #include "VrContactWorkers.h"
+#include "VrFloorPool.h"
 
 class CPhysicsShellHolder;
 class CPhysicsShell;
@@ -115,7 +116,7 @@ void UpdateVrPickup(CActor& actor, int side, bool available, bool grip, bool tri
 // --- VrHandBodies.cpp -------------------------------------------------------
 // VrPointerPick: declared in VrWeaponInteraction.h.
 void UpdateVrHandBodies(CActor& actor, const bool tracked[2], const Fmatrix hands[2]);
-void UpdateVrClimb(CActor& actor, const bool available[2], const bool grip[2], const bool grip_edge[2]);
+int UpdateVrClimb(CActor& actor, const bool available[2], const bool grip[2], const bool grip_edge[2], int side);
 
 // --- VrFloorMagazines.cpp ---------------------------------------------------
 void UpdateVrFloorMagazines(CActor& actor, bool controls_valid, const bool tracked[2],

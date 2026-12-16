@@ -101,6 +101,8 @@ struct InsertPath
     }
     Frame At(float s) const
     {
+        // Fewer than two poses (no valid path): no segment to blend.
+        if (poses.size()<2) return poses.empty() ? Frame() : poses.front();
         s=std::max(0.f,std::min(1.f,s));
         const float f=s*float(poses.size()-1);
         const size_t n=std::min(poses.size()-2,size_t(f));
@@ -109,6 +111,7 @@ struct InsertPath
     // Outward unit direction of the lead at s.
     V3 Tangent(float s) const
     {
+        if (poses.size()<2) return V3(0,0,0);
         const float h=1.f/float(poses.size()-1);
         const float a=std::max(0.f,s-h*0.5f), b=std::min(1.f,a+h);
         return Normalized(At(b).Apply(lead)-At(a).Apply(lead));

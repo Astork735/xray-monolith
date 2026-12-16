@@ -22,6 +22,8 @@ inline bool IsPocket(int kind) { return kind >= BodyPocket1 && kind <= BodyPocke
 // gains the same hold only once its tracked holding hand grips it. Keep a
 // queued draw's claim until activation lands, and never adopt a knife that
 // is already being put away or replaced. Returns true when that hand opens.
+// `grip` is the hand closed whether it is tracked or not: losing tracking
+// never lets go, only opening the hand does (ticket 04).
 inline bool UpdateBeltGrip(int& hand, uint16_t& item, uint16_t active, uint16_t queued,
     uint16_t knife, int knife_hand, const bool* tracked, const bool* grip)
 {
@@ -33,7 +35,7 @@ inline bool UpdateBeltGrip(int& hand, uint16_t& item, uint16_t active, uint16_t 
         hand=knife_hand;
         item=knife;
     }
-    return hand>=0 && tracked[hand] && !grip[hand];
+    return hand>=0 && !grip[hand];
 }
 
 // Place a model with an arbitrary authored origin at its actual box centre.
@@ -83,9 +85,9 @@ inline bool BodySlotOnBody(int kind, bool mirrored, BodyPlace& place)
     case BodyPocket2:    place = {-30.f*deg, 0.34f}; return true;
     case BodyPocket3:    place = {30.f*deg, 0.34f}; return true;
     case BodyPocket4:    place = {68.f*deg, 0.32f}; return true;
-    // Above the physical left thigh, beside the central belt PDA. Keeping
-    // this station fixed makes it reachable with either weapon hand.
-    case BodyPouch:      place = {-55.f*deg, 0.02f}; return true;
+    // Above the support hand's thigh (the left for a right weapon hand),
+    // beside the central belt PDA: it moves across with the weapon hand.
+    case BodyPouch:      place = {-55.f*deg*hand, 0.02f}; return true;
     default:             return false;
     }
 }

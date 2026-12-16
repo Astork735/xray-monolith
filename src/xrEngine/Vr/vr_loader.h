@@ -45,7 +45,7 @@
 	X(xrLocateViews) \
 	X(xrEndFrame) \
 	X(xrEnumerateSwapchainFormats) \
-	X(xrEnumerateViewConfigurationViews) \
+	X(xrEnumerateViewConfigurationViews) 	X(xrEnumerateEnvironmentBlendModes) \
 	X(xrCreateSwapchain) \
 	X(xrEnumerateSwapchainImages) \
 	X(xrDestroySwapchain) \
@@ -105,6 +105,7 @@ VR_XR_VISIBILITY_MASK_FUNCTIONS(VR_XR_DECLARE)
 #define xrEndFrame                             xrEndFrame_p
 #define xrEnumerateSwapchainFormats            xrEnumerateSwapchainFormats_p
 #define xrEnumerateViewConfigurationViews      xrEnumerateViewConfigurationViews_p
+#define xrEnumerateEnvironmentBlendModes       xrEnumerateEnvironmentBlendModes_p
 #define xrCreateSwapchain                      xrCreateSwapchain_p
 #define xrEnumerateSwapchainImages             xrEnumerateSwapchainImages_p
 #define xrDestroySwapchain                     xrDestroySwapchain_p

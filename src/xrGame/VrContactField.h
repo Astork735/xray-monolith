@@ -155,7 +155,10 @@ public:
         if (!m_bricks) return m_band;
         const V3 local=p-m_origin;
         const float bx=local.x*m_inv_side, by=local.y*m_inv_side, bz=local.z*m_inv_side;
-        if (bx<0 || by<0 || bz<0) return m_band;
+        // Written so a NaN fails it too (a NaN compares false), and bounded
+        // as floats: either converted to int would index far off the grid.
+        if (!(bx>=0.f && by>=0.f && bz>=0.f && bx<float(m_dims[0]) && by<float(m_dims[1]) && bz<float(m_dims[2])))
+            return m_band;
         const int x=int(bx), y=int(by), z=int(bz);
         if (x>=m_dims[0] || y>=m_dims[1] || z>=m_dims[2]) return m_band;
         const uint16_t brick=m_index[Slot(x,y,z)];

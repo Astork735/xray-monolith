@@ -45,6 +45,9 @@ public:
 	bool MenuButton() const { return m_menu_button; }
 	bool SprintButton() const { return m_sprint_button; }
 	bool JumpButton() const { return m_jump_button; }
+	// The controller binds jump to a button of its own and has none for
+	// sprint (the Vive wand): handedness does not swap the two.
+	bool DedicatedJump() const { return m_dedicated_jump; }
 	void  Thumbstick(int hand, float& x, float& y) const;
 
 	// Fire-and-forget haptic pulse on one hand (no-op if unsupported).
@@ -88,6 +91,7 @@ private:
 	bool        m_button[2]{};
     bool m_secondary_button[2]{};
 	bool m_menu_button = false, m_sprint_button = false, m_jump_button = false;
+	bool m_dedicated_jump = false;
 	bool        m_select[2]{ false, false };
 	bool        m_active[2]{ false, false };
 	float       m_trigger[2]{ 0.f, 0.f };

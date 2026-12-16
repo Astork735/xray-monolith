@@ -263,7 +263,7 @@ void CInventoryItem::pre_install_upgrade()
 	if (wm)
 	{
 		// Reconcile detached rounds before an upgrade can replace ammo_class.
-		wm->VrPrepareSave();
+		wm->VrResetMechanism();
 		wm->UnloadMagazine();
 
 		CWeaponMagazinedWGrenade* wg = smart_cast<CWeaponMagazinedWGrenade*>(this);

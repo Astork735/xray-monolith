@@ -2,6 +2,7 @@
 
 #include "VrHandFit.h"
 #include "VrBodyPose.h"
+#include "../xrEngine/Vr/vr_frame_work.h"
 
 class CActor;
 class IKinematicsAnimated;
@@ -120,6 +121,9 @@ private:
     u16                     m_vr_leg[2][3]{};   // thigh, calf, foot
     u16                     m_vr_body_arm[2]{u16(-1),u16(-1)};
     float                   m_vr_body_yaw = 0.f;
+    // The body's yaw easing and each hand's finger easing take the frame's
+    // time once (vr::FrameStep): the arms are solved again for the late head.
+    vr::FrameStep           m_vr_yaw_step, m_vr_curl_step[2];
     bool                    m_vr_body_yaw_valid = false, m_vr_body_solved = false;
     // The body scale last logged (solve_vr_body).
     float                   m_vr_body_scale_logged = 1.f;

@@ -34,10 +34,28 @@ enum class PerfStage : unsigned
     // Version 5: SSFX volumetric blur and combine (after the lights), the
     // rain wetness map, the post-process pass split out of PostFinal, and
     // the CPU cost of the occlusion raster in a culling capture.
-    VolumetricBlur, RainWet, PostPp, HomDryRun, Count
+    VolumetricBlur, RainWet, PostPp, HomDryRun,
+    // Version 6: parts of Geometry (HUD, level graph, LODs, grass), the passes
+    // between geometry and the sun (wall marks, SSFX screen-space shadows,
+    // emissive), and the sun's parts per cascade: caster search (CPU),
+    // shadow-map draws, and grass drawn into them.
+    GeoHud, GeoLevel, GeoLods, GeoGrass, Wallmarks, SsfxSss, Emissive,
+    SunCull, SunShadow, SunGrass,
+    // Version 7: parts of Simulation (CPU): game and spawn events, object
+    // updates (UpdateCL: the actor, VR hands and weapons, physics shells),
+    // the scheduler (AI, A-Life, script binders), the level's scripts and
+    // the Lua GC step; and FrameCallback, every per-frame callback of the
+    // simulation (physics, sound, level, game persistent) one by one, so a
+    // slow one is named.
+    SimEvents, SimObjects, SimScheduler, SimScripts, SimLuaGC, FrameCallback, Count
 };
 constexpr unsigned PerfStageCount = static_cast<unsigned>(PerfStage::Count);
 constexpr std::size_t PerfMaxFrames = 4096;
+// Stages also recorded per view (version 6), in this order.
+constexpr PerfStage PerfViewStages[] = {PerfStage::Visibility, PerfStage::Geometry, PerfStage::Sun,
+    PerfStage::LocalLights, PerfStage::Post};
+constexpr unsigned PerfViewStageCount = 5;
+static_assert(sizeof(PerfViewStages) / sizeof(*PerfViewStages) == PerfViewStageCount, "PerfViewStages");
 enum class PerfGpuState : unsigned
 {
     Unavailable, Pending, Ready, Busy, Disjoint, Error, Overflow, DeviceLost
@@ -58,6 +76,11 @@ struct PerfSample
     // "start cull" capture and never act on what they find.
     unsigned lights_point = 0, lights_spot = 0, lights_shadowed = 0, lights_volumetric = 0;
     unsigned hom_tested = 0, hom_hidden = 0;
+    // Version 6: the right eye's and the scope's own share of the PerfViewStages
+    // (view_*[0] right eye, [1] scope); the left eye's is the stage total minus
+    // these. A clear mask bit (view * PerfViewStageCount + index) means not run.
+    double view_cpu_ms[2][PerfViewStageCount]{}, view_gpu_ms[2][PerfViewStageCount]{};
+    unsigned view_cpu_mask = 0, view_gpu_mask = 0;
     unsigned light_issued = 0, light_tested = 0, light_hidden = 0, shadowed_hidden = 0;
     bool legacy = false, cull = false;
     int wait_result = (-2147483647 - 1), begin_result = (-2147483647 - 1), end_result = (-2147483647 - 1);
@@ -104,7 +127,32 @@ VR_PERF_API bool PerfLegacy();
 // that is not ready. Not saved.
 VR_PERF_API void PerfSetPredicateHint(bool);
 VR_PERF_API bool PerfPredicateHint();
+// Version 7: named slow items. One piece of work (a per-frame callback, a
+// scheduled object, an object's update) that took PerfSlowMs or more in a
+// captured frame is kept with its name and dumped as a "slow" line.
+constexpr double PerfSlowMs = 4.0;
+// A start time on the main thread of a captured frame; 0 otherwise.
+VR_PERF_API std::int64_t PerfNow();
+// Milliseconds since a PerfNow time.
+VR_PERF_API double PerfSince(std::int64_t start);
+VR_PERF_API void PerfSlowItem(PerfStage, double ms, const char* name);
+// Ends one item timed from `start` (PerfNow): kept when slow. The name is
+// asked for only then.
+template<class Name> void PerfSlowCheck(PerfStage stage, std::int64_t start, Name name)
+{
+    if (!start) return;
+    const double ms = PerfSince(start);
+    if (ms >= PerfSlowMs) PerfSlowItem(stage, ms, name());
+}
 #ifdef XR_VR_TEST
+struct PerfSlow
+{
+    std::size_t sample;
+    unsigned stage;
+    float ms;
+    char name[64];
+};
+VR_PERF_API const PerfSlow* PerfSlowItems(std::size_t& count);
 VR_PERF_API const PerfSample* PerfSamples(std::size_t& count);
 VR_PERF_API void PerfResetForTests();
 #endif

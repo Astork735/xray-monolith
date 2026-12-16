@@ -126,6 +126,27 @@ struct UiClickState
         return 0;
     }
 };
+// The surface a UI sample was taken for: the main menu, a level dialog (and
+// which one: receiver is the level's dialog generation, changed by any dialog
+// opened, closed or replaced) or the debug overlay. Input is sampled after
+// one frame's PrepareFrame and dispatched at the start of the next, so a
+// sample goes only to the surface it saw: a replacement dialog with the same
+// kind (level_ui still true) must not take a press aimed at the one before.
+struct UiSurface
+{
+    bool menu=false, level=false, imgui=false;
+    unsigned receiver=0;
+    bool operator==(const UiSurface& other) const
+    {
+        return menu==other.menu && level==other.level && imgui==other.imgui && receiver==other.receiver;
+    }
+    bool operator!=(const UiSurface& other) const { return !(*this==other); }
+};
+// The on-screen keyboard's trigger for one hand: the trigger itself while
+// the pointer is in use, wherever its ray is. Gated by the ray (on the panel
+// only), a trigger held while the ray left the panel and came back over a
+// key was let go and pressed again: one pull typed twice.
+inline bool UiHandKeyDown(bool pointer_active, bool trigger_held) { return pointer_active && trigger_held; }
 // A new hand may take over a stationary cursor and press in the same frame.
 // Keep the armed release state unless a click is already being held.
 inline bool CancelUiClickOnPointerChange(bool surface_changed, bool hand_changed,

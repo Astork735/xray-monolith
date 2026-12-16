@@ -48,6 +48,7 @@ float vr_label_range = 2.f; // also how far the pointer pulls items (VrItemReach
 float vr_npc_label_range = 15.f;
 float vr_cursor_smoothing = 6.f;
 int vr_shared_shadows = 1;
+int vr_half_rate = 1;
 float vr_scope_quality = 1.f;
 int vr_roomscale = 1;
 float vr_torso_deadband = 50.f;

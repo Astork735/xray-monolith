@@ -21,6 +21,7 @@
 
 #include "player_hud_legs.h"
 #include "VrHeldCollision.h"
+#include "VrHandOccupancy.h"
 
 #ifdef STATIONARYMGUN_NEW
 #include "WeaponStatMgun.h"
@@ -482,6 +483,9 @@ public:
     // VR hand state; arrays are indexed by physical hand (0 left, 1 right).
     struct VrPickupState
     {
+        // What each hand holds (VrHandOccupancy.h, the one owner): every
+        // question about what a hand may do is asked there (VrHands).
+        vr::HandOccupancy hands;
         u16 grabbed_id[2]{u16(-1),u16(-1)};
         vr::HeldCollisionRegistry<CObject,CPhysicsShell> held_collisions;
         Fmatrix grab_offset[2];
@@ -543,21 +547,21 @@ public:
         float hand_blocked[2]{};
         CPhysicsShell* weapon_body=nullptr;
         u16 weapon_body_id=u16(-1);
-        // Hand-over-hand ladder climbing, and the ladder held.
+        // Hand-over-hand ladder climbing: the ladder held (the hand holding
+        // it is the owner's Rung holding, VrHandOf).
         u16 climb_ladder=u16(-1);
-        int climb_hand=-1;
         float climb_previous=0.f;
         // Body slot each hand is within reach of, for the hover pulse.
         int body_hover[2]{-1,-1};
-        // Quick slot (0-3) each hand holds an item from, taken from a chest
-        // pocket; since when it has been at the mouth; the trigger last frame.
-        int pocket_held[2]{-1,-1};
+        // An item held from a chest pocket (the owner's Pocket holding, its
+        // detail the quick slot 0-3): since when it has been at the mouth;
+        // the trigger last frame.
         u32 pocket_mouth_since[2]{};
         bool pocket_trigger_down[2]{};
-        // The hand holding a grenade or bolt (-1 until one is taken: the
-        // dominant hand), its grip last frame, and a throw released before
-        // the missile was ready, kept for a moment.
-        int missile_hand=-1;
+        // A grenade or bolt in a hand (the owner's Grenade holding; none
+        // until one is taken: the dominant hand, VrMissileHand): its grip
+        // last frame, and a throw released before the missile was ready,
+        // kept for a moment.
         bool missile_grip=false;
         u32 missile_grip_since=0;
         bool missile_pending=false;
@@ -576,13 +580,14 @@ public:
         bool bolt_pouch_missing=false;
         // Each grip last frame, so a squeeze at the chest puts the open PDA away.
         bool pda_grip[2]{};
-        // A knife or binoculars without a VR weapon profile, taken from the
-        // belt: kept only while that hand's grip is held.
-        u16 slot_hold_id=u16(-1);
-        int slot_hold_hand=-1;
-        // The hand holding the detector or flashlight taken from the belt
-        // (kept while its grip is held), and its trigger last frame.
-        int device_hand=-1;
+        // (A knife or binoculars without a VR weapon profile, taken from the
+        // belt, is the owner's SlotItem holding, kept only while that hand's
+        // grip is held: VrHandItemsUpdate.)
+        // The detector or flashlight held by the grip of the hand it is in
+        // (the owner's Device holding: taken from the belt, or squeezed where
+        // a key opened it), put away when that grip opens; and its trigger
+        // last frame.
+        bool device_gripped=false;
         bool device_trigger_down=false;
         // When the device was taken (its show is still on its way), whether it
         // is held flipped in the fist (overhand), and its flip button state.
@@ -597,9 +602,9 @@ public:
         // (VrUpdateHudItems).
         Fmatrix device_pose, knife_pose, device_hold, knife_hold;
         bool device_pose_valid=false, knife_pose_valid=false;
-        // The hand holding a bolt taken from the pouch (the active item is
-        // left as it is), and until when an emptied bolt slot is refilled.
-        int bolt_hand=-1;
+        // Until when an emptied bolt slot is refilled. (A bolt taken from
+        // the pouch, the active item left as it is, is the owner's Bolt
+        // holding.)
         u32 bolt_refill_until=0;
         // The support hand's upper face button in the ammunition pouch last
         // frame (it changes the rounds the pouch gives).

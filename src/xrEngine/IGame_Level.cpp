@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "Vr/vr_stereo.h"
+#include "Vr/vr_performance.h"
 #include "igame_level.h"
 #include "igame_persistent.h"
 
@@ -202,7 +203,10 @@ void IGame_Level::OnFrame()
 
 	// Update all objects
 	VERIFY(bReady);
-	Objects.Update(false);
+	{
+		vr::PerfScope timing(vr::PerfStage::SimObjects);
+		Objects.Update(false);
+	}
 	g_hud->OnFrame();
 
 	// Ambience

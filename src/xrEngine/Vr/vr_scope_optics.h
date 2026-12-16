@@ -61,7 +61,36 @@ struct ScopeOptics
     float field_tan = 0.f;
     float eye_relief = 0.07f;
     float pupil[2] = {0.006f, 0.014f};
+    // Which sight asks (the caller's own id: a weapon's object and sight,
+    // the binoculars'): the view rendered for one is never shown in another.
+    unsigned sight = 0;
 };
+
+// What produced the scope view's image: the sight, its image mode and
+// whether its own post-process (a flat-screen night-vision effector) ran.
+// The lens shows the latest view only while what is asked now is what
+// produced it: a sight or mode switch takes the new reticle and optics at
+// once, but the view only when it is next rendered, so until then the lens
+// is dark glass rather than the new reticle over the previous view.
+struct ScopeImageIdentity
+{
+    unsigned sight = 0;
+    ScopeImage image = ScopeImage::Normal;
+    bool post = false;
+    bool operator==(const ScopeImageIdentity& other) const
+    {
+        return sight == other.sight && image == other.image && post == other.post;
+    }
+    bool operator!=(const ScopeImageIdentity& other) const { return !(*this == other); }
+};
+// The view is live: rendered (ready, within four frames: it is drawn every
+// other frame) for the identity asked now, and still asked for (this or the
+// last frame). Frames are unsigned and wrap.
+inline bool ScopeViewLive(bool rendered, const ScopeImageIdentity& rendered_for, const ScopeImageIdentity& asked,
+    unsigned frame, unsigned ready_frame, unsigned request_frame)
+{
+    return rendered && rendered_for == asked && frame - ready_frame <= 4 && frame - request_frame <= 1;
+}
 
 // The part of a reticle texture's height the lens shows: its view_fov of
 // the angle the texture spans (ReticleFov). Drawn across the whole lens

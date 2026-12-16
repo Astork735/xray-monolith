@@ -31,10 +31,12 @@ template<class Rounds> void PreserveChamberAfterAppend(Rounds& live, size_t befo
 // order is bottom first, the chambered round last.
 //
 // same(a, b) tells whether two cartridges are the same ammo type;
-// give_back(c) returns one to the inventory.
+// give_back(c) returns one to the inventory. one_type false keeps mixed
+// types: shotguns save each shell's type (CSE_ALifeItemWeaponShotGun
+// m_AmmoIDs), so a slug over buckshot loads back in the same order.
 template <typename Rounds, typename Same, typename GiveBack>
 unsigned NormalizeRounds(Rounds& live, Rounds* spare, size_t spare_count, size_t capacity,
-    Same same, GiveBack give_back)
+    Same same, GiveBack give_back, bool one_type=true)
 {
     unsigned returned=0;
     // Spare magazines fill the weapon from below while it has room and
@@ -43,7 +45,7 @@ unsigned NormalizeRounds(Rounds& live, Rounds* spare, size_t spare_count, size_t
     {
         for (const auto& round:spare[m])
         {
-            if (live.size()<capacity && (live.empty() || same(live.back(),round)))
+            if (live.size()<capacity && (live.empty() || !one_type || same(live.back(),round)))
             {
                 live.insert(live.begin(),round);
                 continue;
@@ -54,7 +56,7 @@ unsigned NormalizeRounds(Rounds& live, Rounds* spare, size_t spare_count, size_t
         spare[m].clear();
     }
     // One ammo type: the top (chambered) round's.
-    if (!live.empty())
+    if (one_type && !live.empty())
     {
         const auto keep=live.back();
         for (auto it=live.begin();it!=live.end();)

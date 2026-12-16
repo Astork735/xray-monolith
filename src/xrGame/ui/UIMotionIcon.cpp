@@ -2,7 +2,11 @@
 #include "UIMainIngameWnd.h"
 #include "UIMotionIcon.h"
 #include "UIXmlInit.h"
-#include "../actor.cpp"
+#include "../Actor.h"
+
+// Defined in Actor.cpp. Including that file here compiled the whole actor a
+// second time (every actor definition duplicated, LNK4006 at link).
+float GetActorVisibility();
 
 const LPCSTR MOTION_ICON_XML = "motion_icon.xml";
 

@@ -1,6 +1,7 @@
 ﻿// VR hands as physics bodies, and climbing.
 #include "stdafx.h"
 #include "VrWeaponInteractionInternal.h"
+#include "VrBodySlots.h"
 #include "Weapon.h"
 #include "Actor.h"
 #include "inventory.h"
@@ -38,6 +39,16 @@ static void VrHandContact(bool& do_colide, bool bo1, dContact& c, SGameMtl*, SGa
 static void VrWeaponContact(bool& do_colide, bool bo1, dContact& c, SGameMtl*, SGameMtl*)
 {
     VrBodyContact(do_colide,bo1,c,false);
+}
+
+// A VR hand or held-weapon body (see CreateFollower): the player's own, so
+// a rocket or launcher grenade leaving the muzzle passes through it. These
+// bodies have no object of their own, which the rocket read as the world:
+// it stopped at once and fell (an RPG-7 fired from inside its barrel box).
+bool VrPlayerBodyGeom(const dxGeomUserData* data)
+{
+    return data && data->object_callbacks && (data->object_callbacks->HasCallback(VrHandContact) ||
+        data->object_callbacks->HasCallback(VrWeaponContact));
 }
 
 bool VrHandBodyPosition(CActor& actor, int side, Fvector& position)
@@ -134,10 +145,11 @@ void UpdateVrHandBodies(CActor& actor, const bool tracked[2], const Fmatrix hand
 {
     auto& state=actor.m_vr_pickup;
     const int mode=vr::PhysicalHands();
+    const int climbing=VrHandOf(actor,vr::Holding::Rung);
     for (int side=0;side<2;++side)
     {
         CPhysicsShell*& body=state.hand_body[side];
-        const bool wanted=mode>0 && tracked[side] && state.grabbed_id[side]==u16(-1) && state.climb_hand!=side;
+        const bool wanted=mode>0 && tracked[side] && state.grabbed_id[side]==u16(-1) && climbing!=side;
         if (!wanted)
         {
             if (body) { destroy_physics_shell(body); body=nullptr; }
@@ -247,12 +259,12 @@ bool VrPointerPick(CActor& actor, int side, collide::rq_result& hit, float range
 
 // Hand-over-hand climbing: a free hand closing on a ladder holds it, and
 // while held, pulling the hand down lifts the body (and pushing it up lowers
-// it). Returns the vertical speed, or 0 when no hand holds a ladder.
-void UpdateVrClimb(CActor& actor, const bool available[2], const bool grip[2],
-    const bool grip_edge[2])
+// it). `side` is the hand holding a ladder (-1: none); returns the one
+// holding it now, for the caller to claim (VrHands: Rung).
+int UpdateVrClimb(CActor& actor, const bool available[2], const bool grip[2],
+    const bool grip_edge[2], int side)
 {
     auto& state=actor.m_vr_pickup;
-    int& side=state.climb_hand;
     if (side>=0 && (!available[side] || !grip[side])) side=-1;
     for (int h=1; h>=0; --h)
     {
@@ -298,12 +310,17 @@ void UpdateVrClimb(CActor& actor, const bool available[2], const bool grip[2],
                     break;
                 }
     }
-    if (side<0) return;
+    if (side<0) return side;
     Fmatrix hand;
-    if (!vr::HandTransform(side,false,hand) || Device.fTimeDelta<0.001f) return;
+    // Out of tracking the hand holds on and pulls nothing; tracked again,
+    // it pulls from where it is then.
+    if (!vr::HandTransform(side,false,hand)) { state.climb_previous=FLT_MAX; return side; }
+    if (Device.fTimeDelta<0.001f) return side;
     const float height=hand.c.y-actor.Position().y;
+    if (state.climb_previous==FLT_MAX) state.climb_previous=height;
     // The body follows the hand's pull exactly (CActor::VrClimbLadder).
     actor.m_vr_climb_delta+=clampr(state.climb_previous-height,-0.15f,0.15f);
     state.climb_previous=height;
+    return side;
 }
 

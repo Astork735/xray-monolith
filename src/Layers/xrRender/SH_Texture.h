@@ -36,6 +36,20 @@ public:
 	void Preload();
 	void Load();
 	void PostLoad();
+#if defined(USE_DX10) || defined(USE_DX11)
+	// Background loading (CResourceManager::BackgroundEnd). A plain texture
+	// (no video, sequence or GIF: LoadsPlain) has its file read on the worker
+	// into a surface of its own (LoadSurface), never into a shared CTexture
+	// the render thread may bind meanwhile; the main thread then takes it in
+	// as Load would (LoadFrom). Anything else loads on the main thread.
+	static bool LoadsPlain(LPCSTR name);
+	static ID3DBaseTexture* LoadSurface(LPCSTR name, u32& mem);
+	void LoadFrom(ID3DBaseTexture* surface, u32 mem);
+private:
+	// A plain texture's state from its loaded surface (Load, LoadFrom).
+	void AdoptSurface(ID3DBaseTexture* surface, u32 mem);
+public:
+#endif
 	void Unload(void);
 	//	void								Apply			(u32 dwStage);
 

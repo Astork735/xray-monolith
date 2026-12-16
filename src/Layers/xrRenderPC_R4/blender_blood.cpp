@@ -26,7 +26,14 @@ void CBlender_blood_decal::Compile(CBlender_Compile& C)
 	C.r_dx10Texture("s_position", r2_RT_P);
 	C.r_dx10Texture("s_blood_pages", "$user$blood_pages");
 	// Clamped: wrapping, a page's mips would take stains from its far edge.
-	C.r_dx10Sampler("smp_rtlinear");
+	// Trilinear: the shader picks the level from the pixel's footprint
+	// (derivatives of the G-buffer position jump at every edge).
+	const u32 stage = C.r_dx10Sampler("smp_blood");
+	if (stage != u32(-1))
+	{
+		C.i_dx10Address(stage, D3DTADDRESS_CLAMP);
+		C.i_dx10Filter(stage, D3DTEXF_LINEAR, D3DTEXF_LINEAR, D3DTEXF_LINEAR);
+	}
 	C.r_End();
 }
 

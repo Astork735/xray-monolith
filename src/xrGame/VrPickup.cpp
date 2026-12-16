@@ -3,6 +3,7 @@
 #include "VrWeaponInteractionInternal.h"
 #include "HudItem.h"
 #include "WeaponAmmo.h"
+#include "Bolt.h"
 #include "Weapon.h"
 #include "Actor.h"
 #include "inventory.h"
@@ -16,6 +17,7 @@
 #include "../Include/xrRender/RenderVisual.h"
 #include "../xrPhysics/PhysicsShell.h"
 #include "../xrphysics/Extendedgeom.h"
+#include "../xrPhysics/PHCollideValidator.h"
 #include "Entity_alive.h"
 #include "InventoryBox.h"
 #include "holder_custom.h"
@@ -109,6 +111,28 @@ void VrHeldItemContact(bool& do_colide, bool bo1, dContact& c, SGameMtl*, SGameM
     IPhysicsShellHolder* owner=data ? data->ph_ref_object : nullptr;
     if (owner && (owner->IsActor() || owner->IsStalker())) do_colide=false;
 }
+// Also kept off the characters before any contact is made (the
+// collision class bit the engine gives dead bodies): the filter above runs
+// on a contact once made, and a material marked an actor obstacle turns that
+// contact back on afterwards (CPHActorCharacter::InitContact). Only a bit
+// set here is cleared again.
+xr_vector<CPhysicsShell*> g_held_off_characters;
+void HoldOffCharacters(CPhysicsShell* shell)
+{
+    shell->add_ObjectContactCallback(VrHeldItemContact);
+    auto& bits=shell->collide_class_bits();
+    if (bits.test(CPHCollideValidator::cbNCClassCharacter)) return;
+    bits.set(CPHCollideValidator::cbNCClassCharacter,TRUE);
+    g_held_off_characters.push_back(shell);
+}
+void LetCharactersCollide(CPhysicsShell* shell)
+{
+    shell->remove_ObjectContactCallback(VrHeldItemContact);
+    const auto it=std::find(g_held_off_characters.begin(),g_held_off_characters.end(),shell);
+    if (it==g_held_off_characters.end()) return;
+    shell->collide_class_bits().set(CPHCollideValidator::cbNCClassCharacter,FALSE);
+    g_held_off_characters.erase(it);
+}
 using HeldCollision=vr::HeldCollisionRegistry<CObject,CPhysicsShell>;
 HeldCollision::Record ResolveHeldShell(u16 id)
 {
@@ -137,8 +161,8 @@ void SyncHeldCollision(CActor& actor)
 {
     auto& state=actor.m_vr_pickup;
     state.held_collisions.Update(Device.dwTimeGlobal,state.grabbed_id,ResolveHeldShell,
-        [](CPhysicsShell* shell) { shell->add_ObjectContactCallback(VrHeldItemContact); },
-        [](CPhysicsShell* shell) { shell->remove_ObjectContactCallback(VrHeldItemContact); });
+        [](CPhysicsShell* shell) { HoldOffCharacters(shell); },
+        [](CPhysicsShell* shell) { LetCharactersCollide(shell); });
 }
 // The second of two hands on one item: the hand that took it later.
 bool Secondary(const CActor::VrPickupState& state, int side)
@@ -210,12 +234,13 @@ void ReleaseVrPickup(CActor& actor)
         shell->Enable(); shell->set_LinearVel(velocity);
     }
     state.held_collisions.Clear(ResolveHeldShell,
-        [](CPhysicsShell* shell) { shell->remove_ObjectContactCallback(VrHeldItemContact); });
+        [](CPhysicsShell* shell) { LetCharactersCollide(shell); });
     for (int side=0;side<2;++side)
     {
         state.grabbed_id[side]=u16(-1);
         state.grab_placed[side]=state.grab_pointed[side]=state.pickup_armed[side]=false;
     }
+    VrHandsLetGoOf(actor,vr::Holding::Item);
 }
 
 void ForgetVrPickupObject(CActor& actor, CObject* object)
@@ -224,13 +249,30 @@ void ForgetVrPickupObject(CActor& actor, CObject* object)
     auto& state=actor.m_vr_pickup;
     auto* holder=smart_cast<CPhysicsShellHolder*>(object);
     state.held_collisions.ForgetObject(object,holder ? holder->PPhysicsShell() : nullptr,
-        [](CPhysicsShell* shell) { shell->remove_ObjectContactCallback(VrHeldItemContact); });
+        [](CPhysicsShell* shell) { LetCharactersCollide(shell); });
     for (int side=0;side<2;++side)
         if (state.grabbed_id[side]!=u16(-1) && state.grabbed_id[side]==object->ID())
         {
             state.grabbed_id[side]=u16(-1);
             state.grab_placed[side]=state.pickup_armed[side]=false;
+            VrHandsLetGo(actor,side,vr::Holding::Item);
         }
+}
+
+void VrDropGrabbed(CActor& actor, int side)
+{
+    if (side<0 || side>1) return;
+    auto& state=actor.m_vr_pickup;
+    auto* grabbed=CarriedWorldItem(state.grabbed_id[side]);
+    // Unless the other hand holds it too, woken it falls with the hand's motion.
+    if (grabbed && state.grabbed_id[1-side]!=state.grabbed_id[side])
+    {
+        grabbed->PPhysicsShell()->Enable();
+        grabbed->PPhysicsShell()->set_LinearVel(CarryVelocity(state,side));
+    }
+    state.grabbed_id[side]=u16(-1);
+    state.pickup_armed[side]=false;
+    VrHandsLetGo(actor,side,vr::Holding::Item);
 }
 
 void ReleaseVrPickupShell(CPhysicsShellHolder& object)
@@ -448,8 +490,10 @@ CPhysicsShellHolder* ResolveGrabTarget(CActor& actor, int side, bool near_only, 
 namespace
 {
 // Begin a loose-world hold without transferring inventory ownership.
-void BeginCarry(CActor& actor, int side, CPhysicsShellHolder& item, const Fmatrix& hand, bool pointed)
+// False when the hand may not take it (it holds or works something else).
+bool BeginCarry(CActor& actor, int side, CPhysicsShellHolder& item, const Fmatrix& hand, bool pointed)
 {
+    if (!VrHandsClaim(actor,side,vr::Holding::Item,item.ID())) return false;
     auto& state=actor.m_vr_pickup;
     Fmatrix& offset=state.grab_offset[side];
     offset.mul_43(Fmatrix().invert(hand),item.XFORM());
@@ -467,8 +511,13 @@ void BeginCarry(CActor& actor, int side, CPhysicsShellHolder& item, const Fmatri
     state.grab_pointed[side]=pointed;
     state.grab_time[side]=Device.dwTimeGlobal;
     state.grabbed_id[side]=item.ID();
+    // Off the player from the grab on: placed into the palm through the
+    // body (a long gun pulled to the hand), the physics step before the
+    // frame's end (VrSnapHeldItems) shoved the player away.
+    SyncHeldCollision(actor);
     g_regrip[side].id=u16(-1);
     PlaceCarriedItem(actor,side,item);
+    return true;
 }
 
 void SettleCarry(CActor& actor, int side, CPhysicsShellHolder& item)
@@ -480,11 +529,32 @@ void SettleCarry(CActor& actor, int side, CPhysicsShellHolder& item)
     state.grab_offset[side].c.lerp(state.grab_from[side],state.grab_target[side].c,t*t*(3.f-2.f*t));
 }
 
+// A hand at the handle of a weapon that is not in the inventory (lying or
+// carried): the handle is where a character's hand holds it (the weapon's
+// own offset from that hand, its section's position and orientation), its
+// forward the model's +z (the way it fires outside first person). The same
+// reach as a wielded weapon's handle (vr::HandAtWeaponGrip).
+bool AtLooseWeaponGrip(CWeapon& weapon, const Fvector& hand)
+{
+    Fvector grip;
+    weapon.XFORM().transform_tiny(grip,Fmatrix().invert(weapon.get_mOffset()).c);
+    return vr::HandAtWeaponGrip(Pick(hand),Pick(grip),Pick(weapon.XFORM().k));
+}
+
 // Storage always uses the native pickup event and its script callbacks.
 // Where a carried item would go when let go now (VrStoreTarget), or none.
 VrStore CarriedStore(CPhysicsShellHolder& object, CActor& actor, const Fvector& hand, Fvector* centre=nullptr)
 {
     if (!object.cast_inventory_item()) return VrStoreNone;
+    // A bolt picked up off the ground goes back in the bolt pouch, as one
+    // from the pouch is let go there (its ring the pouch's colour).
+    Fvector pouch;
+    if (smart_cast<CBolt*>(&object) && vr::BodySlots() && VrBodySlotPoint(actor,vr::BodyBolt,pouch) &&
+        pouch.distance_to(hand)<=vr::BodySlotRadius())
+    {
+        if (centre) *centre=pouch;
+        return VrStorePouch;
+    }
     return VrStoreTarget(actor,hand,smart_cast<CWeaponAmmo*>(&object)!=nullptr,centre);
 }
 bool StoreCarriedItem(CActor& actor, int side, CPhysicsShellHolder& object, const Fvector& hand)
@@ -494,6 +564,7 @@ bool StoreCarriedItem(CActor& actor, int side, CPhysicsShellHolder& object, cons
     auto& state=actor.m_vr_pickup;
     state.grabbed_id[side]=u16(-1);
     state.pickup_armed[side]=false;
+    VrHandsLetGo(actor,side,vr::Holding::Item);
     Game().SendPickUpEvent(actor.ID(),object.ID());
     vr::HandHaptic(side,0.22f);
     return true;
@@ -526,6 +597,7 @@ bool HolsterCarriedWeapon(CActor& actor, int side, CPhysicsShellHolder& item, co
     auto& state=actor.m_vr_pickup;
     state.grabbed_id[side]=u16(-1);
     state.pickup_armed[side]=false;
+    VrHandsLetGo(actor,side,vr::Holding::Item);
     state.wield_id=weapon->ID();
     state.wield_hand=side;
     state.wield_stow=true;
@@ -592,22 +664,42 @@ void UpdateVrPickup(CActor& actor, int side, bool available, bool grip, bool tri
     Fvector& previous_grab_position=state.previous_grab_position[side];
     bool& pickup_armed=state.pickup_armed[side];
     Fmatrix hand,aim;
+    // Where each hand last held its item, to keep it there out of tracking.
+    static Fmatrix held_at[2];
+    static bool held_at_valid[2]{};
     // available already excludes talking (UpdateVrWeapons).
     const bool valid=available && VrControlsFree(actor) &&
         vr::HandTransform(side,false,hand) && vr::HandTransform(side,true,aim);
     auto* grabbed=CarriedWorldItem(grabbed_id);
-    if (!grabbed) grabbed_id=u16(-1);
+    if (!grabbed && grabbed_id!=u16(-1)) { grabbed_id=u16(-1); VrHandsLetGo(actor,side,vr::Holding::Item); }
+    if (!grabbed) held_at_valid[side]=false;
     if (!valid)
     {
-        // Lost tracking (reaching behind the back) or a menu: let go, and
-        // woken it falls, as any let-go item does. Moved by hand its body
-        // may have slept and hung in the air (unless the other hand holds it).
+        // Out of tracking (reaching behind the back), a menu or a dialog:
+        // still held where it was while the hand stays closed (ticket 04:
+        // losing tracking never lets go, only opening the hand does).
+        if (grabbed && (state.grip_held[side] || vr::TriggerPulled(vr::HandTrigger(side))))
+        {
+            if (held_at_valid[side] && !Secondary(state,side))
+            {
+                grabbed->PPhysicsShell()->SetGlTransformDynamic(held_at[side]);
+                grabbed->PPhysicsShell()->set_LinearVel(Fvector().set(0,0,0));
+                grabbed->XFORM().set(held_at[side]);
+                grabbed->spatial_move();
+            }
+            return;
+        }
+        // Opened there: let go where it is, at rest (no motion to throw it
+        // with), and woken it falls, as any let-go item does. Moved by hand
+        // its body may have slept and hung in the air (unless the other hand
+        // holds it).
         if (grabbed && state.grabbed_id[1-side]!=grabbed_id)
         {
             grabbed->PPhysicsShell()->Enable();
-            grabbed->PPhysicsShell()->set_LinearVel(CarryVelocity(state,side));
+            grabbed->PPhysicsShell()->set_LinearVel(Fvector().set(0,0,0));
         }
-        grabbed_id=u16(-1); pickup_armed=false; return;
+        held_at_valid[side]=false;
+        grabbed_id=u16(-1); pickup_armed=false; VrHandsLetGo(actor,side,vr::Holding::Item); return;
     }
     // The grip with the same hysteresis as everything else the hand holds.
     const bool down=grip || trigger;
@@ -627,6 +719,7 @@ void UpdateVrPickup(CActor& actor, int side, bool available, bool grip, bool tri
                 // Re-taken at the controller, the hand jumped off the item
                 // and its fingers closed on it somewhere else.
                 grabbed_id=u16(-1);
+                VrHandsLetGo(actor,side,vr::Holding::Item);
                 Fmatrix other_hand;
                 if (vr::HandTransform(other,false,other_hand))
                 {
@@ -648,10 +741,20 @@ void UpdateVrPickup(CActor& actor, int side, bool available, bool grip, bool tri
             if (!HolsterCarriedWeapon(actor,side,*grabbed,hand.c) && !StoreCarriedItem(actor,side,*grabbed,hand.c))
             {
                 grabbed_id=u16(-1);
+                VrHandsLetGo(actor,side,vr::Holding::Item);
                 // Moved by hand, its body may have gone to sleep: woken, it
                 // falls (or flies) at once instead of hanging in the air.
                 grabbed->PPhysicsShell()->Enable();
-                grabbed->PPhysicsShell()->set_LinearVel(CarryVelocity(state,side));
+                // A bolt flies as one thrown from the pouch does; anything
+                // else keeps the hand's own motion.
+                Fvector thrown;
+                auto* bolt=smart_cast<CBolt*>(grabbed);
+                if (bolt && VrLooseBoltThrow(actor,side,*bolt,thrown))
+                {
+                    grabbed->PPhysicsShell()->set_LinearVel(thrown);
+                    grabbed->PPhysicsShell()->set_AngularVel(state.hand_angular[side]);
+                }
+                else grabbed->PPhysicsShell()->set_LinearVel(CarryVelocity(state,side));
             }
             return;
         }
@@ -683,6 +786,7 @@ void UpdateVrPickup(CActor& actor, int side, bool available, bool grip, bool tri
         grabbed->PPhysicsShell()->set_LinearVel(velocity);
         grabbed->XFORM().set(target);
         grabbed->spatial_move();
+        held_at[side]=target; held_at_valid[side]=true;
         // Stored only when let go (above), where VrHandStoreRing lights it:
         // brought there it is still in the hand, to be let go or taken on.
         return;
@@ -709,19 +813,26 @@ void UpdateVrPickup(CActor& actor, int side, bool available, bool grip, bool tri
     // A hand grab does not transfer inventory ownership. Before-pickup
     // hooks (notably FDDA) can reject it and queue a different pickup;
     // native pickup callbacks run only when wielded or stowed.
-    // Join the other hand before considering a slot-weapon pickup.
-    if (item_object->ID()==state.grabbed_id[1-side])
+    auto* weapon=smart_cast<CWeapon*>(item_object);
+    const bool slot_weapon=weapon && (weapon->BaseSlot()==INV_SLOT_2 || weapon->BaseSlot()==INV_SLOT_3);
+    const vr::ActiveItem hands=VrActiveItemState(actor,item_object);
+    const bool may_wield=slot_weapon && vr::TakeIntoHand(hands,VrFreeWeaponSlot(actor,*weapon)!=NO_ACTIVE_SLOT);
+    // Joining the other hand on what it carries holds it with both hands;
+    // a slot weapon closed on at its handle with no other weapon out is
+    // taken into this hand instead (wielded, the carrying hand let go once
+    // it is in the inventory). Taken by the support hand while a weapon
+    // was out, it is carried until then.
+    if (item_object->ID()==state.grabbed_id[1-side] && !(may_wield && AtLooseWeaponGrip(*weapon,hand.c)))
     {
-        BeginCarry(actor,side,*item_object,hand,false);
+        if (!BeginCarry(actor,side,*item_object,hand,false)) return;
         vr::HandHaptic(side,0.12f);
         if (vr::ContactDebug()>0) Msg("* [VR pickup] hand %d: %s held with both hands",side,item_object->cName().c_str());
         return;
     }
-    auto* weapon=smart_cast<CWeapon*>(item_object);
-    const bool slot_weapon=weapon && (weapon->BaseSlot()==INV_SLOT_2 || weapon->BaseSlot()==INV_SLOT_3);
-    const vr::ActiveItem hands=VrActiveItemState(actor,item_object);
-    if (slot_weapon && vr::TakeIntoHand(hands,VrFreeWeaponSlot(actor,*weapon)!=NO_ACTIVE_SLOT))
+    if (may_wield)
     {
+        // Held from the grab, on its way into the hand (spec decision 3).
+        if (!VrHandsClaim(actor,side,vr::Holding::Weapon,weapon->ID())) return;
         state.wield_id=weapon->ID();
         state.wield_hand=side;
         state.wield_stow=false;
@@ -731,7 +842,7 @@ void UpdateVrPickup(CActor& actor, int side, bool available, bool grip, bool tri
         if (vr::ContactDebug()>0) Msg("* [VR pickup] hand %d: wielding %s",side,weapon->cName().c_str());
         return;
     }
-    BeginCarry(actor,side,*item_object,hand,!touching);
+    if (!BeginCarry(actor,side,*item_object,hand,!touching)) return;
     previous_grab_position=item_object->Position();
     vr::HandHaptic(side,0.12f);
     if (vr::ContactDebug()>0)

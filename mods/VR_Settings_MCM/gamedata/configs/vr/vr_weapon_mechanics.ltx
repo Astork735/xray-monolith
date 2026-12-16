@@ -16,7 +16,10 @@
 ;             chambers | muzzle
 ; has_bolt_catch, has_bolt_release, has_slide_stop, has_slide_release,
 ; supports_last_round_hold_open, has_dust_cover, handle_notch,
-; ambidextrous_handle, vr_reload_supported = true | false
+; ambidextrous_handle, open_bolt, vr_reload_supported = true | false
+;   (open_bolt: fires from the rear, cocked on its sear; home after the last
+;   round until racked again. Found from where the idle or the model rests
+;   the bolt; this names one the model does not show)
 ;   (vr_reload_supported = false, or feed = none | cylinder | muzzle, leaves
 ;   the weapon on the game's own reload: its magazine, shells or barrels
 ;   are not handled by hand)
@@ -52,7 +55,8 @@
 ;                    when the shots do not animate it, and is the cycling part
 ;                    when no animation moves one
 ; charging_handle_bones  bone names of a charging handle (not a bare
-;                    "handle": that also names carry handles)
+;                    "handle": that also names carry handles; "raczka" is
+;                    the T-handle of GAMMA's M4A1 Siber and XM4)
 ; trigger_bones      bone names of the trigger; the grip, the bore's centre
 ;                    line and the magazine well are found from it
 ; loose_rounds       ammunition : mesh : half length (m). A clip-fed model
@@ -75,7 +79,7 @@
 [vr_derivation]
 spent_case_bones   = gilza, casing
 bolt_bones         = zatvor, bolt, carrier
-charging_handle_bones = charg, cocking, rukoyat
+charging_handle_bones = charg, cocking, rukoyat, raczka
 trigger_bones      = trigger, spust, spusk
 loose_rounds       = 7.62x39:vr\round_762x39.ogf:0.028
 red_dot_shaders    = light_dot, reflex
@@ -94,6 +98,10 @@ laser_shaders      = laserbeam
 mouse_tuned_devices = detector_radio
 ; A grenade's pin (its ring under it): pulled out by the other hand's trigger.
 grenade_pin_bones  = eka, pin, ring
+; The barrel's end: the flash is there when the HUD section's fire point lies
+; past the drawn barrel (GAMMA's TT-33 sets fire_point twice; the later one,
+; wpn_body + 30 cm, is 5 cm ahead of its barrel).
+muzzle_bones       = muzzle
 
 ; ---------------------------------------------------------------------------
 ; Firearm knowledge the vanilla models do not show (their animations have no
@@ -308,6 +316,13 @@ handle_notch = true
 supports_last_round_hold_open = false
 has_bolt_catch = false
 handle_notch = true
+
+; Open bolts the model does not show: the MAC-10's telescoping bolt wraps
+; its barrel, so its mesh reaches past the magazine's mouth wherever it
+; rests. Cocked where the model has it; it runs forward from there.
+
+[wpn_mac10]
+open_bolt = true
 
 ; A charging handle with a knob on each side; either hand racks it from its
 ; own side. Needed where the model has the second knob in the receiver mesh

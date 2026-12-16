@@ -68,9 +68,13 @@ void CRocketLauncher::DetachRocket(u16 rocket_id, bool bLaunch)
 {
 	CObject* obj = Level().Objects.net_Find(rocket_id);
 	if (!obj) return;
+	CCustomRocket* pRocket = smart_cast<CCustomRocket*>(obj);
+	// Marked launched before it leaves the launcher: its OnH_A_Independent
+	// starts the engine only for a launched rocket. Marked after (as the
+	// parent was cleared first), an RPG-7's rocket left without its engine
+	// and fell from the tube at its launch speed.
+	if (pRocket) pRocket->m_bLaunched = bLaunch;
 	obj->H_SetParent(nullptr);
-
-	CCustomRocket* pRocket = smart_cast<CCustomRocket*>(Level().Objects.net_Find(rocket_id));
 	if (!pRocket) return;
 
 	VERIFY(pRocket);

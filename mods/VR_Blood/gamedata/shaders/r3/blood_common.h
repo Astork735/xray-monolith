@@ -11,27 +11,42 @@ static const float blood_relief = 0.15;	// surface relief in fluid-amount units
 static const float blood_floor_film = 0.04;
 static const float blood_wall_film = 0.45;
 
-float blood_hash1(float n)
+// Integer hashes (blood::Hash, xrEngine/Blood/blood_logic.h): exact at any
+// coordinate. The float hash they replace, frac(cell * 456.21), lost its low
+// bits a few dozen metres from a level's origin and fell into a grid of a
+// few values: square stain edges and square hollows for pools to fill.
+uint blood_ihash(uint x)
 {
-	return frac(sin(n) * 43758.5453);
+	x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16;
+	return x;
 }
 
-float blood_hash2(float2 p)
+// 0..1 for an integer lattice cell and a salt (a seed, a channel).
+float blood_hash_cell(int2 cell, uint salt)
 {
-	p = frac(p * float2(123.34, 456.21));
-	p += dot(p, p + 45.32);
-	return frac(p.x * p.y);
+	uint h = blood_ihash(asuint(cell.x) ^ blood_ihash(asuint(cell.y) + salt * 0x9e3779b9U));
+	return float(h & 0xffffffU) * (1.0 / 16777216.0);
 }
 
+// 0..1 for a splat's seed and a draw number.
+float blood_hash_seed(uint seed, int k)
+{
+	return blood_hash_cell(int2(k, 0), seed);
+}
+
+// Value noise on the integer lattice; `p` may be a world coordinate in
+// metres times the frequency: the cell is exact, the fraction keeps 1/256 of
+// a cell up to 2^15 cells.
 float blood_noise(float2 p)
 {
-	float2 i = floor(p);
-	float2 f = frac(p);
+	float2 fl = floor(p);
+	int2 i = int2(fl);
+	float2 f = p - fl;
 	float2 u = f * f * (3.0 - 2.0 * f);
-	float a = blood_hash2(i);
-	float b = blood_hash2(i + float2(1, 0));
-	float c = blood_hash2(i + float2(0, 1));
-	float d = blood_hash2(i + float2(1, 1));
+	float a = blood_hash_cell(i, 0U);
+	float b = blood_hash_cell(i + int2(1, 0), 0U);
+	float c = blood_hash_cell(i + int2(0, 1), 0U);
+	float d = blood_hash_cell(i + int2(1, 1), 0U);
 	return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
 }
 

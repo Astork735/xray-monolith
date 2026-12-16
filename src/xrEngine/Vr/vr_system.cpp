@@ -7,6 +7,7 @@
 #include "vr_system.h"
 #include "vr_performance.h"
 #include "vr_ui_policy.h"
+#include "vr_policy.h"
 #include "vr_gameplay_policy.h"
 #include "vr_config.h"
 #include "vr_tracking.h"
@@ -98,16 +99,42 @@ bool CVrSystem::CreateInstance()
     if (!m_visibility_mask_extension) Msg("* [VR] visibility mask (XR_KHR_visibility_mask): not offered by this runtime");
     return true;
 }
+// Frames are submitted with opaque composition: the game's world fills the
+// view. A runtime that only composes see-through (additive or alpha-blended
+// passthrough) cannot show them, so VR does not start and says why.
+static bool OpaqueStereoOffered(XrInstance instance, XrSystemId system)
+{
+    uint32_t count = 0;
+    if (!vr::Succeeded(xrEnumerateEnvironmentBlendModes(instance, system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+        0, &count, nullptr), "enumerate blend modes")) return false;
+    std::vector<XrEnvironmentBlendMode> modes(count);
+    if (count && !vr::Succeeded(xrEnumerateEnvironmentBlendModes(instance, system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+        count, &count, modes.data()), "enumerate blend modes")) return false;
+    modes.resize(count);
+    if (std::find(modes.begin(), modes.end(), XR_ENVIRONMENT_BLEND_MODE_OPAQUE) != modes.end()) return true;
+    Msg("! [VR] this runtime does not offer opaque stereo composition (%u other blend mode(s)); "
+        "the game needs it, so VR is not started", unsigned(count));
+    return false;
+}
+// Set when a session had to be left open (its GPU work unknown): this run
+// starts no other.
+static bool g_openxr_abandoned = false;
 bool CVrSystem::Prepare()
 {
     if (m_instance != XR_NULL_HANDLE && m_system != XR_NULL_SYSTEM_ID) return true;
+    if (g_openxr_abandoned)
+    {
+        Msg("! [VR] not started: an earlier session could not be closed safely this run (restart the game)");
+        return false;
+    }
     m_lost = false;
     if (CreateInstance())
     {
         XrSystemGetInfo info{XR_TYPE_SYSTEM_GET_INFO};
         info.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
         if (vr::Succeeded(xrGetSystem(m_instance, &info, &m_system), "xrGetSystem(HMD)") &&
-            vr::QueryGraphicsRequirements(m_instance, m_system, m_graphics)) return true;
+            vr::QueryGraphicsRequirements(m_instance, m_system, m_graphics) &&
+            OpaqueStereoOffered(m_instance, m_system)) return true;
     }
     Shutdown();
     return false;
@@ -126,7 +153,7 @@ bool CVrSystem::CreateSpaces()
     m_view_space = m_origin_mode == 1 && m_stage_space ? m_stage_space : m_local_space;
     return true;
 }
-bool CVrSystem::Initialize(ID3D11Device* device, unsigned width, unsigned height, int format)
+bool CVrSystem::Initialize(ID3D11Device* device)
 {
     if (!device || !Prepare()) return false;
     IDXGIDevice* dxgi = nullptr;
@@ -147,8 +174,7 @@ bool CVrSystem::Initialize(ID3D11Device* device, unsigned width, unsigned height
     XrSessionCreateInfo info{XR_TYPE_SESSION_CREATE_INFO};
     info.next = &binding; info.systemId = m_system;
     bool ok = vr::Succeeded(xrCreateSession(m_instance, &info, &m_session), "xrCreateSession") &&
-        CreateSpaces() && vr::CreateEyeSwapchains(device, m_instance, m_session, m_system, m_graphics,
-            width, height, format, m_eyes);
+        CreateSpaces() && vr::CreateEyeSwapchains(device, m_instance, m_session, m_system, m_eyes);
     if (ok)
     {
         XrViewConfigurationView ui{XR_TYPE_VIEW_CONFIGURATION_VIEW};
@@ -167,12 +193,13 @@ bool CVrSystem::Initialize(ID3D11Device* device, unsigned width, unsigned height
     while (!m_lost && m_state != XR_SESSION_STATE_VISIBLE && m_state != XR_SESSION_STATE_FOCUSED &&
         GetTickCount64() - m_start_time < 5000)
     {
+        // This runs inside the renderer's creation: the window's posted
+        // messages (activation, typed characters) wait for the main loop, as
+        // dispatching them here ran the engine's handlers against a half-made
+        // device. Looking at the queue still keeps the window responsive, and
+        // a quit stays in it for the main loop.
         MSG message;
-        while (PeekMessage(&message, nullptr, 0, 0, PM_REMOVE))
-        {
-            if (message.message == WM_QUIT) { PostQuitMessage(int(message.wParam)); m_lost = true; break; }
-            TranslateMessage(&message); DispatchMessage(&message);
-        }
+        if (PeekMessage(&message, nullptr, WM_QUIT, WM_QUIT, PM_NOREMOVE)) { m_lost = true; break; }
         PollEvents();
         if (IsActive() && PrepareFrame()) SubmitFrame();
         else Sleep(1);
@@ -184,9 +211,73 @@ bool CVrSystem::Initialize(ID3D11Device* device, unsigned width, unsigned height
     Msg("* [VR] stereo session ready: %ux%u per eye", Width(), Height());
     return true;
 }
+// OpenXR: the GPU work on a swapchain's images (the eyes, the mirror's reads,
+// the depth copies) has to be finished before the swapchain is destroyed. A
+// removed device runs nothing more, so there is nothing to wait for. Waits
+// until an event query says so (a GPU the driver resets is a removed device
+// within its 2 s timeout); without one, or still running after 10 s, it is
+// unknown (vr::WaitForGpuIdle).
+#ifdef XR_VR_TEST
+// Tests: the GPU's work comes back unknown (a hung GPU, no query).
+bool g_vr_test_gpu_unknown = false;
+#endif
+static vr::GpuIdle WaitForGpu(ID3D11Device* device, ID3D11DeviceContext* context)
+{
+#ifdef XR_VR_TEST
+    if (g_vr_test_gpu_unknown) return vr::GpuIdle::Unknown;
+#endif
+    if (!device || !context) return vr::GpuIdle::Finished;
+    const auto removed = [device] { return FAILED(device->GetDeviceRemovedReason()); };
+    if (removed()) return vr::GpuIdle::DeviceRemoved;
+    context->Flush();
+    D3D11_QUERY_DESC desc{D3D11_QUERY_EVENT, 0};
+    ID3D11Query* query = nullptr;
+    if (FAILED(device->CreateQuery(&desc, &query))) query = nullptr;
+    if (query) { context->End(query); context->Flush(); }
+    const ULONGLONG start = GetTickCount64();
+    bool reported = false;
+    const vr::GpuIdle idle = vr::WaitForGpuIdle(
+        [&]() -> int
+        {
+            if (!query) return -1;
+            BOOL done = FALSE;
+            const HRESULT result = context->GetData(query, &done, sizeof(done), 0);
+            if (result == S_OK) return done ? 1 : 0;
+            return result == S_FALSE ? 0 : (removed() ? 0 : -1);
+        },
+        removed,
+        [&] { return GetTickCount64() - start; },
+        [&]
+        {
+            if (!reported && GetTickCount64() - start > 2000)
+            {
+                reported = true;
+                Msg("! [VR] the GPU has not finished the frame's work after 2 s; waiting before the swapchains go");
+            }
+            SwitchToThread();
+        },
+        10000);
+    if (query) query->Release();
+    return idle;
+}
 void CVrSystem::Shutdown()
 {
     if (m_frame_begun) SubmitFrame();
+    const vr::GpuIdle idle = WaitForGpu(m_device, m_context);
+    // Once a session is left open it stays so for the run: a later stop (the
+    // game's exit) has no device to wait on and would otherwise take the GPU
+    // for idle and unload the loader the open session lives in.
+    const bool destroy = !g_openxr_abandoned && vr::SwapchainsDestroyable(idle);
+    if (!destroy && !g_openxr_abandoned)
+    {
+        // Destroying a swapchain (or its session, or the instance, which
+        // destroy theirs) under GPU work still using its images is not
+        // allowed: they are left as they are, and the runtime closes them with
+        // the process. VR stays off for this run.
+        Msg("! [VR] the GPU's work on the headset images could not be confirmed finished; "
+            "the OpenXR session is left open and VR stays off until the game restarts");
+        g_openxr_abandoned = true;
+    }
     vr::PerfDetach();
     m_body.Destroy();
     m_body.ResetAvailability();
@@ -199,16 +290,26 @@ void CVrSystem::Shutdown()
     }
     m_floor_valid = false;
     VrInput::Get().Shutdown();
-    for (auto& eye : m_eyes) vr::DestroyEyeSwapchain(eye);
-    for (auto& depth : m_depth) vr::DestroyEyeSwapchain(depth);
+    if (destroy)
+    {
+        for (auto& eye : m_eyes) vr::DestroyEyeSwapchain(eye);
+        for (auto& depth : m_depth) vr::DestroyEyeSwapchain(depth);
+        vr::DestroyEyeSwapchain(m_ui);
+        if (m_head_space && xrDestroySpace) xrDestroySpace(m_head_space);
+        if (m_stage_space && xrDestroySpace) xrDestroySpace(m_stage_space);
+        if (m_local_space && xrDestroySpace) xrDestroySpace(m_local_space);
+        if (m_session && xrDestroySession) xrDestroySession(m_session);
+        if (m_instance && xrDestroyInstance) xrDestroyInstance(m_instance);
+    }
+    else
+    {
+        // Forgotten, not destroyed: nothing here touches them again.
+        for (auto& eye : m_eyes) eye = {};
+        for (auto& depth : m_depth) depth = {};
+        m_ui = {};
+    }
     m_depth_extension = m_depth_submitted[0] = m_depth_submitted[1] = false;
-    vr::DestroyEyeSwapchain(m_ui);
-    if (m_head_space && xrDestroySpace) xrDestroySpace(m_head_space);
-    if (m_stage_space && xrDestroySpace) xrDestroySpace(m_stage_space);
-    if (m_local_space && xrDestroySpace) xrDestroySpace(m_local_space);
     m_head_space = m_stage_space = m_local_space = m_view_space = XR_NULL_HANDLE;
-    if (m_session && xrDestroySession) xrDestroySession(m_session);
-    if (m_instance && xrDestroyInstance) xrDestroyInstance(m_instance);
     m_session = XR_NULL_HANDLE; m_instance = XR_NULL_HANDLE; m_system = XR_NULL_SYSTEM_ID;
     for (auto& sample : m_timing)
     {
@@ -227,7 +328,8 @@ void CVrSystem::Shutdown()
     m_body_owner = nullptr; m_gameplay_bound = false; m_world_offset.set(0,0,0);
     m_space_change_time = 0; m_state = XR_SESSION_STATE_UNKNOWN;
     g_vr_owns_present = false;
-    vr::UnloadOpenXR();
+    // The loader stays with a session left open: its handles live in it.
+    if (destroy) vr::UnloadOpenXR();
 }
 void CVrSystem::HandleSessionStateChanged(const XrEventDataSessionStateChanged& event)
 {
@@ -402,6 +504,28 @@ bool CVrSystem::UpdateTracking()
     UpdateBodyTracking(info.displayTime);
     return true;
 }
+bool CVrSystem::RelocateViews()
+{
+    if (!m_frame_begun || !m_views_valid || m_lost || !m_origin_valid || vr::PerfLegacy()) return false;
+    vr::PerfScope timing(vr::PerfStage::Tracking);
+    XrViewLocateInfo info{XR_TYPE_VIEW_LOCATE_INFO};
+    info.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    info.displayTime = m_frame_state.predictedDisplayTime; info.space = m_view_space;
+    XrViewState state{XR_TYPE_VIEW_STATE};
+    XrView views[2]{{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    uint32_t count = 0;
+    const XrViewStateFlags valid = XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
+    if (XR_FAILED(xrLocateViews(m_session, &info, &state, 2, &count, views)) || count != 2 ||
+        (state.viewStateFlags & valid) != valid) return false;
+    XrSpaceLocation head{XR_TYPE_SPACE_LOCATION};
+    const XrSpaceLocationFlags located = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+    if (XR_FAILED(xrLocateSpace(m_head_space, m_view_space, info.displayTime, &head)) ||
+        (head.locationFlags & located) != located) return false;
+    m_views[0] = views[0]; m_views[1] = views[1];
+    m_head_pose = head.pose;
+    m_head_body.mul_43(m_tracking_to_body, PoseMatrix(m_head_pose));
+    return true;
+}
 void CVrSystem::UpdateBodyTracking(XrTime time)
 {
     // The real floor: STAGE's origin wherever the view space is.
@@ -504,23 +628,38 @@ bool CVrSystem::PrepareFrame()
     vr::PerfBeginFrame(Device.dwFrame);
     XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO};
     XrResult wait_result;
+    const bool half_rate = vr_half_rate && !vr::PerfLegacy();
+    LARGE_INTEGER called{}, returned{};
     {
+        // The pacing sleep is a wait like the runtime's own: not the frame's work.
         vr::PerfScope timing(vr::PerfStage::WaitFrame);
+        PaceFrame(half_rate);
+        QueryPerformanceCounter(&called);
         wait_result=xrWaitFrame(m_session, &wait, &m_frame_state);
+        QueryPerformanceCounter(&returned);
     }
     vr::PerfXrResult(vr::PerfStage::WaitFrame, int(wait_result));
     if (wait_result==XR_TIMEOUT_EXPIRED)
     {
         Msg("* [VR] xrWaitFrame timed out; skipping this simulation sample");
         m_views_valid = false;
+        m_pacer.Reset();
         VrInput::Get().Invalidate();
         return false;
     }
     if (!Check(wait_result, "xrWaitFrame"))
     {
         m_views_valid = false;
+        m_pacer.Reset();
         VrInput::Get().Invalidate();
         return false;
+    }
+    if (half_rate)
+    {
+        LARGE_INTEGER frequency{};
+        QueryPerformanceFrequency(&frequency);
+        const auto period = std::int64_t(double(m_frame_state.predictedDisplayPeriod) * 1e-9 * double(frequency.QuadPart));
+        m_pacer.Waited(called.QuadPart, returned.QuadPart, period);
     }
     vr::PerfFrameInfo(Width(), Height(), m_frame_state.predictedDisplayTime,
         double(m_frame_state.predictedDisplayPeriod)/1e6, m_frame_state.shouldRender != 0, Device.b_is_Active != 0);
@@ -550,6 +689,31 @@ bool CVrSystem::PrepareFrame()
     // simulation, as before (the CPU then idles while the GPU finishes).
     if (vr::PerfLegacy()) AcquireUi();
     return true;
+}
+void CVrSystem::PaceFrame(bool half_rate)
+{
+    if (!half_rate) { m_pacer.Reset(); return; }
+    LARGE_INTEGER frequency{}, now{};
+    QueryPerformanceFrequency(&frequency);
+    // xrWaitFrame is called this early so a runtime that blocks to its
+    // display slot lands the frame on it (vr::HalfRatePacer).
+    const std::int64_t margin = frequency.QuadPart * 15 / 10000; // 1.5 ms
+    const std::int64_t wake = m_pacer.WakeTime(margin);
+    if (!wake) return;
+    // A whole second or more away is a stale target (a pause): no wait.
+    QueryPerformanceCounter(&now);
+    if (wake - now.QuadPart > frequency.QuadPart) { m_pacer.Reset(); return; }
+    // Sleep(1) (1 ms timer resolution, set at start) for the bulk, then
+    // yield to the exact time: an oversleep past the slot costs a period.
+    const std::int64_t spin = frequency.QuadPart * 2 / 1000;
+    for (;;)
+    {
+        QueryPerformanceCounter(&now);
+        const std::int64_t left = wake - now.QuadPart;
+        if (left <= 0) break;
+        if (left > spin) Sleep(1);
+        else SwitchToThread();
+    }
 }
 bool CVrSystem::AcquireUi()
 {
@@ -705,16 +869,29 @@ void CVrSystem::SubmitFrame()
     quad.size.height = quad.size.width * vr::kUiPanelAspect;
     const XrCompositionLayerBaseHeader* layers[2];
     uint32_t count = 0;
+    bool released = true;
     if (!m_lost && m_frame_state.shouldRender)
     {
         if (m_scene_rendered) layers[count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
-        if (m_ui_ready && vr::ReleaseEyeImage(m_ui) && (!m_menu_active || m_menu_anchor_valid)) layers[count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
+        if (m_ui_ready)
+        {
+            released = vr::ReleaseEyeImage(m_ui);
+            if (released && (!m_menu_active || m_menu_anchor_valid)) layers[count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
+        }
     }
     // Cleanup also runs for shouldRender=false and error paths.
-    for (auto& eye : m_eyes) if (eye.acquired) vr::ReleaseEyeImage(eye);
-    for (auto& image : m_depth) if (image.acquired) vr::ReleaseEyeImage(image);
+    for (auto& eye : m_eyes) if (eye.acquired) released = vr::ReleaseEyeImage(eye) && released;
+    for (auto& image : m_depth) if (image.acquired) released = vr::ReleaseEyeImage(image) && released;
     m_depth_submitted[0] = m_depth_submitted[1] = false;
-    if (m_ui.acquired) vr::ReleaseEyeImage(m_ui);
+    if (m_ui.acquired) released = vr::ReleaseEyeImage(m_ui) && released;
+    // An image the runtime would not take back stays acquired: later frames
+    // could neither acquire nor wait for it again, and the world would go on
+    // without the menu or HUD. The session is recovered instead.
+    if (!released && !m_lost)
+    {
+        Msg("! [VR] a swapchain image could not be released; recovering the VR session");
+        m_lost = true;
+    }
     XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
     end.displayTime = m_frame_state.predictedDisplayTime;
     end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;

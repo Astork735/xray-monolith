@@ -42,4 +42,9 @@ public:
 	u32 occq_begin(u32& ID); // returns 'order'
 	void occq_end(u32& ID);
 	occq_result occq_get(u32& ID);
+	// Without waiting: false while the GPU has not answered (the query stays
+	// out; ask again later). True with the result, the query back in the pool.
+	bool occq_try_get(u32& ID, occq_result& fragments);
+private:
+	void occq_release(u32& ID);
 };

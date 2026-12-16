@@ -12,6 +12,7 @@
 #include "vr_input.h"
 #include "vr_overlay_draw.h"
 #include "vr_debug_lines.h"
+#include "vr_render_pass.h"
 #include "../render.h"
 #include "../igame_persistent.h"
 #include "../xr_ioconsole.h"
@@ -21,7 +22,12 @@
 #include <commctrl.h>
 #include <tlhelp32.h>
 #include <imgui.h>
+#include <DirectXMath.h>
 
+// The renderer's (dxRenderDeviceRender.cpp): lets go of the mirror's views of
+// the session's images, before they are destroyed. Declared here rather than
+// in device.h, which most of the engine and game include.
+void vr_mirror_forget();
 
 namespace
 {
@@ -45,7 +51,10 @@ namespace
     vr::UiConsumedControls loading_consumed;
     int menu_hand = -1;
     bool pointer_level_ui = false;
-    bool menu_button_down = false;
+    unsigned pointer_receiver = 0;
+    // The main-menu button's edge: like the inventory's, only a fresh,
+    // focused sample moves it (a lost focus is not a release).
+    vr::UiToggleState menu_toggle;
     // A quick save asked for by the head gesture (vr::RequestQuickSave),
     // dispatched from PollVrEvents, outside the XR frame.
     bool quick_save_pending = false;
@@ -66,8 +75,6 @@ namespace
     // Movement stick (left, or right when left-handed); the other one turns.
     int MoveStick() { return vr_left_handed ? 1 : 0; }
     int TurnStick() { return vr_left_handed ? 0 : 1; }
-    unsigned desktop_width = 0, desktop_height = 0;
-    int desktop_format = 0;
     // UI input is sampled right after PrepareFrame, from the same synced
     // action sample as the pointer rays, but dispatched at the start of the
     // next frame from PollVrEvents. Menu actions may load a level, reset the
@@ -76,12 +83,24 @@ namespace
     {
         bool valid=false, menu_active=false, level_ui_active=false, inventory_open=false, imgui_active=false;
         bool active=false, hit=false, down=false, right_down=false, transfer_down=false;
+        // The level dialog sampled for (IGame_Level::VrUiReceiverGeneration).
+        unsigned receiver=0;
         int hand=-1;
         float u=-1.f, v=-1.f;
         // Each hand's own ray, for the on-screen keyboard: both hands type.
+        // down is the hand's trigger itself, on the panel or off it: a trigger
+        // held while the ray leaves a key and comes back is one key press.
         struct Hand { bool on=false, down=false; float u=-1.f, v=-1.f; } hands[2];
     };
     UiPointerSample pointer_sample;
+    vr::UiSurface SampleSurface(const UiPointerSample& sample)
+    {
+        return {sample.menu_active,sample.level_ui_active,sample.imgui_active,sample.receiver};
+    }
+    unsigned LevelUiReceiver(bool level_ui_active)
+    {
+        return level_ui_active ? g_pGameLevel->VrUiReceiverGeneration() : 0u;
+    }
     vr::CursorSmoother hand_smoothers[2];
     // The menu cursor, smoothed per pointing hand (vr_cursor_smoothing).
     vr::CursorSmoother cursor_smoother;
@@ -135,6 +154,7 @@ namespace
         sample.menu_active=MainMenuActive();
         sample.level_ui_active=!sample.menu_active && g_pGameLevel && g_pGameLevel->VrUiPointerActive();
         sample.inventory_open=sample.level_ui_active && g_pGameLevel->VrInventoryOpen();
+        sample.receiver=LevelUiReceiver(sample.level_ui_active);
         // The debug overlay with its input on takes the pointer from the
         // menus and dialogs under it, as it takes the mouse on desktop.
         sample.imgui_active=ImGuiPointerActive();
@@ -154,12 +174,13 @@ namespace
             for (int pass=0;pass<2;++pass)
             {
                 const int candidate=pass==0 ? preferred : 1-preferred;
+                const bool candidate_down=input.Select(candidate) || input.Trigger(candidate)>0.55f;
+                sample.hands[candidate].down=candidate_down;
                 XrPosef pose;
                 if (!input.AimPose(candidate,pose)) continue;
                 float candidate_u=-1.f,candidate_v=-1.f;
                 bool candidate_inside=false;
                 if (!system.UiAim(candidate,candidate_u,candidate_v,&candidate_inside)) continue;
-                const bool candidate_down=input.Select(candidate) || input.Trigger(candidate)>0.55f;
                 if (candidate_inside)
                     sample.hands[candidate]={true,candidate_down,candidate_u,candidate_v};
                 if (sample.hand<0 || (candidate_inside && !sample.hit) ||
@@ -229,6 +250,11 @@ namespace
     }
     void DispatchUiInput()
     {
+        // The runtime can take focus between the sample and this dispatch
+        // (PollEvents runs first): a press sampled before then does nothing,
+        // and a held one is let go off the panel below.
+        const bool focused=CVrSystem::Get().HasInputFocus() && VrInput::Get().HasRecentState();
+        if (!focused) inventory_toggle_pending=false;
         if (inventory_toggle_pending)
         {
             inventory_toggle_pending=false;
@@ -241,23 +267,26 @@ namespace
         if (!pointer_sample.valid) return;
         UiPointerSample sample=pointer_sample;
         pointer_sample.valid=false;
+        if (!focused) ClearSample(sample);
         IMainMenu* menu = g_pGamePersistent ? g_pGamePersistent->m_pMainMenu : nullptr;
         const bool menu_active=menu && menu->IsActive();
         const bool level_ui_active=!menu_active && g_pGameLevel && g_pGameLevel->VrUiPointerActive();
+        const unsigned receiver=LevelUiReceiver(level_ui_active);
         // The surface can change between sampling and dispatch (for example
-        // the X toggle above). Never deliver an old ray to a new surface.
+        // the X toggle above, or a script replacing one open dialog with
+        // another). Never deliver an old ray to a new surface.
         const bool imgui_active=ImGuiPointerActive();
-        if (menu_active!=sample.menu_active || level_ui_active!=sample.level_ui_active ||
-            imgui_active!=sample.imgui_active)
+        if (SampleSurface(sample)!=vr::UiSurface{menu_active,level_ui_active,imgui_active,receiver})
             ClearSample(sample);
         DispatchImGuiPointer(sample,imgui_active);
         // The surface under the overlay sees the pointer leave: a click
         // held there is cancelled below.
         if (imgui_active) ClearSample(sample);
-        if (level_ui_active!=pointer_level_ui || sample.hand!=menu_hand)
+        const bool surface_changed=level_ui_active!=pointer_level_ui || receiver!=pointer_receiver;
+        if (surface_changed || sample.hand!=menu_hand)
         {
             const bool cancel_pointer=vr::CancelUiClickOnPointerChange(
-                level_ui_active!=pointer_level_ui,sample.hand!=menu_hand,menu_click.held);
+                surface_changed,sample.hand!=menu_hand,menu_click.held);
             const int cancel = cancel_pointer ? menu_click.Step(false,false) : 0;
             if (cancel)
             {
@@ -266,6 +295,7 @@ namespace
                 else if (menu) menu->VrPointer(-1,-1,cancel);
             }
             pointer_level_ui=level_ui_active;
+            pointer_receiver=receiver;
             menu_hand = sample.hand;
         }
         const int button = menu_click.Step(sample.active && sample.hit, sample.down);
@@ -276,8 +306,9 @@ namespace
         {
             // The cursor follows a clamped edge position while the ray is
             // just off the panel, but a release there is a cancel and must
-            // use off-panel coordinates rather than click an edge control.
-            const bool off_panel=sample.hand<0 || (button<0 && !sample.hit);
+            // use off-panel coordinates rather than click an edge control
+            // (either button's release).
+            const bool off_panel=sample.hand<0 || ((button<0 || right<0) && !sample.hit);
             const float u=off_panel ? -1.f : sample.u, v=off_panel ? -1.f : sample.v;
             const bool handled=level_ui_active ?
                 g_pGameLevel->VrUiPointer(u,v,button,right,transfer && !off_panel) :
@@ -293,8 +324,11 @@ namespace
                 const auto& hand=sample.hands[h];
                 const bool on=sample.active && hand.on;
                 const float u=on ? hand.u : -1.f, v=on ? hand.v : -1.f;
-                const bool typed=level_ui_active ? g_pGameLevel->VrUiHandPointer(h,u,v,on && hand.down) :
-                    menu->VrHandPointer(h,u,v,on && hand.down);
+                // The trigger as it is, not only on the panel: off it and back
+                // over a key, still held, is no new press.
+                const bool down=vr::UiHandKeyDown(sample.active,hand.down);
+                const bool typed=level_ui_active ? g_pGameLevel->VrUiHandPointer(h,u,v,down) :
+                    menu->VrHandPointer(h,u,v,down);
                 if (typed) VrInput::Get().ApplyHaptic(h,0.15f,15000000);
             }
     }
@@ -370,6 +404,11 @@ namespace
     bool scope_post_set = false;
     float scope_fov = 0.f, scope_lens = 0.f;
     u32 scope_request_frame = 0, scope_ready_frame = 0;
+    // What the scope view's texture was last rendered for (sight, image,
+    // post-process), and what is asked for now: the lens shows the texture
+    // only while they match (vr::ScopeViewLive).
+    bool scope_rendered = false;
+    vr::ScopeImageIdentity scope_rendered_for, scope_asked;
     // The eyes' vertical field of view (degrees), for the scope view's size.
     float eye_fov = 0.f;
     unsigned scope_size = 0;
@@ -389,7 +428,14 @@ namespace
         Device.mProjectHud = project; Device.mInvProjectHud.invert(project);
         Device.mFullTransformHud.mul(project, view);
         Device.mInvView.invert(view); Device.mInvProject.invert(project);
-        Device.mInvFullTransform.invert(Device.mFullTransform);
+        // A full 4x4 inverse, as the desktop's (CRenderDevice): Fmatrix::invert
+        // is affine only, and a view-projection is not (R4's spot light
+        // volumes clip with this one).
+        static_assert(sizeof(Fmatrix) == sizeof(DirectX::XMFLOAT4X4), "Fmatrix layout");
+        DirectX::XMVECTOR determinant;
+        DirectX::XMStoreFloat4x4(reinterpret_cast<DirectX::XMFLOAT4X4*>(&Device.mInvFullTransform),
+            DirectX::XMMatrixInverse(&determinant,
+                DirectX::XMLoadFloat4x4(reinterpret_cast<const DirectX::XMFLOAT4X4*>(&Device.mFullTransform))));
         Device.vCameraPosition = Device.mInvView.c; Device.vCameraDirection = Device.mInvView.k;
         Device.vCameraTop = Device.mInvView.j; Device.vCameraRight = Device.mInvView.i;
         Device.fFOV = fov; Device.fASPECT = aspect;
@@ -417,10 +463,45 @@ namespace
         target->set_cm_interpolate(pp.cm_interpolate);
         target->set_cm_textures(pp.cm_tex1, pp.cm_tex2);
     }
+    // The pass bound now (vr_render_pass.h): its target and the renderer's
+    // pass flags change only together, and only once the target is bound.
+    vr::RenderPassState render_pass;
+    bool BindPassTarget(const vr::RenderPassState& state)
+    {
+        bool bound = false;
+        switch (state.pass)
+        {
+        case vr::RenderPass::Ui:
+        case vr::RenderPass::Eye: bound = state.target && vr_render_target(state.target, state.width, state.height); break;
+        case vr::RenderPass::Scope: bound = vr_scope_target(state.width, state.height); break;
+        default: bound = vr_render_target(nullptr, 0, 0); break;
+        }
+        if (bound)
+        {
+            g_vr_ui_pass = state.Ui();
+            g_vr_eye_index = state.EyeIndex();
+            g_vr_rendering_eye = state.Scene();
+        }
+        return bound;
+    }
+    using PassScope = vr::ScopedRenderPass<bool (*)(const vr::RenderPassState&)>;
+    bool SetPass(const vr::RenderPassState& state) { return vr::BindRenderPass(render_pass, state, &BindPassTarget); }
+    // The UI panel's image, or the desktop when there is none this frame.
+    vr::RenderPassState UiPass()
+    {
+        auto& system = CVrSystem::Get();
+        vr::RenderPassState ui;
+        if (!system.UiTarget()) return ui;
+        ui.pass = vr::RenderPass::Ui; ui.target = system.UiTarget();
+        ui.width = system.Width(); ui.height = system.Height();
+        return ui;
+    }
     void RenderScopeView()
     {
         if (scope_fov <= 0.f || Device.dwFrame - scope_request_frame > 1 || (Device.dwFrame & 1)) return;
         CameraState restore;
+        // Restored after the resize below ends, as the UI was before.
+        PassScope pass(render_pass, &BindPassTarget);
         vr::PerfViewScope perf_view(2);
         vr::PerfScope timing(vr::PerfStage::Scope, true);
         scope_size = vr::ScopeResolution(scope_lens, eye_fov, Device.dwHeight, vr_scope_quality, scope_size);
@@ -428,16 +509,15 @@ namespace
             vr_scope_resize_begin(scope_size);
         struct ResizeEnd { bool active; ~ResizeEnd() { if (active) vr_scope_resize_end(); } } resize_end{reduced};
         const unsigned width = Device.dwWidth, height = Device.dwHeight;
-        if (!vr_scope_target(width, height)) return;
+        vr::RenderPassState scope;
+        scope.pass = vr::RenderPass::Scope; scope.width = width; scope.height = height;
+        if (!pass.Bind(scope)) return;
         const float near_plane = 0.05f;
         const float far_plane = g_pGamePersistent && g_pGamePersistent->Environment().CurrentEnv ?
             g_pGamePersistent->Environment().CurrentEnv->far_plane : 1000.f;
         Fmatrix view; view.build_camera_dir(scope_camera.c, scope_camera.k, scope_camera.j);
         Fmatrix project; project.build_projection(deg2rad(scope_fov), float(height) / float(width), near_plane, far_plane);
         SetDeviceCamera(view, project, near_plane, scope_fov, float(height) / float(width));
-        g_vr_ui_pass = false;
-        g_vr_eye_index = -1;
-        g_vr_rendering_eye = true;
         g_vr_eye_rendered = false;
         // A flat-screen night-vision scope's effector tints and grains the
         // scope's view only; the eyes keep the camera's own post-process.
@@ -459,7 +539,12 @@ namespace
             Msg("%s [VR] scope view %ux%u, %.1f degrees: %s%s", g_vr_eye_rendered ? "*" : "!", width, height,
                 scope_fov, g_vr_eye_rendered ? "rendered" : "the renderer skipped it", thermal ? ", thermal" : "");
         reported = true; rendered = g_vr_eye_rendered; reported_width = width; reported_thermal = thermal;
-        if (g_vr_eye_rendered) scope_ready_frame = Device.dwFrame;
+        if (g_vr_eye_rendered)
+        {
+            scope_ready_frame = Device.dwFrame;
+            scope_rendered = true;
+            scope_rendered_for = scope_asked;
+        }
     }
     void UpdateVignette()
     {
@@ -473,21 +558,23 @@ namespace
         const float rate = target > vignette_level ? 8.f : 3.f;
         vignette_level += clampr(target - vignette_level, -rate*dt, rate*dt);
     }
-    void BindUi()
-    {
-        auto& system = CVrSystem::Get();
-        if (system.UiTarget()) vr_render_target(system.UiTarget(), system.Width(), system.Height());
-        else vr_render_target(nullptr, 0, 0);
-        g_vr_ui_pass = system.UiTarget() != nullptr;
-    }
+    // The UI pass only once its image is bound: a failed bind leaves the
+    // desktop bound and no UI pass (the UI then draws as on the desktop).
+    void BindUi() { SetPass(UiPass()); }
     bool RenderEye(const VrEyeRenderContext& eye, void*)
     {
         vr::PerfViewScope perf_view(unsigned(eye.eye));
         vr::PerfScope timing(eye.eye == 0 ? vr::PerfStage::LeftEye : vr::PerfStage::RightEye, true);
         CameraState restore;
-        g_vr_ui_pass = false;
-        if (!vr_render_target(eye.target, eye.width, eye.height)) return false;
-        g_vr_eye_index = eye.eye;
+        bool rendered = false;
+        {
+        // The eye's image and pass until the mirror below; then the pass
+        // bound before (the UI's) again, target and flags together.
+        PassScope pass(render_pass, &BindPassTarget);
+        vr::RenderPassState eye_pass;
+        eye_pass.pass = vr::RenderPass::Eye; eye_pass.target = eye.target;
+        eye_pass.width = eye.width; eye_pass.height = eye.height; eye_pass.eye = eye.eye;
+        if (!pass.Bind(eye_pass)) return false;
         // Auxiliary shadow/LOD calculations still accept a symmetric FOV.
         // Give them a conservative envelope; scene rasterization uses the
         // unmodified asymmetric projection.
@@ -495,7 +582,6 @@ namespace
         const float horizontal = (1 + _abs(eye.projection._31)) / eye.projection._11;
         SetDeviceCamera(eye.view, eye.projection, eye.near_plane, rad2deg(2 * atanf(vertical)), vertical / horizontal);
         eye_fov = Device.fFOV;
-        g_vr_rendering_eye = true;
         g_vr_eye_rendered = false;
         // The sun's cascades are fitted to one camera taking in both eyes and
         // kept by the first eye; the second reuses them (vr_shared_shadows).
@@ -563,8 +649,8 @@ namespace
             vr::PerfScope timing(vr::PerfStage::DepthCopy, true);
             vr_copy_eye_depth(eye.depth);
         }
-        g_vr_rendering_eye = false;
-        g_vr_eye_index = -1;
+        rendered = g_vr_eye_rendered;
+        }
         // The monitor mirrors the right eye, using its texture while it is
         // still acquired.
         if (eye.eye == 1)
@@ -572,9 +658,7 @@ namespace
             vr::PerfScope timing(vr::PerfStage::EyeMirror, true);
             vr_mirror(eye.target, false);
         }
-        const bool ok = g_vr_eye_rendered && SUCCEEDED(CVrSystem::Get().D3DDevice()->GetDeviceRemovedReason());
-        BindUi();
-        return ok;
+        return rendered && SUCCEEDED(CVrSystem::Get().D3DDevice()->GetDeviceRemovedReason());
     }
 }
 namespace vr
@@ -639,11 +723,10 @@ namespace vr
         feature = requirements.minFeatureLevel;
         return true;
     }
-    bool StartVr(ID3D11Device* device, unsigned width, unsigned height, int format)
+    bool StartVr(ID3D11Device* device)
     {
         if (!ShouldEnterVr()) return false;
-        desktop_width = width; desktop_height = height; desktop_format = format;
-        if (CVrSystem::Get().Initialize(device, width, height, format))
+        if (CVrSystem::Get().Initialize(device))
         {
             g_vr_owns_present = true;
             return true;
@@ -657,8 +740,8 @@ namespace vr
         ++gameplay_input_epoch; gameplay_input_active=false;
         turn_state.Reset();
         menu_click = {}; loading_confirm={}; loading_consumed={}; menu_hand = -1;
-        pointer_level_ui=false;
-        menu_button_down = false; quick_save_pending = false;
+        pointer_level_ui=false; pointer_receiver=0;
+        menu_toggle = {}; quick_save_pending = false;
         inventory_toggle={};
         torso_valid = false; g_vr_ui_pass = false; g_vr_eye_index = -1;
         height_recalibration.Reset();
@@ -669,7 +752,8 @@ namespace vr
             DispatchImGuiPointer({},false);
             Device.imgui().OnScreenResolutionChanged();
         }
-        vr_render_target(nullptr, 0, 0); // unbind runtime-owned images before destroying them
+        SetPass(vr::RenderPassState{}); // unbind runtime-owned images before destroying them
+        vr_mirror_forget(); // and drop the mirror's views of them
         CVrSystem::Get().Shutdown();
         vr_renderer_release();
         g_vr_rendering_eye = false;
@@ -692,12 +776,12 @@ namespace vr
 		// Quest Touch left menu click is separate from the system-reserved
 		// right Oculus button. Handle it before game simulation: toggling the
 		// menu can pause or reset rendering resources.
-		const bool menu_down=system.HasInputFocus() && VrInput::Get().HasRecentState() &&
-			VrInput::Get().MenuButton();
+		// A button held through a focus loss toggles nothing when focus
+		// returns: the latch keeps its state over stale samples.
+		const bool menu_fresh=system.HasInputFocus() && VrInput::Get().HasRecentState();
 		const bool menu_allowed=!recovering && !(g_pGamePersistent && g_pGamePersistent->VrLoadingPrompt(false));
-		if (menu_down && !menu_button_down && menu_allowed)
+		if (menu_toggle.Step(menu_fresh, menu_fresh && VrInput::Get().MenuButton()) && menu_allowed)
 			Console->Execute("main_menu");
-		menu_button_down=menu_down;
 		// A free hand at the head holding X or A: quick save, as the quick
 		// save key (outside the XR frame).
 		const bool in_menu=MainMenuActive();
@@ -786,8 +870,8 @@ namespace vr
         loading_consumed.Filter(BothLoadingButtons());
         if (prepared) SampleUiInput();
         // The debug overlay draws on the UI panel, not the window: its next
-        // frame lays out on the game's 1024x768 UI grid, which reads at the
-        // panel's distance (dxImGuiRender scales it to the panel texture).
+        // frame lays out on 1024 by 576 (the panel's 16:9), which reads at
+        // the panel's distance (dxImGuiRender scales it to the panel texture).
         // A frame not prepared (the headset idle) draws it on the window.
         if (ImGui::GetCurrentContext())
         {
@@ -857,15 +941,26 @@ namespace vr
         // A session paused by the runtime (no frame this time) draws nothing:
         // there is no headset image to draw, and the mirror keeps its last.
         if (!system.IsRendering()) return g_vr_owns_present && system.HasSession();
+        // A frame the runtime does not want drawn (an overlay over the game,
+        // a session changing state) is still begun and submitted, empty: the
+        // loop and its callbacks go on, but neither the menu, the eyes nor
+        // the scope draw into it.
+        const bool renderable = system.FrameRenderable();
         if (g_pGamePersistent && g_pGamePersistent->OnRenderPPUI_query())
         {
             Fmatrix menu; menu.invert(Device.mView);
             FlattenBody(menu);
             system.SetGameplayBody(menu, nullptr);
             turn_state.Reset();
-            ::Render->Render(); // menu-only draw into the UI quad
+            if (renderable) ::Render->Render(); // menu-only draw into the UI quad
             return true;
         }
+        // The head located again now, after the simulation and the wait for
+        // the GPU: the eyes are drawn (and submitted) from the runtime's
+        // freshest prediction for this frame's display time, so it has less
+        // to correct. Hands stay where the simulation put them; head
+        // collision is applied again to the new head in PlaceBody.
+        system.RelocateViews();
         // Normally already placed by the actor this frame (UpdateGameplayBody),
         // so simulation and drawing use the same body; again here for any
         // camera change since, and for frames without a playable actor.
@@ -873,7 +968,7 @@ namespace vr
         const bool handled = system.RenderScene(&RenderEye, nullptr);
         // After the eyes, so they keep the frame's light and sector update;
         // the lens shows it from the next frame.
-        if (owner) RenderScopeView();
+        if (owner && renderable) RenderScopeView();
         BindUi();
         return handled;
     }
@@ -885,8 +980,7 @@ namespace vr
             vr::PerfScope timing(vr::PerfStage::UiMirror, true);
             vr_mirror(system.UiTarget(), true);
         }
-        vr_render_target(nullptr, 0, 0);
-        g_vr_ui_pass = false;
+        SetPass(vr::RenderPassState{});
         system.SubmitFrame();
         simulation_frame_attempted = false;
     }
@@ -1320,17 +1414,21 @@ namespace vr
         return GameplayActive() && !ui_pointer_owns_buttons && !LoadingControlBlocked(hand,4u) &&
             VrInput::Get().Button(hand);
     }
-    // Sprint is the movement stick's click, jump the turning stick's.
+    // Sprint is the movement stick's click, jump the turning stick's. A
+    // controller whose jump has a button of its own (the Vive wand's right
+    // menu button) and no sprint keeps it for jump either way round.
     bool SprintButton()
     {
         auto& input=VrInput::Get();
-        return GameplayActive() && (vr_left_handed ? input.JumpButton() : input.SprintButton());
+        const bool swap=vr_left_handed && !input.DedicatedJump();
+        return GameplayActive() && (swap ? input.JumpButton() : input.SprintButton());
     }
     bool JumpButton()
     {
         auto& input=VrInput::Get();
+        const bool swap=vr_left_handed && !input.DedicatedJump();
         return GameplayActive() && !ui_pointer_owns_buttons &&
-            (vr_left_handed ? input.SprintButton() : input.JumpButton());
+            (swap ? input.SprintButton() : input.JumpButton());
     }
     void HandHaptic(int hand, float amplitude) { if (GameplayActive()) VrInput::Get().ApplyHaptic(hand, amplitude, 25000000); }
     bool HandsVisible() { return vr_hands != 0; }
@@ -1359,6 +1457,7 @@ namespace vr
         if (!scope_reticle.size()) scope_optics.source = ReticleSource::None;
         scope_post_set = post && eyes_post;
         if (scope_post_set) { scope_post = *post; scope_post_eyes = *eyes_post; }
+        scope_asked = {scope_optics.sight, scope_optics.image, scope_post_set};
     }
     float ScopeZoomScale() { return vr_scope_zoom; }
     float ScopeLensScale() { return vr_scope_size; }
@@ -1375,11 +1474,13 @@ namespace vr
         vr_scope_lens(clip, params, geometry);
         vr_world_overlay();
     }
-    bool DrawScopeLens(const Fvector& centre, const Fvector& right, const Fvector& up,
-        float brightness, float offset_x, float offset_y, bool rect)
+    bool DrawScopeLens(const Fvector& centre, const Fvector& right, const Fvector& up, float brightness, bool rect)
     {
         // No current view: dark glass (brightness 0), never see-through.
-        const bool live = Device.dwFrame - scope_ready_frame <= 4 && Device.dwFrame - scope_request_frame <= 1;
+        // Only the view rendered for the sight and image mode asked now: a
+        // switch takes the new reticle at once, the view when next rendered.
+        const bool live = ScopeViewLive(scope_rendered, scope_rendered_for, scope_asked, Device.dwFrame,
+            scope_ready_frame, scope_request_frame);
         // Depth tested, 6 mm toward the eye: seen past the weapon's side,
         // its housing hides it (dark glass showed through as a disc), and seen
         // at an angle the eyepiece's rim covers its edge (a live image drew
@@ -1521,7 +1622,7 @@ namespace vr
     bool BodyVisible() { return false; }
     bool PhysicalWeapon() { return false; }
     void SetScopeView(const Fmatrix&, float, float, const ScopeOptics*, const SPPInfo*, const SPPInfo*) {}
-    bool DrawScopeLens(const Fvector&, const Fvector&, const Fvector&, float, float, float, bool) { return false; }
+    bool DrawScopeLens(const Fvector&, const Fvector&, const Fvector&, float, bool) { return false; }
     void DrawReflexDot(const Fvector&, const Fvector&, const Fvector&, float, bool, LPCSTR, const float*, bool) {}
     float ScopeZoomScale() { return 1.f; }
     float ScopeLensScale() { return 1.f; }

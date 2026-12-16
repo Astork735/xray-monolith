@@ -127,7 +127,27 @@ R_occlusion::occq_result R_occlusion::occq_get(u32& ID)
 	if (hr == D3DERR_DEVICELOST) fragments = 0xffffffff;
 
 	if (0 == fragments) RImplementation.stats.o_culled ++;
+	occq_release(ID);
+	return fragments;
+}
 
+bool R_occlusion::occq_try_get(u32& ID, occq_result& fragments)
+{
+	fragments = 0xffffffff;
+	if (!enabled || ID == iInvalidHandle) return true;
+	VERIFY2(ID<used.size(), make_string("_Pos = %d, size() = %d ", ID, used.size()));
+	occq_result result = 0;
+	// One call, no spinning: S_FALSE means not yet.
+	const HRESULT hr = GetData(used[ID].Q, &result, sizeof(result));
+	if (hr == S_FALSE) return false;
+	if (SUCCEEDED(hr)) fragments = result;
+	if (0 == fragments) RImplementation.stats.o_culled ++;
+	occq_release(ID);
+	return true;
+}
+
+void R_occlusion::occq_release(u32& ID)
+{
 	// insert into pool (sorting in decreasing order)
 	_Q& Q = used[ID];
 	if (pool.empty()) pool.push_back(Q);
@@ -142,5 +162,4 @@ R_occlusion::occq_result R_occlusion::occq_get(u32& ID)
 	used[ID].Q = 0;
 	fids.push_back(ID);
 	ID = 0;
-	return fragments;
 }

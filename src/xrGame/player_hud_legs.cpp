@@ -849,7 +849,10 @@ void player_legs_controller::pose_vr_arms(CActor* actor)
         // frame the weapon gives it.
         const int weapon_side=active ? active->VrWeaponHand() : -1;
         const bool support_side=active && side!=weapon_side;
-        const bool guided=support_side && active->VrSupportHandOverride(tracked);
+        // So is the hand carrying it alone by its own fore-end hold: drawn
+        // where it held the weapon, which stays put against its controller.
+        const bool guided=(support_side && active->VrSupportHandOverride(tracked)) ||
+            (active && side==weapon_side && active->VrCarriedHandOverride(tracked));
         const bool tracked_ok=guided || vr::HandTransform(side,false,tracked);
         // An empty hand is drawn where its physics body is: on a surface it
         // presses into, not inside it.
@@ -1078,8 +1081,8 @@ void player_legs_controller::pose_vr_arms(CActor* actor)
             // knuckle and the palm behind it (the stock palm is cupped, its
             // ring and little knuckles well palmward of the index and
             // middle), plus the two points on the controller's line.
-            vr::V3 centres[vr::HandFootprint::kMax+2];
-            float radii[vr::HandFootprint::kMax+2];
+            vr::V3 centres[vr::HandFootprint::kMax+2+16];
+            float radii[vr::HandFootprint::kMax+2+16];
             int count=0;
             for (int n=0;n<2;++n)
             {
@@ -1102,7 +1105,41 @@ void player_legs_controller::pose_vr_arms(CActor* actor)
                         centres[count]=V(c); radii[count++]=VR_PALM_RADIUS;
                     }
                 }
-                push=vr::PalmFit(contact,centres,radii,count);
+                if (grip_kind==vr::GripKind::ForeEnd && m_vr_hand_basis_valid[side])
+                {
+                    // A weapon held by a hold of its own (VrSupportGrip.h):
+                    // also each finger's first segment opened as far as it
+                    // goes (the stock hand's cupped little finger meets a
+                    // flat handguard even then, and no curl takes it out of
+                    // the way), and the hand laid on the part along its
+                    // palm's normal, keeping its alignment on it. Averaged
+                    // pushes (PalmFit) stopped short with that many points.
+                    const vr::HandRig& rig=m_vr_anatomy_rig[side];
+                    Fmatrix hand_at=hand_rotation; hand_at.c=wrist_goal;
+                    for (int digit=1;digit<vr::HandRig::kDigits;++digit)
+                    {
+                        const vr::HandRig::Digit& chain=rig.digit[digit];
+                        if (!chain.count) continue;
+                        float open[vr::HandRig::kJoints]={};
+                        for (int j=0;j<chain.count;++j) open[j]=chain.joint[j].lo;
+                        vr::Frame frames[vr::HandRig::kJoints];
+                        rig.Pose(digit,ToFrame(hand_at),open,0.f,frames);
+                        for (float along:{0.3f,0.55f,0.8f,1.f})
+                        {
+                            Fvector c=F(frames[0].Apply(chain.joint[0].tip*along));
+                            to_object.transform_tiny(c);
+                            centres[count]=V(c); radii[count++]=chain.joint[0].radius*1.1f;
+                        }
+                    }
+                    Fvector normal=m_vr_hand_basis[side][2];
+                    if (!side) normal.invert();
+                    Fvector away; hand_rotation.transform_dir(away,normal);
+                    to_object.transform_dir(away);
+                    away.normalize_safe();
+                    away.invert();
+                    push=vr::LayPalm(contact,centres,radii,count,V(away));
+                }
+                else push=vr::PalmFit(contact,centres,radii,count);
                 g_vr_palm_cache[side].Store(contact_object,contact_version,contact,centres,push);
             }
             Fvector offset=F(push);
@@ -1490,7 +1527,8 @@ void player_legs_controller::pose_vr_arms(CActor* actor)
             if (fitted && !reuse) curls.Store(hand_on,contact_object,contact_version,contact,squeeze,fit_trigger);
             // Held corrections are shown synchronously; only a transition
             // back to a free hand may interpolate.
-            curls.Show(target,target_opposition,Device.fTimeDelta,fitted ? contact_object : nullptr);
+            curls.Show(target,target_opposition,m_vr_curl_step[side].Take(Device.dwFrame,Device.fTimeDelta),
+                fitted ? contact_object : nullptr);
             for (int digit=0;digit<vr::HandRig::kDigits;++digit)
                 if (rig.digit[digit].count) pose_digit(digit,curls.shown[digit],curls.shown_opposition[digit]);
             // vr_contact_debug 2: each fitted finger's bones, green where it
@@ -1912,7 +1950,7 @@ void player_legs_controller::solve_vr_body(CActor* actor)
     // hands do not turn it as well.
     const float facing=vr::TorsoFacing(yaw,vr::V3(neck_target.x,neck_target.y,neck_target.z),hands,tracked);
     yaw=vr::BlendYaw(facing,yaw,vr::BodyTrackingWeight());
-    const float ease=clampr(Device.fTimeDelta*8.f,0.f,1.f);
+    const float ease=clampr(m_vr_yaw_step.Take(Device.dwFrame,Device.fTimeDelta)*8.f,0.f,1.f);
     m_vr_body_yaw=m_vr_body_yaw_valid ? vr::BlendYaw(m_vr_body_yaw,yaw,ease) : yaw;
     m_vr_body_yaw_valid=true;
     // The body frame facing the torso's way, first at the actor's feet.

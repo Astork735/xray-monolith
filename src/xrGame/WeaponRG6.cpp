@@ -54,13 +54,26 @@ void CWeaponRG6::Load(LPCSTR section)
 
 void CWeaponRG6::FireStart()
 {
-	// VR: the base FireStart refuses a shot the hand-worked action does not
-	// allow (barrels open, frame broken), but the launch below is inline and
-	// would fire anyway (an M79 fired while open for loading).
+	// VR: a hand-worked action that cannot fire (barrels open, frame broken)
+	// clicks empty here; the launch itself waits for the shot (FireTrace).
 	if (!VrCanFire()) { OnEmptyClick(); return; }
 	if (GetState() == eIdle && getRocketCount() && iAmmoElapsed)
-	{
 		inheritedSG::FireStart();
+}
+
+void CWeaponRG6::FireTrace(const Fvector& P, const Fvector& D)
+{
+	inheritedSG::FireTrace(P, D);
+	// The grenade leaves with the round it spends, in one step: launched in
+	// FireStart, a later update (one VR could cancel, the tracked launcher
+	// lost) spent it, and a save kept the round of a fired grenade.
+	LaunchLoadedRocket();
+}
+
+void CWeaponRG6::LaunchLoadedRocket()
+{
+	if (getRocketCount())
+	{
 #ifdef CROCKETLAUNCHER_CHANGE
 		LPCSTR ammo_name = m_ammoTypes[m_ammoType].c_str();
 		float launch_speed = READ_IF_EXISTS(pSettings, r_float, ammo_name, "ammo_grenade_vel", CRocketLauncher::m_fLaunchSpeed);

@@ -1,5 +1,6 @@
 #pragma once
 #include "VrBodySlotPolicy.h"
+#include "VrHandOccupancy.h"
 
 class CActor;
 class CInventoryItem;
@@ -87,14 +88,44 @@ int VrMissileHand(CActor& actor);
 // waits in the pouch for the hand to take it. Once per frame after the
 // body-slot grabs.
 void VrMissileUpdate(CActor& actor, const bool* tracked, const Fmatrix* hands, const bool* grip);
+// A bolt picked up off the ground, let go by this hand: thrown as one from
+// the pouch is (its peak velocity times vr_throw_scale, plus the body's).
+// False when let go gently: it falls.
+class CMissile;
+bool VrLooseBoltThrow(CActor& actor, int hand, CMissile& bolt, Fvector& velocity);
 // Items held from chest pockets: used at the mouth or by the trigger, put
 // back when the grip opens. Once per frame after the body-slot grabs.
 void VrPocketUpdate(CActor& actor, const bool* tracked, const Fmatrix* hands, const bool* grip);
-bool VrPocketHeld(CActor& actor, int hand);
-// The hand carries something: a world item, a pocket item, a bolt, a
-// grenade, a device or a belt item. It takes nothing else meanwhile, and
-// shows no rings, except at the place that item goes back to.
-bool VrHandHoldsItem(CActor& actor, int hand);
+
+// The one owner of what each hand holds (VrHandOccupancy.h, CONTEXT.md).
+vr::HandOccupancy& VrHands(CActor& actor);
+// The hand holding `kind` (the right first), or -1.
+int VrHandOf(CActor& actor, vr::Holding kind);
+// A hand takes something; false (logged under vr_contact_debug) when the
+// owner refuses because that hand holds or works something else.
+bool VrHandsClaim(CActor& actor, int hand, vr::Holding kind, u16 id=u16(-1), int detail=-1);
+// The hand lets go of `kind` (nothing when it holds something else).
+void VrHandsLetGo(CActor& actor, int hand, vr::Holding kind);
+// Lets go of `kind` in whichever hand holds it.
+void VrHandsLetGoOf(CActor& actor, vr::Holding kind);
+// The hand carries something (not the weapon or a rung): a world item, a
+// pocket item, a bolt, a grenade, a device or a belt item. It takes nothing
+// else meanwhile, and shows no rings, except at the place that item goes
+// back to.
+bool VrHandsHoldItem(CActor& actor, int hand);
+// Once a frame at the start of the VR update: lets go of holdings whose item
+// is gone, places a device opened by a key, and holds again a weapon drawn
+// without its holding.
+void VrHandsUpdate(CActor& actor);
+// Once a frame at the end of the VR update: lets go of what left a hand
+// during it.
+void VrHandsFinish(CActor& actor);
+// After the weapons' interactions: whether the support hand works the held
+// weapon (VR mode only, spec decision 4).
+void VrHandsNoteSupport(CActor& actor);
+// Clears `place`'s side for an item drawn without a hand (spec decision 6):
+// puts its holding back where it has a place, else lets it fall.
+void VrHandsClearForDraw(CActor& actor, const vr::HandOccupancy::Placement& place);
 // With the body shown: a place (x right, height above the pelvis, z
 // forward, in its frame) moved out of the body to just beyond its surface.
 Fvector VrOnBodySurface(CActor& actor, float x, float height, float z);

@@ -190,6 +190,9 @@ void CCustomRocket::create_physic_shell()
 //////////////////////////////////////////////////////////////////////////
 
 
+// VR: the player's hand and held-weapon bodies (VrHandBodies.cpp).
+bool VrPlayerBodyGeom(const dxGeomUserData* data);
+
 void CCustomRocket::ObjectContactCallback(bool& do_colide, bool bo1, dContact& c, SGameMtl* material_1,
                                           SGameMtl* material_2)
 {
@@ -229,6 +232,8 @@ void CCustomRocket::ObjectContactCallback(bool& do_colide, bool bo1, dContact& c
 	if (material->Flags.is(SGameMtl::flPassable)) return;
 
 	if (!l_this || l_this->m_contact.contact) return;
+	// VR: the player's own hands and weapon, as the owner is passed through.
+	if (VrPlayerBodyGeom(l_pUD1 && smart_cast<CCustomRocket*>(l_pUD1->ph_ref_object) == l_this ? l_pUD2 : l_pUD1)) return;
 
 	CGameObject* l_pOwner = l_pUD1 ? smart_cast<CGameObject*>(l_pUD1->ph_ref_object) : NULL;
 	if (!l_pOwner || l_pOwner == (CGameObject*)l_this) l_pOwner = l_pUD2

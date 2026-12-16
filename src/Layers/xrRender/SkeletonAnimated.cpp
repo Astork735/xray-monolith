@@ -10,6 +10,7 @@
 #ifdef DEBUG
 #include	"../../xrcore/dump_string.h"
 #endif
+#include	"../../Include/xrRender/MotionRefs.h"
 extern int psSkeletonUpdate;
 extern shared_str current_player_hud_sect;
 using namespace animation;
@@ -817,38 +818,7 @@ void CKinematicsAnimated::Load(const char* N, IReader* data, u32 dwFlags)
 		for (u32 k = 0; k < set_cnt; ++k)
 		{
 			_GetItem(items_nm, k, nm);
-
-			if (strstr(nm, "\\*.omf"))
-			{
-				FS_FileSet fset;
-				FS.file_list(fset, "$game_meshes$", FS_ListFiles, nm);
-				FS.file_list(fset, "$level$", FS_ListFiles, nm);
-
-				m_Motions.reserve(fset.size() - 1);
-
-				for (FS_FileSet::iterator it = fset.begin(); it != fset.end(); it++)
-					loadOMF((*it).name.c_str());
-
-				continue;
-			}
-
-			xr_strcat(nm, ".omf");
-			loadOMF(nm);
-
-            //load extra stalker animations
-            if (strstr(nm, "stalker_animation.omf"))
-            {
-                FS_FileSet extra_anims;
-                FS.file_list(extra_anims, "$game_meshes$", FS_ListFiles, "actors\\modded_stalker_animations\\*.omf");
-
-                if (!extra_anims.empty())
-                {
-                    for (auto it = extra_anims.begin(); it != extra_anims.end(); ++it)
-                    {
-                        loadOMF(it->name.c_str());
-                    }
-                }
-            }
+			ForEachMotionFile(nm, loadOMF);
 		}
 	}
 	else if (data->find_chunk(OGF_S_MOTION_REFS2))
@@ -859,38 +829,7 @@ void CKinematicsAnimated::Load(const char* N, IReader* data, u32 dwFlags)
 		for (u32 k = 0; k < set_cnt; ++k)
 		{
 			data->r_stringZ(nm, sizeof(nm));
-
-			if (strstr(nm, "\\*.omf"))
-			{
-				FS_FileSet fset;
-				FS.file_list(fset, "$game_meshes$", FS_ListFiles, nm);
-				FS.file_list(fset, "$level$", FS_ListFiles, nm);
-
-				m_Motions.reserve(fset.size() - 1);
-
-				for (FS_FileSet::iterator it = fset.begin(); it != fset.end(); it++)
-					loadOMF((*it).name.c_str());
-
-				continue;
-			}
-
-			xr_strcat(nm, ".omf");
-			loadOMF(nm);
-
-            //load extra stalker animations
-            if (strstr(nm, "stalker_animation.omf"))
-            {
-                FS_FileSet extra_anims;
-                FS.file_list(extra_anims, "$game_meshes$", FS_ListFiles, "actors\\modded_stalker_animations\\*.omf");
-
-                if (!extra_anims.empty())
-                {
-                    for (auto it = extra_anims.begin(); it != extra_anims.end(); ++it)
-                    {
-                        loadOMF(it->name.c_str());
-                    }
-                }
-            }
+			ForEachMotionFile(nm, loadOMF);
 		}
 	}
 	else

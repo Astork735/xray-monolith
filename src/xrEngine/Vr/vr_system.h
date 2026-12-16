@@ -3,6 +3,7 @@
 #include "vr_graphics_d3d11.h"
 #include "vr_body_tracking.h"
 #include "vr_visibility_mask.h"
+#include "vr_pacing.h"
 #include <vector>
 #ifdef VR_ENABLED
 
@@ -28,14 +29,26 @@ class CVrSystem
 public:
     static CVrSystem& Get();
     bool Prepare(); // instance/system/graphics requirements, before D3D creation
-    bool Initialize(ID3D11Device*, unsigned, unsigned, int);
+    bool Initialize(ID3D11Device*);
     void Shutdown();
     void PollEvents();
     bool PrepareFrame();
+    // Late head pose: the eyes and head located again, for the same predicted
+    // display time, just before the eyes are drawn (the runtime's prediction
+    // is fresher this close to it). Only the poses change: the origin,
+    // calibration, menu anchor and body tracking stay as PrepareFrame set
+    // them. Head collision is to be applied again after it. False (nothing
+    // changed) without a begun frame with valid views, or if the runtime
+    // cannot locate them now.
+    bool RelocateViews();
     bool RenderScene(VrEyeRenderFn, void*);
     void SubmitFrame();
     bool IsActive() const { return m_session_running && !m_lost; }
     bool IsRendering() const { return m_frame_begun; }
+    // The begun frame is to be drawn: the runtime asked for images
+    // (shouldRender) and the session is not lost. Otherwise it is submitted
+    // with no layers, and no GPU work goes into it.
+    bool FrameRenderable() const { return m_frame_begun && m_frame_state.shouldRender && !m_lost; }
     bool NeedsRecovery() const { return m_lost; }
     bool HasSession() const { return m_session != XR_NULL_HANDLE; }
     bool HasInputFocus() const { return IsActive() && m_state == XR_SESSION_STATE_FOCUSED && m_views_valid; }
@@ -167,6 +180,9 @@ private:
     bool m_floor_valid = false;
     XrSessionState m_state = XR_SESSION_STATE_UNKNOWN;
     XrFrameState m_frame_state{XR_TYPE_FRAME_STATE};
+    // vr_half_rate: where the next xrWaitFrame is aimed (QPC ticks).
+    vr::HalfRatePacer m_pacer;
+    void PaceFrame(bool half_rate);
     XrView m_views[2]{{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
     XrPosef m_head_pose{{0,0,0,1},{0,0,0}};
     XrPosef m_menu_anchor{{0,0,0,1},{0,0,0}};

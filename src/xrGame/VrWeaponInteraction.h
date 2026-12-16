@@ -1,8 +1,12 @@
 #pragma once
 
+#include "VrHand.h"
 #include "VrPistolState.h"
 #include "VrReloadRules.h"
+#include "VrCylinder.h"
+#include "VrOpenBolt.h"
 #include "VrHandFit.h"
+#include "VrSupportGrip.h"
 #include "VrWeaponMechanics.h"
 #include "VrActionPath.h"
 #include "VrPickupPolicy.h"
@@ -74,16 +78,29 @@ struct VrWeaponContact
     vr::InsertPath path;
     float build_ms=0.f;
 };
+// The part a support hand holds by a hold of its own (VrSupportGrip.h): its
+// prisms, each a closed mesh, in weapon model space, for that hand's palm and
+// fingers (VrHandFit.h). Built once as the hand closes; no distance field.
+struct VrSupportShape
+{
+    vr::TriMesh prisms[vr::support_grip::kMaxPrisms];
+    int count=0;
+    // Each grab's own: the hands' caches never take one for another.
+    unsigned version=0;
+};
 class CPhysicsShell;
 class IKinematics;
 class IRenderVisual;
 struct firedeps;
+namespace vrwi { struct VrFloorMagazine; }
 
 // A physical interaction belongs to its weapon, not to a weapon class or a
 // renderer singleton. No state in this object is serialized.
 class CVrWeaponInteraction
 {
 public:
+    using Side=vr::Side;
+    using Role=vr::Role;
     explicit CVrWeaponInteraction(CWeapon* weapon);
     ~CVrWeaponInteraction();
     // Measures every weapon section with a HUD whose name contains `filter`
@@ -165,6 +182,21 @@ public:
     bool BreakAction() const { return m_profile.break_action; }
     // Shells are loaded by hand: break-action barrels or a tube loading port.
     bool ShellLoading() const { return m_profile.break_action || m_profile.tube || m_profile.internal_rounds; }
+    // The underbarrel or built-in launcher selected: the weapon's rounds are
+    // its grenades, and the rifle's mechanism waits (normalized at the switch).
+    bool LauncherMode() const;
+    // The derivation found how a round goes into the launcher (MeasureLauncherLoad).
+    bool LauncherLoadsByHand() const { return m_profile.launcher_load; }
+    // Loaded by hand at its mouth now: the launcher selected, or a
+    // muzzle-loaded rocket launcher (an RPG-7).
+    bool LauncherLoading() const;
+    // A round (a shell, a grenade, a rocket) in the support hand to load.
+    bool HoldsRound() const
+    { return m_shell_held && (ShellLoading() || LauncherLoading() || Underbarrel() || m_profile.cylinder); }
+    // An underbarrel or built-in launcher worked by its own grip while the
+    // rifle stays selected (no mode switch): its grenades are loaded at its
+    // mouth and fired by the support hand holding it.
+    bool Underbarrel() const;
     // The surfaces a hand closes on (0 left, 1 right), in weapon model space:
     // the weapon for the weapon hand or a supporting hand, the held magazine
     // for a hand holding one. With the weapon's world transform, the bore
@@ -175,14 +207,25 @@ public:
     bool HolsterPointFor(CActor& actor, Fvector& point, float& range) const;
     // Grip frame the support hand should follow instead of its controller.
     bool SupportHandOverride(Fmatrix& grip) const;
+    // Grip frame the carrying hand follows: its own fore-end hold, after the
+    // weapon hand let go.
+    bool CarriedHandOverride(Fmatrix& grip) const;
+    // The own fore-end hold (m_support_free) in weapon space, as far as it has
+    // settled from where the hand closed (m_support_closed) onto m_support_hand.
+    Fmatrix SupportHoldLocal() const;
     // Hands are symmetric: the weapon is held by whichever hand drew it and
-    // the other hand supports. Role 1 is the weapon hand, role 0 support.
-    int WeaponHand() const { return m_hand; }
+    // the other hand supports. The side is 0 (left) or 1 (right), as vr:: takes it.
+    int WeaponHand() const { return vr::Index(m_hand); }
     // Resolve an inventory/key draw before another handler claims its hand.
     void ResolveDrawHand(CActor& actor);
     // claim: the weapon is on its way into that hand (a draw or a wield). A
     // weapon stowed by that hand keeps the side but is not drawn into it.
-    void SetWeaponHand(int hand, bool claim=true) { m_hand=hand ? 1 : 0; m_carried=false; m_hand_claimed=claim; }
+    // Also the hand's holding of it (VrHands), when claimed.
+    void SetWeaponHand(int hand, bool claim=true);
+    // A knife or binoculars without a VR profile: a slot item, not the weapon.
+    bool IsSlotItem() const;
+    // Its draw has been seen (ResolveDrawHand): the active item, in its hand.
+    bool InHand() const { return m_in_hand; }
     // In its own slot, whose draw is queued and not yet done.
     bool InQueuedSlot(CActor& actor) const;
     // Each frame, for every weapon the actor carries (backpack included): a
@@ -206,8 +249,11 @@ public:
     // The weapon's collision boxes for physical pushing, in model space.
     bool CollisionBoxes(Fmatrix& world, const xr_vector<Fobb>*& boxes);
     xr_vector<Fobb> m_collision_boxes, m_generic_box;
-    int HandOf(int role) const { return role ? m_hand : 1-m_hand; }
-    // The left hand steadies the weapon (two-handed hold).
+    // The side (0 left, 1 right, as vr:: takes it) doing `role`.
+    // The held weapon's hands are the owner's (VrHands); m_hand is the side
+    // of one not held, and the next draw's preference (spec decision 9).
+    int HandOf(Role role) const;
+    // The support hand steadies the weapon (two-handed hold).
     bool Supporting() const { return m_supporting; }
     void RenderPouch(CActor& actor);
     bool FireDependencies(firedeps& deps) const;
@@ -248,10 +294,10 @@ public:
     // controls, and the places the hands work.
     struct Handling
     {
-        Fmatrix world, left, right;
+        Fmatrix world, support_hand, weapon_hand;
         Fmatrix held_root;  // a held magazine's root in the support hand (MagazineHandPose)
         Fvector local, cycle_point, mag_base;
-        bool left_valid=false, held_valid=false;
+        bool support_valid=false, held_valid=false;
         bool on_part=false;  // the support hand works a part or the belt (UpdateParts)
         bool has_release=false;  // a bolt catch, slide stop or release
         bool grip[2]{}, mag_trigger=false, mag_hold=false, button=false, secondary=false;
@@ -283,13 +329,23 @@ public:
     // An open weapon hand at the holster now puts the weapon back (its ring).
     bool HolsterArmed() const { return m_holster.armed; }
     void ReleaseInactiveHeld();
-    bool LeftHandBusy() const;
+    bool SupportBusy() const;
     float DetachedRoundWeight() const;
-    // keep_measured: the weapon leaves the hand but stays the same weapon (a
-    // drop): its model and measurements stay, so the next pickup and the
-    // frames before the drop lands do not measure it again.
-    void PrepareSave(bool keep_measured=false);
+    // VR state resolved into ordinary ammunition (Normalize: magazines
+    // folded into the weapon up to its capacity, the rest to the inventory),
+    // for one of three reasons:
+    // a native mechanism takes over (a reload, an upgrade, the launcher
+    // switch, the weapon destroyed): everything is set up again after;
+    void ResetMechanism();
+    // the weapon leaves the player (a drop): a magazine the support hand grips
+    // stays in it, and its model and measurements stay, so the next pickup
+    // and the frames before the drop lands do not measure it again;
+    void LeaveInventory();
+    // a save: the weapon stays as held (an unracked chamber stays unracked).
     void PrepareSnapshot();
+private:
+    void NoteReset(LPCSTR why) const;
+public:
     bool CanFire() const;
     // The action is cycling from the last shot (VR chamber): an automatic
     // weapon waits for it between shots instead of stopping.
@@ -312,9 +368,10 @@ public:
     bool m_pump_mode=false;
     bool BlockReload() const;
     // Reloaded by hand only (magazine or shells); native reload is disabled.
-    bool PhysicalReload() const { return Mode() && (m_profile.detachable || ShellLoading()); }
+    bool PhysicalReload() const
+    { return Mode() && (m_profile.detachable || ShellLoading() || LauncherLoading() || m_profile.cylinder); }
     bool UsesMagazineButton() const
-    { return Mode() && (m_profile.detachable || m_basic_magazine || m_profile.break_action); }
+    { return Mode() && (m_profile.detachable || m_basic_magazine || m_profile.break_action || m_profile.cylinder); }
     bool FillingMagazine() const { return m_filling; }
     // The support hand holds a magazine out of the weapon (taken out, or
     // from the pouch): let go at the pouch or backpack its rounds are stored.
@@ -373,13 +430,17 @@ private:
         // fired case in the chamber until the hand works it, and it stays
         // where the hand lets go of it.
         bool manual_cycle=false;
-        // Fires from an open bolt (a PPSh, a Thompson): its idle holds the
-        // bolt back, cocked. Drawn as the game animates it (back at rest,
-        // forward on each shot); no chamber to charge, nothing to rack.
+        // Fires from an open bolt (Uzi, PPSh, Thompson, MAC-10): cocked, the
+        // sear holds it back; it fires forward and returns, and after the
+        // last round stays home until racked onto the sear again
+        // (vr::OpenBolt). No round is chambered by working it.
         bool open_bolt=false;
-        // An open bolt no animation moves (GAMMA's Thompsons): VR snaps it
-        // forward and back on each shot from where the model rests it.
+        // An open bolt no animation moves (GAMMA's Thompsons): the model
+        // rests it cocked, and it runs its stroke forward from there.
         bool open_bolt_static=false;
+        // An animated open bolt: how far back of its bind place (home) the
+        // idle holds it cocked.
+        float open_back=0.f;
         // The shot animation moves the magazine's contents (GAMMA's RPD's
         // belt): VR adds no feed step of its own (PoseBeltFeed).
         bool shot_moves_magazine=false;
@@ -413,7 +474,47 @@ private:
         // placed as the muzzle is; unset, those shots flash at the muzzle.
         Fvector muzzle_silencer{}, muzzle2{};
         bool has_muzzle_silencer=false, has_muzzle2=false;
-    Fvector launcher_grab{};
+        // Where the support trigger selects an underbarrel launcher
+        // (MeasureLauncher); none found: no selector on the weapon.
+        std::optional<Fvector> launcher_grab;
+        // A launcher loaded by hand at its mouth or breech (MeasureLauncherLoad):
+        // where its round sits seated, the way it goes in (both in the frame of
+        // the part holding it, the receiver or a sliding barrel), and how far
+        // back from the seat the round's middle is as its nose meets the mouth.
+        // launcher_part: the barrel sliding open for it (an M203's), or -1.
+        bool launcher_load=false;
+        Fvector launcher_seat{}, launcher_axis{0.f,0.f,-1.f};
+        float launcher_entry=0.f;
+        int launcher_part=-1;
+        // Where the support hand takes the launcher to work and fire it (its
+        // own trigger, else the rear underside of its body), and its round's
+        // bone, shown only while it is loaded.
+        std::optional<Fvector> launcher_fire_grip;
+        shared_str launcher_round_bone;
+        // The launcher's body (its launcher-named parts and its trigger, not
+        // its round), at rest; min above max when none was found.
+        Fvector launcher_box_min{1.f,1.f,1.f}, launcher_box_max{-1.f,-1.f,-1.f};
+        // A revolver's cylinder worked by hand (MeasureRevolver): each
+        // chamber's round (its case, and its bullet when that is a part of its
+        // own), shown live, fired or empty; where each round sits and the
+        // cylinder's middle with it swung out; and the parts the reload
+        // moves to open it, as posed against their parents at that moment.
+        bool cylinder=false;
+        shared_str cylinder_bone;
+        shared_str chamber_bones[vr::max_chambers], chamber_tips[vr::max_chambers];
+        Fvector chamber_open[vr::max_chambers]{};
+        Fvector cylinder_open_centre{};
+        shared_str open_bones[6];
+        Fmatrix open_local[6];
+        // Their pose against their parents at rest (the idle's): the cylinder
+        // of GAMMA's RSh-12 is bound 35 cm ahead of the gun, and only its idle
+        // puts it in place.
+        Fmatrix open_rest[6];
+        // Parts the launcher's own idle (anm_idle_g) turns from the rifle's
+        // idle (its leaf sight raised, a safety off): their pose against
+        // their parent in each, turned over while the launcher is held.
+        shared_str launcher_raise_bones[2];
+        Fmatrix launcher_raise_rest[2], launcher_raise_up[2];
         Fvector mag_box_half{}, mag_box_center{};
         float cycle_travel=0, extraction=0, grab_radius=0.08f, guide_radius=0.015f;
         // The mechanism's stroke and hold-open, as profiled and classified
@@ -443,6 +544,10 @@ private:
         Fvector loading_port{}, pump_grab{};
         shared_str pump_bone;
         float pump_travel=0.f;
+        // The pump is found by its name, and no animation slides it (GAMMA's
+        // SPAS-12): its shots cycle a bolt of its own, which MeasureCycle
+        // then finds (DualPump). Derivation only, not in the disk cache.
+        bool pump_still=false;
         // Loose display parts (a shell posed at the ejection port or in a
         // reload position) that must not show on a static weapon.
         shared_str hidden_parts[3];
@@ -485,18 +590,26 @@ private:
         u32 expires=0;
         bool proxy=false;
         shared_str part; // only this bone (and children) is shown
+        shared_str hide; // except this one (a fired case's bullet)
+        // A live round thrown out of a revolver (already back in the
+        // inventory): the support hand can take it for loading.
+        bool live=false;
         // That part's bounds in model space, when it is not a break-action's shell.
         bool own_box=false;
         Fvector box_center{}, box_half{};
     };
     CWeapon& m_weapon;
-    int m_hand=1;
+    // The weapon hand's side.
+    Side m_hand=Side::Right;
     // A hand took this weapon (holster grab, pickup) and its draw is still
     // pending; a weapon drawn any other way goes to the dominant hand. Not a
     // timeout: a first pickup measures the model, a hitch longer than any.
     bool m_hand_claimed=false;
     // The active item at the last update: a change is a draw (Interact).
     bool m_in_hand=false;
+    // The support hand held an item while squeezing (logged once).
+    bool m_support_refused=false;
+    void NoteSupportRefused(CActor& actor, bool refused);
     // Where it was last drawn (vr_contact_debug logs a change).
     const char* m_drawn_as=nullptr;
     void NoteDrawn(const char* where);
@@ -577,12 +690,23 @@ private:
     u32 m_pouch_swap_time=0;
     vr::FireModeFeedback m_fire_mode_feedback;
     bool m_restore_empty_chamber=false;
+    // Normalized with no magazine in the well and nothing put back in it:
+    // the next set-up leaves the well empty (and the action as it was),
+    // not a magazine seated again. Session only: saves hold plain ammo.
+    bool m_restore_empty_well=false, m_restore_locked=false;
     float m_cycle_visual_slide=0.f;
-    // vr_contact_debug: when a shot's motion was last logged.
-    u32 m_shot_noted=0;
+    // An open bolt's sear, shot and pull (m_profile.open_bolt).
+    vr::OpenBolt m_open;
+    // vr_contact_debug: when a shot's motion, and a rack, were last logged.
+    u32 m_shot_noted=0, m_rack_noted=0;
     bool m_trigger=false, m_grip[2]{}, m_button=false, m_secondary=false;
     bool m_mag_trigger=false;
     bool m_racking=false, m_racked=false, m_inserting=false;
+    // A lever gun worked by the weapon hand alone: with its grip and B held,
+    // a swing of the gun down throws the lever open, a swing up shuts it
+    // (WorkLeverByHand). Where the lever is heading (0 shut, 1 open), -1 idle.
+    float m_lever_target=-1.f;
+    void WorkLeverByHand(const Handling& h);
     bool m_pouch_preview=false, m_supporting=false;
     float m_rack_start=0;
     // Where the hand was across the bore when it took the handle (an HK's
@@ -619,6 +743,11 @@ private:
     // The grab point of the cycling part where it is now (model space).
     Fvector CycleGrabLocal() const;
     float CycleGrabTravel() const;
+    // An open bolt from its bind place (signed, back positive): home and
+    // on the sear (OpenBoltSlide maps vr::OpenBolt::Position between them).
+    float OpenBoltHome() const;
+    float OpenBoltSear() const;
+    float OpenBoltSlide() const;
     // Of the places to take the cycling part (its mesh's point, a second
     // knob, the reload's hand on it), the one nearest the hand (model space).
     Fvector NearestCycleGrab(const Fvector& hand) const;
@@ -777,6 +906,11 @@ private:
         bool aim_valid=false;
     } m_hands;
     shared_str m_authored_hands;
+    // The launcher fitted when the hands were sampled (-1 not yet): the game
+    // holds a weapon by another idle with it (anm_idle_w_gl, the hand on a
+    // GP-25) than without (anm_idle).
+    int m_hands_launcher=-1;
+    bool LauncherFitted() const;
     bool m_authored_sampled=false;
     // Samples the hands (SampleAuthoredHands) when the first-person hands
     // model has changed or was never sampled for the measured weapon, and
@@ -801,6 +935,8 @@ private:
     // on private copies, missed the gun on about a quarter of GAMMA models.
     void CaptureLiveHands();
     u32 m_live_idle_since=0;
+    // The weapon's motion when the idle wait began: a new one starts it again.
+    shared_str m_live_motion;
     // The capture waits for the game's hand to hold still: its last pose on
     // the weapon and for how many frames it has stayed there.
     Fmatrix m_live_last=Fidentity;
@@ -814,8 +950,17 @@ private:
     // A capture on disk outlives builds: it is what the game shows, keyed by
     // the HUD section, its model and the hands (LiveKey), not by this code.
     // Applied as soon as the hold is sampled or restored.
-    xr_string LiveKey(bool by_section=false) const;
+    xr_string LiveKey(bool by_section=false, int format=6) const;
+    // The capture on disk into `hands`: this format's, else a format 4 one;
+    // `format` says which.
+    bool ReadLiveHands(SampledHands& hands, int& format) const;
     bool ApplyLiveHands();
+    // The sampled weapon hand (r_hand) on the drawn weapon, whether or not
+    // it reaches the gun, for the dump's comparison with a capture
+    // (LogAlignment); and that comparison's distance in metres (-1 none).
+    Fmatrix m_sampled_hand=Fidentity;
+    bool m_sampled_hand_valid=false;
+    float m_live_compare=-1.f;
     void SaveLiveHands() const;
     // The sampled hands, shared like Measured by every copy of a derived
     // weapon with the same first-person hands.
@@ -870,6 +1015,9 @@ private:
         bool ffp=false;
         // The HUD section's attach_scale: 3DSS projects its reticle by it.
         float attach_scale=1.f;
+        // The mechanism part its glass rides on (a sight on GAMMA's M249
+        // top cover), or -1: its window and line move with that part.
+        int part=-1;
     };
     // Every sight of the weapon (a G36's scope and the dot over it; a
     // magnifier and its dot as two); m_sight is the one in use
@@ -925,6 +1073,11 @@ private:
     xr_vector<size_t> ShownGlass() const;
     bool EyeOnSight(const Fvector& eye, Fmatrix& world, Fvector& direction, Fvector& window,
         Fvector& offset, float& behind) const;
+    // The part (m_profile.parts) whose bones carry the most of this glass's
+    // vertices, or -1.
+    int SightPart(const xr_vector<Fbox>& glass) const;
+    // A sight's window and line in model space, where its part has them now.
+    void SightPlace(const SightInfo& sight, Fvector& window, Fvector& dir) const;
     mutable u32 m_scope_refused_time=0;
     // A 3D shader scope's reticle and 3DSS settings for this sight's glass.
     void MeasureScopeOptics(const xr_vector<size_t>& shown, const xr_vector<size_t>& chosen);
@@ -971,6 +1124,11 @@ private:
     // handle instead selects the receiving hand's normal aiming/firing pose.
     bool m_carried=false;
     Fmatrix m_carry;
+    // Carried from a hold not the animation's (m_support_free): the weapon
+    // stays where it was against the controller and the hand is drawn on the
+    // hold it had (m_support_hand), as with the animation's hold; never moved
+    // onto the controller, which turned the weapon by the hold's slant.
+    bool m_carry_free=false;
     bool HandOver(Edges& next);
     // HandOver and TakeBack: trade roles and require a fresh trigger pull.
     void SwapHands(Edges& next, bool support_grip);
@@ -984,7 +1142,8 @@ private:
     // Short handling sounds (see PlayHandling).
     enum { SoundMagOut, SoundMagIn, SoundSlideBack, SoundSlideForward, SoundPumpBack,
         SoundPumpForward, SoundBreakOpen, SoundBreakClose, SoundShellIn,
-        SoundCoverOpen, SoundCoverClose, SoundBeltIn, SoundFireMode, SoundCount };
+        SoundCoverOpen, SoundCoverClose, SoundBeltIn, SoundFireMode, SoundCylinderEject, SoundRoundOut,
+        SoundCount };
     ref_sound m_handling[SoundCount];
     bool m_handling_loaded[SoundCount]{};
     void PlayHandling(int sound, const Fvector& position);
@@ -1027,11 +1186,14 @@ private:
     // rack_distance: the hand's distance to the slide or charging handle,
     // when it may rack it now (FLT_MAX otherwise): a part farther from the
     // hand than that is not taken, so the pull goes to the handle.
-    bool UpdateParts(const Fmatrix& world, bool left_valid, const Fmatrix& left, bool grip, bool grip_edge,
+    bool UpdateParts(const Fmatrix& world, bool support_valid, const Fmatrix& support_hand, bool grip, bool grip_edge,
         float rack_distance=FLT_MAX);
     // Turns or slides each part's bones by its value, and swings a carried
     // belt end toward the hand; true when anything moved.
     bool PoseParts(IKinematics& model, xr_vector<Fmatrix>& poses) const;
+    // A part's motion in model space at `value` (turned about its pivot or
+    // slid along its axis).
+    static Fmatrix PartMotion(const vr::PartDef& def, float value);
     bool BeltHidden() const;
     // Hinge axis, pivot and opening angle from the reload animation.
     void MeasurePartMotion(IKinematics& model);
@@ -1087,8 +1249,8 @@ private:
     // The middle of the held round in its model's space.
     Fvector RoundCentre() const;
     void SyncChambers();
-    void InteractShells(CActor& actor, const Fmatrix& world, bool left_valid,
-        const Fmatrix& left, bool mag_hold, bool left_grip, bool left_trigger, bool secondary);
+    void InteractShells(CActor& actor, const Fmatrix& world, bool support_valid,
+        const Fmatrix& support_hand, bool mag_hold, bool support_grip, bool support_trigger, bool secondary);
     void EjectShell(int chamber, const Fmatrix& world);
     void DropCase(const Fmatrix& world, const Fvector& velocity);
     int SupportNear(const Fvector& grip, const Fvector& muzzle, const Fvector& forward,
@@ -1153,6 +1315,131 @@ private:
     void PushProp(DropProp prop);
     void ReturnCartridges(const xr_vector<CCartridge>& rounds);
     void MeasureLauncher(IKinematics& model);
+    void MeasureLauncherLoad(IKinematics& model);
+    // Launcher mode's handling: grenades from the pouch pushed into the
+    // launcher's mouth (an M203's barrel slid open first).
+    void InteractLauncher(CActor& actor, const Handling& h);
+    // Where a round's middle is as its nose meets the mouth, and seated, in
+    // model space with the launcher's barrel where it is now.
+    void LauncherMouth(Fvector& mouth, Fvector& seat) const;
+    // Its barrel (if it has one) shut: it fires only so.
+    bool LauncherClosed() const;
+    // Open to load: no barrel, or its barrel slid open.
+    bool LauncherLoadOpen() const;
+    bool m_launcher_was=false;
+    // A revolver's cylinder (m_profile.cylinder): chambers, latch, open.
+    vr::Cylinder m_cylinder;
+    float m_cylinder_amount=0.f;  // how far it is swung out (0 shut, 1 open)
+    // When a round was last taken from the pouch, put into a chamber or
+    // taken out of one: a wrist flick within 0.8 s of it does not shut it.
+    u32 m_cylinder_busy=0;
+    // A round taken out of a chamber goes into one only once it has been
+    // 5 cm clear of them all (else it went straight back where it came from).
+    bool m_round_clear=true;
+    void SyncCylinder();
+    void InteractCylinder(CActor& actor, const Handling& h);
+    void PoseCylinder(IKinematics& model, xr_vector<Fmatrix>& poses) const;
+    // The opening part's hinge, from the profile's open pose (the reload's)
+    // on the model: its axis and pivot against its parent and in model space,
+    // its swing, where its weight is, and each chamber's round (with and
+    // without its bullet) for throwing them out. Measured once per visual on
+    // the first pose (MeasureCylinderHinge).
+    struct CylinderHinge
+    {
+        bool measured=false, valid=false, top_break=false;
+        shared_str visual;
+        Fvector axis_l{}, pivot_l{}, axis{}, pivot{}, mass{}, rear_open{};
+        float max_angle=0.f;
+        Fvector live_center[vr::max_chambers]{}, live_half[vr::max_chambers]{};
+        Fvector case_center[vr::max_chambers]{}, case_half[vr::max_chambers]{};
+    } m_hinge;
+    void MeasureCylinderHinge(IKinematics& model, const xr_vector<Fmatrix>& poses, const xr_vector<Fmatrix>& bind);
+    // A turn of `angle` about `axis` through `pivot` (right-handed).
+    static Fmatrix HingeTurn(const Fvector& axis, const Fvector& pivot, float angle);
+    // How far the part is turned on its hinge (radians, 0 shut): the open
+    // amount eased along the hinge's own arc (PoseCylinder, EmptyCylinder).
+    float m_swing_angle=0.f;
+    // Each chamber's round as the last pose placed it: the bind model moved
+    // there (for throwing it out from where it is drawn).
+    Fmatrix m_chamber_frame[vr::max_chambers];
+    bool m_chamber_frames=false;
+    // A chamber's round or case thrown out of the cylinder as a loose prop.
+    void ThrowChamber(int chamber, const Fmatrix& world, bool live, const Fvector& velocity);
+    // Every chamber emptied (the extractor or ejector): cases and rounds fly
+    // out, live rounds back to the inventory.
+    void EmptyCylinder(const Fmatrix& world, float speed);
+    void MeasureRevolver(IKinematics& model, VrClipSampler& clips, const xr_vector<Fmatrix>& bind, u16 cylinder);
+    // The round drawn in the hand for this weapon: the launcher's, or a
+    // chamber's (a revolver's), from the weapon's own model.
+    LPCSTR HeldRoundBone() const;
+    // The support hand's lease on the launcher, taken by its Grip at the
+    // launcher's grip: it steadies the weapon as a fore-end hold does and its
+    // trigger fires the launcher only. Kept while the Grip is held, the hand
+    // tracked and the hands' span as taken (within 20 cm); the wrist turns
+    // freely. m_launcher_hand: that hand on the weapon as it closed there.
+    bool m_launcher_held=false;
+    float m_launcher_span=0.f;
+    // How far the launcher's sight is raised (0 folded, 1 up), following
+    // the hold.
+    float m_launcher_raise=0.f;
+    // A round riding the launcher's bore with the hand (vr::StepLauncherSlide).
+    bool m_round_guided=false;
+    float m_round_along=0.f;
+    // The round held for a launcher is its own round in the weapon's model
+    // (launcher_round_bone), not the ammunition's inventory model.
+    bool HeldRoundFromModel() const { const LPCSTR bone=HeldRoundBone(); return bone && *bone; }
+    // The animation's support hand holds the launcher (GAMMA's M4 Siber idle
+    // holds its M203 tube) and the hand holds the fore-end over it (the
+    // launcher not fitted, or the hand closed 2.5 cm or more above it): the
+    // animation's hand, fingers and all, lifted by this much (model y) to
+    // the handguard's middle, where its fist closes round the handguard as
+    // it did round the tube.
+    bool m_support_raised=false;
+    float m_support_raised_y=0.f;
+    // A hold of its own: the animation's hand (slid along the bore, lifted
+    // over a launcher) is off the mesh or more than 7 cm from where the hand
+    // closed. The animation is preferred wherever it can hold the spot.
+    bool m_support_free=false;
+    // Against the weapon: the controller as it closed, and the hold it
+    // settles to in a tenth of a second (vr::SolveSupportGrip: on the part
+    // under the palm, along it, palm on its surface, clear of what stands
+    // out of it), in the controller's frame (j toward the wrist, k little
+    // finger to index, c the handle's centre in the fist).
+    Fmatrix m_support_hand=Fidentity, m_support_closed=Fidentity;
+    u32 m_support_grab_time=0;
+    // That part for the hand's palm and fingers (GripField); kept while the
+    // hold lasts, through a carry by that hand.
+    std::shared_ptr<const VrSupportShape> m_support_shape;
+    // Works out the hold on the weapon for a support hand closing as
+    // `closed` (weapon model space); false where it holds nothing (the back
+    // of the hand to the weapon, nothing in front of the palm).
+    bool SolveFreeHold(const Fmatrix& closed);
+    // The support hand over the launcher's grip (a tick as it enters).
+    bool m_launcher_hover=false;
+    // The lever's gesture comes to rest before the next one counts (the
+    // swing's rebound threw it back).
+    bool m_lever_settled=true;
+    // The round's pose on the bore while it rides it.
+    bool GuidedRoundPose(Fmatrix& pose) const;
+    // Turns a round's frame (its pointing axis k) so its long axis points along k.
+    void OrientRound(Fmatrix& pose) const;
+    void PoseLauncherRaise(IKinematics& model, xr_vector<Fmatrix>& poses) const;
+    void MeasureLauncherRaise(IKinematics& model, VrClipSampler& clips, u16 round);
+    // The middle of the fore-end's mesh height at z, round the bore (the
+    // fist closes round it); fallback when too few points lie there.
+    float ForendMiddleAt(float z, float fallback) const;
+    // The animation's support hand holds the launcher itself (within 6 cm of
+    // its round, as GAMMA's M4 Siber idle holds its M203 tube).
+    bool AnimatedHoldOnLauncher() const;
+    // A hand here (model space) takes the launcher rather than the fore-end:
+    // only round the launcher's own trigger.
+    bool InLauncherZone(const Fvector& local) const;
+    Fmatrix m_launcher_hand=Fidentity;
+    void UpdateLauncherGrip(CActor& actor, const Handling& h);
+    void ReleaseLauncherGrip(LPCSTR why);
+    void FireLauncher(const Handling& h, bool weapon_trigger);
+    // The round the support hand holds for a launcher: its ammunition section.
+    shared_str HeldRoundSection() const;
     // keep_measured: a save snapshot, the weapon stays as it is (only what
     // the mechanism holds is released).
     void Normalize(bool keep_measured=false);
@@ -1167,8 +1454,13 @@ private:
     // lowest 40% along the well axis), kept per contact geometry and axis.
     mutable const void* m_hold_body_contact=nullptr;
     mutable Fvector m_hold_body_axis{}, m_hold_body{};
-    CPhysicsShell* CreateShell(int index, const Fmatrix& pose, int source_hand);
-    void DropMagazine(int source_hand);
+    // source: the role whose hand velocity the shell starts with.
+    CPhysicsShell* CreateShell(int index, const Fmatrix& pose, Role source);
+    // The magazine left in the world, or null (nothing was dropped there).
+    vrwi::VrFloorMagazine* DropMagazine(Role source);
+    // The weapon leaving the hands while the support hand still closes on a
+    // magazine taken from it: that hand keeps it, as a loose magazine.
+    void KeepHeldMagazine();
     void DropInserted(const Fmatrix& world);
     // The released magazine first slides out along the well (index into
     // m_mechanism.magazines, -1 none), drawn on the weapon; clear of it, it
@@ -1187,10 +1479,10 @@ private:
     // A magazine out of the well, as a prop at `pose` moving at `velocity`;
     // its rounds leave the inventory.
     void DropFromWell(int index, const Fmatrix& pose, const Fvector& velocity);
-    void FinishDrop(int index, CPhysicsShell* shell);
+    vrwi::VrFloorMagazine* FinishDrop(int index, CPhysicsShell* shell);
     // Leaves magazines[index] in the world on `shell` (a VrFloorMagazine,
     // its rounds with it), or returns them if it cannot be shown.
-    void LeaveOnFloor(int index, CPhysicsShell* shell);
+    vrwi::VrFloorMagazine* LeaveOnFloor(int index, CPhysicsShell* shell);
 };
 
 void UpdateVrWeapons(CActor& actor);
@@ -1252,6 +1544,9 @@ void VrSnapHeldItems(CActor& actor);
 void ReleaseVrPickup(CActor& actor);
 void ForgetVrPickupObject(CActor& actor, CObject* object);
 void ReleaseVrPickupShell(CPhysicsShellHolder& object);
+// The hand lets go of the world item it carries, which falls with the hand's
+// motion, as when the grip opens away from any ring.
+void VrDropGrabbed(CActor& actor, int side);
 // Physical hands (see UpdateVrWeapons); released with the actor.
 void ReleaseVrHandBodies(CActor& actor);
 // Magazines left in the world exist for this session only: never saved,
@@ -1262,6 +1557,8 @@ void RenderVrFloorMagazines();
 void ReleaseVrFloorMagazines();
 // The hand carries a floor magazine.
 bool VrFloorMagazineHand(int hand);
+// The hand lets go of the floor magazine it carries, which falls.
+void VrDropFloorMagazine(CActor& actor, int hand);
 // Where an empty hand's physics body is (it stops on surfaces).
 bool VrHandBodyPosition(CActor& actor, int side, Fvector& position);
 // The player's torso: yaw-only, k its forward (vr::TorsoForward, which

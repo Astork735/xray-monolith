@@ -175,6 +175,16 @@ bool CALifeUpdateManager::change_level(NET_Packet& net_packet)
 	// then change actor server entity 
 	// then call client net_Save 
 	// then restore actor server entity 
+	// The autosave the next level loads from must be writable before VR
+	// weapons are resolved for it (held magazines merged, mechanisms reset):
+	// a level change refused here leaves the running game as it was.
+	string256 autoave_name;
+	strconcat(sizeof(autoave_name), autoave_name, Core.UserName, " - ", "autosave");
+	if (!prepare_save(autoave_name))
+	{
+		Msg("! Level change cancelled: the autosave could not be written");
+		return (false);
+	}
 	if (auto* actor=smart_cast<CActor*>(Level().CurrentControlEntity()))
 		PrepareVrWeaponSave(*actor);
 	Level().ClientSend();
@@ -225,14 +235,22 @@ bool CALifeUpdateManager::change_level(NET_Packet& net_packet)
 		holder->o_Angle = graph().actor()->o_Angle;
 	}
 
-	string256 autoave_name;
-	strconcat(sizeof(autoave_name), autoave_name, Core.UserName, " - ", "autosave");
 	LPCSTR temp0 = strstr(**m_server_command_line, "/");
 	VERIFY(temp0);
 	string256 temp;
+	const shared_str previous_command_line = *m_server_command_line;
 	*m_server_command_line = strconcat(sizeof(temp), temp, autoave_name, temp0);
 
-	save(autoave_name);
+	// The next level loads from this save: one that was not written would
+	// load an older autosave, or none. The actor stays on this level and the
+	// level changer can be used again.
+	const bool saved = save(autoave_name);
+	if (!saved)
+	{
+		Msg("! Level change cancelled: the autosave could not be written");
+		*m_server_command_line = previous_command_line;
+		m_changing_level = false;
+	}
 
 	graph().actor()->m_tGraphID = safe_graph_vertex_id;
 	graph().actor()->m_tNodeID = safe_level_vertex_id;
@@ -249,7 +267,7 @@ bool CALifeUpdateManager::change_level(NET_Packet& net_packet)
 		holder->o_Angle = holder_safe_angles;
 	}
 
-	return (true);
+	return saved;
 }
 
 #include "../xrEngine/igame_persistent.h"

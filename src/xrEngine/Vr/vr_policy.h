@@ -48,4 +48,26 @@ inline int LaunchOverride(const char* command)
 {
     return HasArgument(command, "-novr") ? 0 : HasArgument(command, "-vr") ? 2 : -1;
 }
+// Before the swapchains are destroyed, the GPU work on their images (the
+// eyes, the mirror's reads, the depth copies) must be finished (OpenXR).
+enum class GpuIdle { Finished, DeviceRemoved, Unknown };
+// poll(): 1 done, 0 still running, -1 cannot tell (no query to ask);
+// removed(): the device is removed (it runs nothing more); elapsed(): ms
+// since the wait began; yield() between polls. Unknown when it cannot tell,
+// or the work is still running after limit_ms (a hung GPU the driver has not
+// reset): then nothing may be destroyed.
+template <typename Poll, typename Removed, typename Elapsed, typename Yield>
+GpuIdle WaitForGpuIdle(Poll poll, Removed removed, Elapsed elapsed, Yield yield, unsigned long long limit_ms)
+{
+    for (;;)
+    {
+        if (removed()) return GpuIdle::DeviceRemoved;
+        const int state = poll();
+        if (state > 0) return GpuIdle::Finished;
+        if (state < 0) return GpuIdle::Unknown;
+        if (elapsed() > limit_ms) return removed() ? GpuIdle::DeviceRemoved : GpuIdle::Unknown;
+        yield();
+    }
+}
+inline bool SwapchainsDestroyable(GpuIdle idle) { return idle != GpuIdle::Unknown; }
 }

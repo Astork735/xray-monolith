@@ -14,13 +14,18 @@ namespace
 	const char* kHandPath[2] = { "/user/hand/left", "/user/hand/right" };
 
 	// A boolean action's state into value, when the action is bound and active.
-	void ReadBool(XrSession session, XrAction action, bool& value)
+	// True when the action is bound to an input of the current controller.
+	bool ReadBool(XrSession session, XrAction action, bool& value)
 	{
 		XrActionStateGetInfo info{ XR_TYPE_ACTION_STATE_GET_INFO };
 		info.action = action;
 		XrActionStateBoolean state{ XR_TYPE_ACTION_STATE_BOOLEAN };
 		if (XR_SUCCEEDED(xrGetActionStateBoolean(session, &info, &state)) && state.isActive)
+		{
 			value = state.currentState == XR_TRUE;
+			return true;
+		}
+		return false;
 	}
 	// A boolean action bound, active and pressed.
 	bool Pressed(XrSession session, XrAction action)
@@ -280,8 +285,11 @@ void VrInput::Sync(XrSession session, XrTime time, XrSpace space)
 
     m_last_sync = GetTickCount64();
 	ReadBool(session, m_menu_action, m_menu_button);
-	ReadBool(session, m_sprint_action, m_sprint_button);
-	ReadBool(session, m_jump_action, m_jump_button);
+	const bool sprint_bound = ReadBool(session, m_sprint_action, m_sprint_button);
+	const bool jump_bound = ReadBool(session, m_jump_action, m_jump_button);
+	// The Vive wand: its right menu button jumps and nothing sprints. Mixed
+	// Reality's trackpads (pad_move) bind neither action.
+	m_dedicated_jump = jump_bound && !sprint_bound;
 	for (int i = 0; i < 2; ++i)
 	{
 		XrActionStateGetInfo gi{ XR_TYPE_ACTION_STATE_GET_INFO };

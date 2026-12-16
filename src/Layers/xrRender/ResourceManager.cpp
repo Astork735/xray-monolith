@@ -384,16 +384,63 @@ void CResourceManager::Delete(const Shader* S)
 // One worker loading batches of textures in order (BackgroundBegin).
 struct CResourceManager::BackgroundLoader
 {
+	// One texture of a batch. The worker touches only name, surface and mem,
+	// never the shared texture (another thread may bind it) or its
+	// reference: a plain texture is read into a surface of its own and taken
+	// into the shared texture on the main thread (Publish); anything else
+	// (video, sequence, GIF) is loaded there. Moved, never copied.
+	struct Item
+	{
+		ref_texture texture;
+		xr_string name;
+		bool plain = false;
+		ID3DBaseTexture* surface = nullptr;
+		u32 mem = 0;
+		Item() = default;
+		Item(const Item&) = delete;
+		Item& operator=(const Item&) = delete;
+		Item(Item&& other) noexcept { *this = std::move(other); }
+		Item& operator=(Item&& other) noexcept
+		{
+			if (this == &other) return *this;
+			_RELEASE(surface);
+			texture.swap(other.texture);
+			other.texture.destroy();
+			name.swap(other.name);
+			plain = other.plain;
+			surface = other.surface;
+			mem = other.mem;
+			other.surface = nullptr;
+			return *this;
+		}
+		~Item() { _RELEASE(surface); }
+		// Main thread: the shared texture loaded, unless it was meanwhile
+		// (bound before this; the worker's surface is then let go).
+		void Publish()
+		{
+			if (!texture) return;
+#if defined(USE_DX10) || defined(USE_DX11)
+			if (plain)
+			{
+				texture->LoadFrom(surface, mem);
+				surface = nullptr;
+				return;
+			}
+#endif
+			if (!texture->flags.bLoaded) texture->Load();
+		}
+	};
 	struct Batch
 	{
 		u32 ticket = 0;
-		xr_vector<ref_texture> textures;
+		// std::vector: xalloc constructs by copy only, and items move.
+		std::vector<Item> items;
 	};
 	std::mutex lock;
 	std::condition_variable wake, finished_signal;
 	std::deque<Batch> queue;
 	// Loaded, their references still held: taken over by the main thread.
-	xr_vector<Batch> finished;
+	std::vector<Batch> finished;
 	u32 next_ticket = 1, done_ticket = 0;
 	bool stop = false;
 	std::thread worker;
@@ -417,8 +464,10 @@ struct CResourceManager::BackgroundLoader
 				batch = std::move(queue.front());
 				queue.pop_front();
 			}
-			for (ref_texture& texture : batch.textures)
-				texture->Load();
+#if defined(USE_DX10) || defined(USE_DX11)
+			for (Item& item : batch.items)
+				if (item.plain) item.surface = CTexture::LoadSurface(item.name.c_str(), item.mem);
+#endif
 			{
 				std::lock_guard<std::mutex> guard(lock);
 				done_ticket = batch.ticket;
@@ -462,7 +511,15 @@ u32 CResourceManager::BackgroundEnd()
 			ticket = m_background->next_ticket++;
 			BackgroundLoader::Batch batch;
 			batch.ticket = ticket;
-			batch.textures.swap(*tracked);
+			batch.items.resize(tracked->size());
+			for (size_t n = 0; n < tracked->size(); ++n)
+			{
+				BackgroundLoader::Item& item = batch.items[n];
+				item.texture = (*tracked)[n];
+				item.name = item.texture->cName.c_str();
+				item.plain = CTexture::LoadsPlain(item.name.c_str());
+			}
+			tracked->clear();
 			m_background->queue.push_back(std::move(batch));
 		}
 		m_background->wake.notify_one();
@@ -493,10 +550,13 @@ void CResourceManager::BackgroundFinalize(float budget_mb)
 	while (!loader.loaded.empty())
 	{
 		BackgroundLoader::Batch& batch = loader.loaded.front();
-		while (loader.loaded_next < batch.textures.size())
+		while (loader.loaded_next < batch.items.size())
 		{
 			if (budget_mb >= 0.f && moved_mb >= budget_mb) return;
-			ref_texture& texture = batch.textures[loader.loaded_next++];
+			BackgroundLoader::Item& item = batch.items[loader.loaded_next++];
+			item.Publish();
+			ref_texture& texture = item.texture;
+			if (!texture) continue;
 #if defined(USE_DX10) || defined(USE_DX11)
 			// Loaded as a staging copy: surface_get makes the GPU texture
 			// and copies it there, as its first Apply would.

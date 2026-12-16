@@ -589,6 +589,8 @@ void CRender::destroy()
 	for (u32 i = 0; i < HW.Caps.iGPUNum; ++i)
 	_RELEASE(q_sync_point[i]);
 
+	// No shadow caster query may outlive the pool.
+	smapvis::reset_outstanding();
 	HWOCC.occq_destroy();
 	vr_predicates_release();
 	xr_delete(Models);
@@ -617,6 +619,8 @@ void CRender::reset_begin()
 			}
 		}
 		Lights_LastFrame.clear();
+		// Lights out of view still holding a query: read before the pool goes.
+		smapvis::reset_outstanding();
 	}
 
 	//AVO: let's reload details while changed details options on vid_restart
@@ -908,7 +912,9 @@ void CRender::clear_static_wallmarks()
 
 bool CRender::blood_active()
 {
-	return Blood && ps_r__blood && Blood->Ready();
+	// As the blood can draw now (CBlood::CanDraw), not only built: under MSAA
+	// it draws nothing, and the stock wallmarks must show the hit.
+	return Blood && ps_r__blood && Blood->CanDraw();
 }
 
 void CRender::blood_emit(const BloodEmit& e)

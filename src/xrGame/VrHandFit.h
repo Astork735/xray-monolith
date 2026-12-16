@@ -143,7 +143,9 @@ public:
     // Meant for a loading thread. Degenerate and non-finite faces are left
     // out. Normals are turned outward for the mesh as a whole (its flux about
     // its centre), so a mesh exported with the other winding reads the same.
-    void Build(const std::vector<Tri>& tris, float cell=0.01f)
+    // `field`: false leaves the distance field out (a few dozen triangles
+    // built as a hand closes: exact queries cost less than sampling one).
+    void Build(const std::vector<Tri>& tris, float cell=0.01f, bool field=true)
     {
         *this=TriMesh();
         m_tris.reserve(tris.size());
@@ -205,7 +207,7 @@ public:
         // span very many cells (those are looked at by every query).
         m_cell=std::max(cell,1e-4f);
         for (int tries=0;tries<40 && !BuildGrid();++tries) { m_cell*=1.5f; m_coarsened=true; }
-        m_field.Build(m_tris,kFieldCell,kFieldBand);
+        if (field) m_field.Build(m_tris,kFieldCell,kFieldBand);
     }
     // The grid had to be coarser than asked (for a log).
     bool Coarsened() const { return m_coarsened; }

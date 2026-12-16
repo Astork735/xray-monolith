@@ -1,6 +1,7 @@
 #include "StdAfx.h"
 #include "../xrRender/light.h"
 #include "../xrRender/FBasicVisual.h"
+#include "../../xrEngine/Vr/vr_performance.h"
 
 smapvis::smapvis()
 {
@@ -8,9 +9,50 @@ smapvis::smapvis()
 	frame_sleep = 0;
 }
 
+namespace
+{
+	// Every smapvis with a query out (smapvis::set_out).
+	xr_vector<smapvis*> g_outstanding;
+}
+
+void smapvis::set_out(bool out)
+{
+	if (query_out == out) return;
+	query_out = out;
+	if (out) g_outstanding.push_back(this);
+	else g_outstanding.erase(std::remove(g_outstanding.begin(), g_outstanding.end(), this), g_outstanding.end());
+}
+
+void smapvis::flush_outstanding()
+{
+	// A copy: reading one takes it off the list.
+	const xr_vector<smapvis*> out = g_outstanding;
+	for (smapvis* vis : out) vis->flushoccq();
+}
+
+void smapvis::reset_outstanding()
+{
+	const xr_vector<smapvis*> out = g_outstanding;
+	for (smapvis* vis : out)
+	{
+		if (vis->testQ_frame == Device.dwFrame + 1) vis->testQ_frame--;
+		vis->flushoccq(true);
+		// Still out (issued this frame, or a failed read): its id is the old
+		// pool's, never to be read in the new one.
+		if (vis->query_out)
+		{
+			vis->testQ_id = u32(-1);
+			vis->testQ_V = 0;
+			vis->set_out(false);
+		}
+	}
+	g_outstanding.clear();
+}
+
 smapvis::~smapvis()
 {
-	flushoccq();
+	flushoccq(true);
+	set_out(false);
 	invalidate();
 }
 
@@ -29,7 +71,7 @@ void smapvis::begin()
 	// query from the first pass is read next frame (flushoccq). Resetting it
 	// here lost that query, never returned to the pool; the pool drained and
 	// all hardware occlusion stopped until a device reset.
-	repeat_pass = state == state_working && testQ_V && testQ_frame == Device.dwFrame + 1;
+	repeat_pass = state == state_working && query_out;
 	if (repeat_pass)
 	{
 		mark();
@@ -89,6 +131,7 @@ void smapvis::end()
 			RImplementation.r_dsgraph_render_graph(0);
 			RImplementation.occq_end(testQ_id);
 			testQ_frame = Device.dwFrame + 1; // get result on next frame
+			set_out(true);
 		}
 		break;
 	case state_usingTC:
@@ -97,12 +140,24 @@ void smapvis::end()
 	}
 }
 
-void smapvis::flushoccq()
+void smapvis::flushoccq(bool wait)
 {
 	// the tough part
-	if (testQ_frame != Device.dwFrame) return;
+	if (!query_out || (!wait && testQ_frame > Device.dwFrame)) return; // read from the next frame on
+	u64 fragments = 0;
+	// VR: never wait for the GPU here. Not answered yet: keep the query out
+	// and ask again at the next flush (the next view or frame, whether or
+	// not the light is in view: flush_outstanding); the caster test only
+	// advances later, every shadow map stays as drawn.
+	if (!wait && g_vr_rendering_eye && !vr::PerfLegacy())
+	{
+		if (!RImplementation.occq_try_get(testQ_id, fragments)) return;
+	}
+	else
+		fragments = RImplementation.occq_get(testQ_id);
+	set_out(false);
+	// Invalidated since (the light moved): the answer is for a list that is gone.
 	if ((state != state_working) || (!testQ_V)) return;
-	u64 fragments = RImplementation.occq_get(testQ_id);
 	if (0 == fragments)
 	{
 		// this is invisible shadow-caster, register it

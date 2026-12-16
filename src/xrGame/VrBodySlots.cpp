@@ -26,6 +26,8 @@
 #include "WeaponBinoculars.h"
 // The active item is being put away (VrPickup.cpp).
 bool VrActiveItemLeaving(CActor& actor);
+// A weapon is on its way into a hand (VrPickup.cpp).
+bool VrWeaponComing(CActor& actor, const CObject* except);
 #include "Flashlight.h"
 #include "ai_space.h"
 #include "script_engine.h"
@@ -96,46 +98,26 @@ bool PocketAvailableThisFrame(CActor& actor, int index)
 {
     return PocketItemThisFrame(actor,index)!=nullptr;
 }
-// The hand is free: not holding the active weapon, whatever implements it
-// (an unprofiled weapon or a launcher in its native mode is in a hand too),
-// or busy with its magazine, slide or foregrip. A weapon on its way out (let
-// go at the holster) holds no hand.
-bool HandFree(CActor& actor, int hand)
-{
-    auto* weapon=VrHeldWeapon(actor);
-    if (!weapon || VrActiveItemLeaving(actor)) return true;
-    return hand!=weapon->VrWeaponHand() && !(weapon->VrMode() && weapon->VrLeftHandBusy());
-}
-// The hand holds something other than a device: an item it grabbed, a
-// magazine from the floor, a pocket item, the bolt, a knife or binoculars,
-// a grenade (VrHandHoldsItem adds a device in that hand).
-bool HandHoldsOther(CActor& actor, int hand)
-{
-    const auto& pickup=actor.m_vr_pickup;
-    return pickup.grabbed_id[hand]!=u16(-1) || VrFloorMagazineHand(hand) ||
-        pickup.pocket_held[hand]>=0 || pickup.bolt_hand==hand ||
-        pickup.slot_hold_hand==hand || hand==VrMissileHand(actor);
-}
 bool Available(CActor& actor, int kind, int hand)
 {
     const auto& pickup=actor.m_vr_pickup;
     // A hand holding anything takes nothing more; the hand that took the
     // detector may still reach for its slot (to put it back).
-    if (!HandFree(actor,hand) || HandHoldsOther(actor,hand) ||
-        (VrDetectorHand(actor)==hand && kind!=vr::BodyDetector)) return false;
+    const vr::HandOccupancy& owner=VrHands(actor);
+    if (!owner.MayTakeFromBody(vr::SideFromIndex(hand),kind==vr::BodyDetector)) return false;
+    vr::Side holder;
     // A bolt goes into a free hand whatever the other holds; one at a time.
     if (kind==vr::BodyBolt)
     {
         PIItem bolt=actor.inventory().ItemFromSlot(BOLT_SLOT);
-        if (!bolt || pickup.bolt_hand>=0 || actor.inventory_disabled() || hand==VrMissileHand(actor)) return false;
+        if (!bolt || owner.Find(vr::Holding::Bolt,holder) || actor.inventory_disabled()) return false;
         // The active bolt (drawn by a key) is taken only while it waits on
         // the belt (VrBodySlotTake): throwing it from the pouch would reject
         // the weapon in use.
         return bolt!=actor.inventory().ActiveItem() || pickup.missile_stowed;
     }
     if (vr::IsPocket(kind))
-        return !actor.inventory_disabled() && hand!=VrMissileHand(actor) &&
-            PocketAvailableThisFrame(actor,kind-vr::BodyPocket1);
+        return !actor.inventory_disabled() && PocketAvailableThisFrame(actor,kind-vr::BodyPocket1);
     if (Draws(kind))
     {
         // Drawing swaps the active item; a weapon held in the hands is
@@ -145,8 +127,8 @@ bool Available(CActor& actor, int kind, int hand)
         PIItem item=actor.inventory().ItemFromSlot(InventorySlot(kind));
         // A grenade or bolt already in a hand is not taken again, nor a
         // knife or binoculars the other hand holds: they are not on the belt.
-        if (item && item==actor.inventory().ActiveItem() && VrMissileHand(actor)>=0) return false;
-        if (item && pickup.slot_hold_hand>=0 && item->object().ID()==pickup.slot_hold_id) return false;
+        if (item && item==actor.inventory().ActiveItem() && owner.Find(vr::Holding::Grenade,holder)) return false;
+        if (item && owner.Find(vr::Holding::SlotItem,holder) && owner.At(holder).id==item->object().ID()) return false;
         return item!=nullptr;
     }
     // In VR a detector or flashlight goes beside any weapon, one in each
@@ -397,13 +379,20 @@ int VrBodySlotCandidate(CActor& actor, int hand, const Fvector& position, float&
         vr::BodySlotRadius(),distance);
 }
 
+// The quick slot (0-3) whose item the hand holds from a chest pocket, or -1.
+static int PocketInHand(CActor& actor, int hand)
+{
+    const vr::HandHolding& held=VrHands(actor).At(vr::SideFromIndex(hand));
+    return held.kind==vr::Holding::Pocket ? held.detail : -1;
+}
+
 bool VrBodySlotTake(CActor& actor, int kind, int hand)
 {
     vr::HandHaptic(hand,0.2f);
     if (vr::IsPocket(kind))
     {
         auto& pickup=actor.m_vr_pickup;
-        pickup.pocket_held[hand]=kind-vr::BodyPocket1;
+        if (!VrHandsClaim(actor,hand,vr::Holding::Pocket,u16(-1),kind-vr::BodyPocket1)) return false;
         pickup.pocket_mouth_since[hand]=0;
         pickup.pocket_trigger_down[hand]=vr::TriggerPulled(vr::HandTrigger(hand));
         return false;
@@ -417,13 +406,13 @@ bool VrBodySlotTake(CActor& actor, int kind, int hand)
         PIItem bolt=actor.inventory().ItemFromSlot(BOLT_SLOT);
         if (bolt && bolt==actor.inventory().ActiveItem() && pickup.missile_stowed)
         {
-            pickup.missile_hand=hand;
+            if (!VrHandsClaim(actor,hand,vr::Holding::Grenade,bolt->object().ID())) return false;
             pickup.missile_stowed=false;
             return false;
         }
         // Held in this hand; the active item (a weapon in the other hand)
         // stays as it is.
-        pickup.bolt_hand=hand;
+        if (!bolt || !VrHandsClaim(actor,hand,vr::Holding::Bolt,bolt->object().ID())) return false;
         return false;
     }
     if (Draws(kind))
@@ -436,15 +425,19 @@ bool VrBodySlotTake(CActor& actor, int kind, int hand)
         {
             // In the hand while the grip is held; at once when it is already
             // out, waiting on the belt.
-            pickup.missile_hand=hand;
+            if (!VrHandsClaim(actor,hand,vr::Holding::Grenade,item->object().ID())) return false;
             pickup.missile_stowed=false;
             if (actor.inventory().ActiveItem()==item) return false;
         }
         if (auto* weapon=smart_cast<CWeapon*>(item))
         {
+            // Without a VR profile a knife or binoculars is a slot item held
+            // by the grip (nothing else lets it go); anything else is the
+            // weapon, held from this grab (VrSetWeaponHand claims it).
+            const bool slot_item=!weapon->VrSupported() &&
+                (smart_cast<CWeaponKnife*>(weapon) || smart_cast<CWeaponBinoculars*>(weapon));
+            if (slot_item && !VrHandsClaim(actor,hand,vr::Holding::SlotItem,weapon->ID())) return false;
             weapon->VrSetWeaponHand(hand);
-            // Without a VR profile nothing else lets it go: held by the grip.
-            if (!weapon->VrSupported()) { pickup.slot_hold_id=weapon->ID(); pickup.slot_hold_hand=hand; }
         }
         // Never a toggle: one already out (drawn by a key) is taken into
         // this hand where it is, and goes back when the hand opens.
@@ -460,7 +453,9 @@ bool VrBodySlotTake(CActor& actor, int kind, int hand)
         // put away.
         auto* device=smart_cast<CCustomDevice*>(actor.inventory().ItemFromSlot(DETECTOR_SLOT));
         const bool out=device && !device->IsHidden();
-        actor.m_vr_pickup.device_hand=out ? -1 : hand;
+        if (out) VrHandsLetGoOf(actor,vr::Holding::Device);
+        else if (!device || !VrHandsClaim(actor,hand,vr::Holding::Device,device->ID())) break;
+        actor.m_vr_pickup.device_gripped=!out;
         actor.m_vr_pickup.device_taken_time=Device.dwTimeGlobal;
         actor.m_vr_pickup.device_trigger_down=vr::TriggerPulled(vr::HandTrigger(hand));
         actor.m_vr_pickup.device_button_down=vr::HandSecondaryButton(hand);
@@ -471,11 +466,6 @@ bool VrBodySlotTake(CActor& actor, int kind, int hand)
     case vr::BodyInventory: Level().VrToggleInventory(); break;
     }
     return false;
-}
-
-bool VrPocketHeld(CActor& actor, int hand)
-{
-    return actor.m_vr_pickup.pocket_held[hand]>=0;
 }
 
 void VrPocketUpdate(CActor& actor, const bool* tracked, const Fmatrix* hands, const bool* grip)
@@ -489,20 +479,21 @@ void VrPocketUpdate(CActor& actor, const bool* tracked, const Fmatrix* hands, co
     const vr::V3 mouth=vr::MouthPoint({head.x,head.y,head.z},looking.x,looking.z);
     for (int h=0; h<2; ++h)
     {
-        int& held=pickup.pocket_held[h];
+        const int held=PocketInHand(actor,h);
         if (held<0) continue;
-        // Opening the hand puts the item back; so does losing it.
+        // Opening the hand puts the item back, tracked or not (ticket 04);
+        // so does losing it.
         PIItem item=PocketItem(actor,held);
-        if (!tracked[h] || !grip[h] || !item || actor.inventory_disabled() || !HandFree(actor,h))
+        if (!pickup.grip_held[h] || !item || actor.inventory_disabled())
         {
-            held=-1;
+            VrHandsLetGo(actor,h,vr::Holding::Pocket);
             continue;
         }
         const bool trigger=vr::TriggerPulled(vr::HandTrigger(h));
         const bool pulled=trigger && !pickup.pocket_trigger_down[h];
         pickup.pocket_trigger_down[h]=trigger;
         bool at_mouth=false;
-        if (head_valid)
+        if (head_valid && tracked[h])
             at_mouth=vr::BodyDistance(mouth,{hands[h].c.x,hands[h].c.y,hands[h].c.z})<=vr::mouth_reach;
         u32& since=pickup.pocket_mouth_since[h];
         const bool dwelled=vr::MouthDwell(Device.dwTimeGlobal,at_mouth,since);
@@ -513,7 +504,7 @@ void VrPocketUpdate(CActor& actor, const bool* tracked, const Fmatrix* hands, co
         PressAction(actor,EGameActions(kQUICK_USE_1+held));
         g_pockets.frame=u32(-1);
         vr::HandHaptic(h,0.3f);
-        held=-1;
+        VrHandsLetGo(actor,h,vr::Holding::Pocket);
     }
 }
 
@@ -521,7 +512,7 @@ int VrMissileHand(CActor& actor)
 {
     if (!g_vr_owns_present || !smart_cast<CMissile*>(actor.inventory().ActiveItem()) ||
         actor.m_vr_pickup.missile_stowed) return -1;
-    const int hand=actor.m_vr_pickup.missile_hand;
+    const int hand=VrHandOf(actor,vr::Holding::Grenade);
     return hand>=0 ? hand : vr::DominantHand();
 }
 
@@ -642,7 +633,7 @@ bool StepGrenadePin(CActor& actor, CMissile& missile, int h, const bool* tracked
     {
     case PinSeated:
     {
-        if (pressed && HandFree(actor,o) && !VrHandHoldsItem(actor,o) && hands[o].c.distance_to(seat)<=pin_reach)
+        if (pressed && VrHands(actor).Free(vr::SideFromIndex(o)) && hands[o].c.distance_to(seat)<=pin_reach)
         {
             g_pin.where=PinHand;
             g_pin.hand=o;
@@ -655,9 +646,9 @@ bool StepGrenadePin(CActor& actor, CMissile& missile, int h, const bool* tracked
         if (!vr::HeadPosition(head) || !vr::HeadTransform(head_world)) break;
         const vr::V3 mouth=vr::MouthPoint({head.x,head.y,head.z},head_world.k.x,head_world.k.z);
         const float at_mouth=vr::BodyDistance(mouth,{seat.x,seat.y,seat.z});
-        if (at_mouth>vr::mouth_reach) { g_pin.mouth_since=0; break; }
-        if (!g_pin.mouth_since) g_pin.mouth_since=Device.dwTimeGlobal|1;
-        else if (Device.dwTimeGlobal-g_pin.mouth_since>=vr::mouth_dwell_ms)
+        // Timed as the pocket items are (vr::MouthDwell): a start stored as
+        // the clock |1 made two samples on one even tick wrap and arm at once.
+        if (vr::MouthDwell(Device.dwTimeGlobal,at_mouth<=vr::mouth_reach,g_pin.mouth_since))
         {
             g_pin.where=PinTeeth;
             g_pin.teeth_from=at_mouth;
@@ -779,6 +770,21 @@ bool VrRenderGrenade(CActor& actor)
     return true;
 }
 
+bool VrLooseBoltThrow(CActor& actor, int hand, CMissile& bolt, Fvector& velocity)
+{
+    if (hand<0 || hand>1) return false;
+    float speed=0.f;
+    if (!ThrowVelocity(actor.m_vr_pickup.throw_peak[hand],&bolt,velocity,speed)) return false;
+    Fvector body; body.set(0,0,0);
+    if (CCharacterPhysicsSupport* physics=actor.character_physics_support())
+        if (physics->movement()) physics->movement()->GetCharacterVelocity(body);
+    velocity.add(body);
+    if (vr::ContactDebug()>0)
+        Msg("* [VR body] %s thrown from the hand at %.1f m/s (hand %.1f m/s), picked up off the ground",
+            bolt.cName().c_str(),velocity.magnitude(),speed);
+    return true;
+}
+
 void VrMissileUpdate(CActor& actor, const bool* tracked, const Fmatrix* hands, const bool* grip)
 {
     auto& pickup=actor.m_vr_pickup;
@@ -796,17 +802,19 @@ void VrMissileUpdate(CActor& actor, const bool* tracked, const Fmatrix* hands, c
     }
     // A bolt held from the pouch: let go faster than 1.5 m/s it flies with
     // the hand's velocity (times vr_throw_scale) plus the body's; let go
-    // gently it is back in the pouch.
-    if (const int b=pickup.bolt_hand; b>=0)
+    // gently it is back in the pouch. Out of tracking it stays in the closed
+    // hand, and opened there it goes back: a throw needs the hand's motion
+    // (ticket 04).
+    if (const int b=VrHandOf(actor,vr::Holding::Bolt); b>=0)
     {
         PIItem bolt=actor.inventory().ItemFromSlot(BOLT_SLOT);
-        if (!bolt || !tracked[b] || actor.inventory_disabled()) pickup.bolt_hand=-1;
-        else if (!grip[b])
+        if (!bolt || actor.inventory_disabled()) VrHandsLetGo(actor,b,vr::Holding::Bolt);
+        else if (!pickup.grip_held[b])
         {
-            pickup.bolt_hand=-1;
+            VrHandsLetGo(actor,b,vr::Holding::Bolt);
             Fvector velocity;
             float speed=0.f;
-            if (ThrowVelocity(pickup.throw_peak[b],smart_cast<CMissile*>(bolt),velocity,speed))
+            if (tracked[b] && ThrowVelocity(pickup.throw_peak[b],smart_cast<CMissile*>(bolt),velocity,speed))
             {
                 velocity.add(body);
                 Fmatrix release=hands[b];
@@ -829,7 +837,13 @@ void VrMissileUpdate(CActor& actor, const bool* tracked, const Fmatrix* hands, c
     {
         // Kept while a grenade or bolt taken by a hand is still being drawn.
         const u16 next=actor.inventory().GetNextActiveSlot();
-        if (next!=GRENADE_SLOT && next!=BOLT_SLOT) { pickup.missile_hand=-1; pickup.missile_stowed=false; }
+        // Its holding too: let go here every frame of the draw, the hand that
+        // took it counted as free for as long as it held the grenade.
+        if (next!=GRENADE_SLOT && next!=BOLT_SLOT)
+        {
+            pickup.missile_stowed=false;
+            VrHandsLetGoOf(actor,vr::Holding::Grenade);
+        }
         pickup.missile_grip=pickup.missile_pending=false;
         return;
     }
@@ -840,10 +854,10 @@ void VrMissileUpdate(CActor& actor, const bool* tracked, const Fmatrix* hands, c
     // Drawn by a key, the wheel or a script, not taken by a hand: on the belt.
     // The dominant hand may be holding something else, and readying it there
     // would throw it when that hand opens.
-    if (pickup.missile_hand<0 && !missile->VrThrown() && !pickup.missile_pending)
+    if (VrHandOf(actor,vr::Holding::Grenade)<0 && !missile->VrThrown() && !pickup.missile_pending)
     {
         if (missile->VrPrimed()) missile->VrUnprime();
-        pickup.missile_stowed=true;
+        pickup.missile_stowed=true; VrHandsLetGoOf(actor,vr::Holding::Grenade);
     }
     const int h=VrMissileHand(actor);
     // A new grenade, or this one put away or gone: its pin is in.
@@ -854,23 +868,36 @@ void VrMissileUpdate(CActor& actor, const bool* tracked, const Fmatrix* hands, c
     }
     if (h<0) return;
     const bool needs_pin=smart_cast<CGrenade*>(missile)!=nullptr;
-    const bool held=tracked[h] && grip[h];
+    // Held while the hand stays closed, tracked or not (ticket 04).
+    const bool held=pickup.grip_held[h];
     // In the hand only while the hand holds it: one let go while it was
     // still being drawn (or drawn by a key, never held) goes on the belt.
     if (!held && !pickup.missile_grip && !pickup.missile_pending && !missile->VrPrimed() &&
-        !missile->VrThrown() && tracked[h])
+        !missile->VrThrown())
     {
-        pickup.missile_stowed=true;
+        pickup.missile_stowed=true; VrHandsLetGoOf(actor,vr::Holding::Grenade);
         return;
     }
-    const bool released=pickup.missile_grip && !held && tracked[h];
+    const bool opened=pickup.missile_grip && !held;
+    // A throw needs the hand's motion: opened out of tracking, it goes back
+    // on the belt, safe (its pin in).
+    const bool released=opened && tracked[h];
     if (held && !pickup.missile_grip) pickup.missile_grip_since=Device.dwTimeGlobal;
     pickup.missile_grip=held;
+    if (opened && !tracked[h] && !missile->VrThrown())
+    {
+        missile->VrUnprime();
+        pickup.missile_stowed=true; VrHandsLetGoOf(actor,vr::Holding::Grenade);
+        vr::HandHaptic(h,0.1f);
+        return;
+    }
     // Keeping the hand closed on it readies it; a grenade once its pin is
     // pulled.
     if (held && !missile->VrThrown())
     {
         pickup.missile_pending=false;
+        // Out of tracking, as it was: the pin needs the hand's place.
+        if (!tracked[h]) return;
         // Pushed back in, it is safe again.
         if (!needs_pin || StepGrenadePin(actor,*missile,h,tracked,hands)) missile->VrPrime();
         else if (missile->VrPrimed()) missile->VrUnprime();
@@ -914,7 +941,7 @@ void VrMissileUpdate(CActor& actor, const bool* tracked, const Fmatrix* hands, c
             vr::HandHaptic(h,0.25f);
             pickup.missile_pending=false;
             // The hand is empty; the next one is taken from the belt.
-            pickup.missile_stowed=true;
+            pickup.missile_stowed=true; VrHandsLetGoOf(actor,vr::Holding::Grenade);
         }
         else if (int(Device.dwTimeGlobal-pickup.missile_pending_until)>0) pickup.missile_pending=false;
         return;
@@ -925,7 +952,7 @@ void VrMissileUpdate(CActor& actor, const bool* tracked, const Fmatrix* hands, c
         missile->VrUnprime();
         if (released)
         {
-            pickup.missile_stowed=true;
+            pickup.missile_stowed=true; VrHandsLetGoOf(actor,vr::Holding::Grenade);
             vr::HandHaptic(h,0.1f);
         }
     }
@@ -933,13 +960,12 @@ void VrMissileUpdate(CActor& actor, const bool* tracked, const Fmatrix* hands, c
 
 bool VrHandHolding(CActor& actor, int hand)
 {
-    // What VrHandHoldsItem counts, plus the hand that took a device (shown
-    // or not) and the active weapon's hand: the knife, binoculars or a gun.
+    // Anything in the hand but a rung (VrHands MayPoint): a carried item,
+    // a device (shown or not) and the active weapon: the knife, binoculars
+    // or a gun.
     // Guns hid it from their own render; the knife no longer goes through
     // that path.
-    auto* weapon=VrHeldWeapon(actor);
-    return VrHandHoldsItem(actor,hand) || hand==actor.m_vr_pickup.device_hand ||
-        (weapon && weapon->VrWeaponHand()==hand);
+    return hand>=0 && hand<2 && !VrHands(actor).MayPoint(vr::SideFromIndex(hand));
 }
 
 bool VrHandAtHead(const Fvector& position)
@@ -1001,8 +1027,7 @@ void VrHeadGestureUpdate(CActor& actor, const bool* tracked, const Fmatrix* hand
     for (int h=0; h<2; ++h)
     {
         // A free hand only: one holding anything uses its trigger for that.
-        const bool at=tracked[h] && HandFree(actor,h) && !HandHoldsOther(actor,h) &&
-            h!=VrDetectorHand(actor) && VrHandAtHead(hands[h].c);
+        const bool at=tracked[h] && VrHands(actor).Free(vr::SideFromIndex(h)) && VrHandAtHead(hands[h].c);
         const bool trigger=at && vr::TriggerPulled(vr::HandTrigger(h));
         const bool button=at && vr::HandSecondaryButton(h);
         if (trigger && !head_trigger_down[h])
@@ -1039,11 +1064,12 @@ void VrHeadGestureUpdate(CActor& actor, const bool* tracked, const Fmatrix* hand
         if (!at) head_save_done[h]=true;
         head_at[h]=at;
         // Edges only from a hand already at the head: one arriving with
-        // the trigger held does nothing until it is pulled again.
+        // the trigger held does nothing until it is pulled again. A hand
+        // that lost tracking is one arriving too: a trigger held through the
+        // loss neither toggles the headlamp nor starts a save on its return.
         head_trigger_down[h]=at ? trigger : true;
         head_button_down[h]=at ? button : true;
         head_save_down[h]=at ? save : true;
-        if (!tracked[h]) head_trigger_down[h]=head_button_down[h]=head_save_down[h]=false;
     }
 }
 
@@ -1109,26 +1135,8 @@ void ReleaseVrBodySlots(CActor& actor)
 
 int VrDetectorHand(CActor& actor)
 {
-    auto* device=smart_cast<CCustomDevice*>(actor.inventory().ItemFromSlot(DETECTOR_SLOT));
-    if (!g_vr_owns_present || !device || device->IsHidden()) return -1;
-    // The hand that took it from the belt, else the hand without the weapon
-    // (any weapon in a hand: an unprofiled one was not counted, and the
-    // detector was shown in its hand).
-    auto* weapon=VrHeldWeapon(actor);
-    const int weapon_hand=weapon && !VrActiveItemLeaving(actor) ? weapon->VrWeaponHand() : -1;
-    const int taken=actor.m_vr_pickup.device_hand;
-    if (taken>=0 && taken!=weapon_hand) return taken;
-    // Not taken by a hand: the free one, unless it is working the weapon.
-    if (weapon_hand>=0 && weapon->VrMode() && weapon->VrLeftHandBusy()) return -1;
-    return weapon_hand>=0 ? 1-weapon_hand : 1-vr::DominantHand();
-}
-
-bool VrHandHoldsItem(CActor& actor, int hand)
-{
-    // The device in whichever hand it is shown in (VrDetectorHand), taken by
-    // that hand or opened by a key: one owner for its place, its controls and
-    // what else the hand may do.
-    return HandHoldsOther(actor,hand) || (hand>=0 && VrDetectorHand(actor)==hand);
+    vr::Side side;
+    return g_vr_owns_present && VrHands(actor).Find(vr::Holding::Device,side) ? vr::Index(side) : -1;
 }
 
 namespace
@@ -1137,16 +1145,24 @@ namespace
 // pouch, the knife, binoculars, a grenade or the detector to their places.
 int ReturnSlot(CActor& actor, int hand)
 {
-    const auto& pickup=actor.m_vr_pickup;
-    if (pickup.bolt_hand==hand) return vr::BodyBolt;
-    if (VrDetectorHand(actor)==hand) return vr::BodyDetector;
-    if (pickup.slot_hold_hand==hand)
+    if (hand<0 || hand>1) return -1;
+    const vr::HandHolding& held=VrHands(actor).At(vr::SideFromIndex(hand));
+    switch (held.kind)
+    {
+    case vr::Holding::Bolt: return vr::BodyBolt;
+    case vr::Holding::Device: return vr::BodyDetector;
+    case vr::Holding::SlotItem:
         for (int kind:{vr::BodyKnife,vr::BodyBinoculars})
-            if (PIItem item=actor.inventory().ItemFromSlot(InventorySlot(kind));
-                item && item->object().ID()==pickup.slot_hold_id) return kind;
-    PIItem active=actor.inventory().ActiveItem();
-    if (VrMissileHand(actor)==hand && active && active->CurrSlot()==GRENADE_SLOT) return vr::BodyGrenade;
-    return -1;
+            if (PIItem item=actor.inventory().ItemFromSlot(InventorySlot(kind)); item && item->object().ID()==held.id)
+                return kind;
+        return -1;
+    case vr::Holding::Grenade:
+    {
+        PIItem active=actor.inventory().ActiveItem();
+        return active && active->CurrSlot()==GRENADE_SLOT ? vr::BodyGrenade : -1;
+    }
+    default: return -1;
+    }
 }
 }
 
@@ -1868,6 +1884,8 @@ void VrBinocularsUpdate(CActor& actor)
     optics.reticle_crop=vr::ReticleCrop(binocular_apparent/magnification,zoom);
     // Held to the eyes: the picture fills the eyepieces (a screen).
     optics.screen=true;
+    // The binoculars' own view (vr::ScopeViewLive): never a weapon scope's.
+    optics.sight=0x80000000u|u32(binoculars->ID());
     vr::SetScopeView(head,binocular_apparent/magnification,binocular_apparent,&optics);
 }
 
@@ -1877,7 +1895,7 @@ void RenderVrBinoculars(CActor& actor)
     if (!g_vr_owns_present || !BinocularsAtEyes(actor,binoculars,head)) return;
     const float radius=binocular_distance*tanf(deg2rad(binocular_apparent*0.5f));
     Fvector centre; centre.mad(head.c,head.k,binocular_distance);
-    vr::DrawScopeLens(centre,Fvector().mul(head.i,radius),Fvector().mul(head.j,radius),1.f,0.f,0.f);
+    vr::DrawScopeLens(centre,Fvector().mul(head.i,radius),Fvector().mul(head.j,radius),1.f);
 }
 
 namespace
@@ -1952,9 +1970,17 @@ void VrHandItemsUpdate(CActor& actor, const bool* tracked, const bool* grip)
     PIItem next=actor.inventory().ItemFromSlot(actor.inventory().GetNextActiveSlot());
     const u16 active_id=active ? active->object().ID() : u16(-1);
     const u16 queued_id=next ? next->object().ID() : u16(-1);
+    // The owner's SlotItem holding: its hand and item.
+    vr::Side slot_side;
+    const bool slot_held=VrHands(actor).Find(vr::Holding::SlotItem,slot_side);
+    int slot_hand=slot_held ? vr::Index(slot_side) : -1;
+    u16 slot_id=slot_held ? VrHands(actor).At(slot_side).id : u16(-1);
     // An old belt item's claim must not influence the new draw's hand.
-    if (pickup.slot_hold_hand>=0 && pickup.slot_hold_id!=active_id && pickup.slot_hold_id!=queued_id)
-        pickup.slot_hold_hand=-1;
+    if (slot_hand>=0 && slot_id!=active_id && slot_id!=queued_id)
+    {
+        VrHandsLetGo(actor,slot_hand,vr::Holding::SlotItem);
+        slot_hand=-1;
+    }
     auto* active_knife=smart_cast<CWeaponKnife*>(active);
     const u16 knife_id=active_knife && !active_knife->VrSupported() ? active_knife->ID() : u16(-1);
     // Interact normally selects a key/inventory draw's hand later in the
@@ -1962,20 +1988,29 @@ void VrHandItemsUpdate(CActor& actor, const bool* tracked, const bool* grip)
     // itself look like another item occupying the preferred hand.
     if (knife_id!=u16(-1))
         if (auto* interaction=active_knife->VrInteraction()) interaction->ResolveDrawHand(actor);
-    if (vr::UpdateBeltGrip(pickup.slot_hold_hand,pickup.slot_hold_id,
+    const int belt_hand_before=slot_hand;
+    const bool belt_released=vr::UpdateBeltGrip(slot_hand,slot_id,
         active_id,queued_id,
-        knife_id,active_knife ? active_knife->VrWeaponHand() : -1,tracked,grip))
+        knife_id,active_knife ? active_knife->VrWeaponHand() : -1,tracked,pickup.grip_held);
+    // A knife drawn by a key or the inventory, adopted by the hand gripping it.
+    if (belt_hand_before<0 && slot_hand>=0 && !VrHandsClaim(actor,slot_hand,vr::Holding::SlotItem,slot_id))
+        slot_hand=-1;
+    if (belt_released && slot_hand>=0)
     {
-        const int h=pickup.slot_hold_hand;
-        const bool held=active && active->object().ID()==pickup.slot_hold_id;
+        const int h=slot_hand;
+        VrHandsLetGo(actor,h,vr::Holding::SlotItem);
+        const bool held=active && active->object().ID()==slot_id;
         // Binoculars let go away from their place on the chest are
         // dropped with the hand's motion; at the chest, and always for
         // the knife, they go back.
         auto* binoculars=held ? smart_cast<CWeaponBinoculars*>(active) : nullptr;
+        // Opened out of tracking they go back: no place or motion to drop
+        // them with (ticket 04).
         Fvector home; float range=0.f; Fmatrix hand;
-        const bool at_slot=VrBodySlotHolster(actor,BINOCULAR_SLOT,home,range) &&
-            vr::HandTransform(h,false,hand) && hand.c.distance_to(home)<=range;
-        pickup.slot_hold_hand=-1;
+        const bool hand_tracked=vr::HandTransform(h,false,hand);
+        const bool at_slot=!hand_tracked ||
+            (VrBodySlotHolster(actor,BINOCULAR_SLOT,home,range) && hand.c.distance_to(home)<=range);
+        slot_hand=-1;
         if (binoculars && !at_slot) VrReleaseHeldWeapon(actor,*binoculars);
         else
         {
@@ -1989,7 +2024,7 @@ void VrHandItemsUpdate(CActor& actor, const bool* tracked, const bool* grip)
     // drawn in a hand and only a second grab at the chest put them back.
     // Not when already on its way out or to another item, nor without body
     // slots: no chest to take them from, they stay out as the game drew them.
-    if (pickup.slot_hold_hand<0 && vr::BodySlots())
+    if (slot_hand<0 && vr::BodySlots())
         if (auto* binoculars=VrHandsOnlyItem(active) ? nullptr : smart_cast<CWeaponBinoculars*>(active))
             if (!binoculars->VrSupported() && actor.inventory().GetNextActiveSlot()==binoculars->CurrSlot())
             {
@@ -2022,14 +2057,14 @@ void VrHandItemsUpdate(CActor& actor, const bool* tracked, const bool* grip)
     // the grip a toggle, the trigger dead and the hand's pointer visible.
     const bool coming=device && device->IsHidden() &&
         (device->GetNextState()!=CHUDState::eHidden || Device.dwTimeGlobal-pickup.device_taken_time<400);
-    if (!device || (device->IsHidden() && !coming)) pickup.device_hand=-1;
+    if (!device || (device->IsHidden() && !coming)) { pickup.device_gripped=false; VrHandsLetGoOf(actor,vr::Holding::Device); }
     // One owner: the hand it is shown in (VrDetectorHand), whose trigger and
     // button work it. One the hand that took it gave up for a weapon (a key
     // drew it there) moved to the other hand, which does not grip it: held
     // there as one opened by a key, until put back at its slot or by a key.
     // Its controls followed the hand that took it, the weapon hand.
     const int shown=device ? VrDetectorHand(actor) : -1;
-    if (shown>=0 && pickup.device_hand>=0 && shown!=pickup.device_hand) pickup.device_hand=-1;
+    if (shown<0) pickup.device_gripped=false;
     // Also after this update has not run (a load, a menu) or for another
     // actor: kept across a load, a trigger held through it toggled the light.
     static int controls_hand=-1;
@@ -2045,13 +2080,29 @@ void VrHandItemsUpdate(CActor& actor, const bool* tracked, const bool* grip)
         pickup.device_button_down=shown>=0 && vr::HandSecondaryButton(shown);
     }
     const bool out=device && !(device->IsHidden() && !coming);
-    if (const int h=shown; out && h>=0 && tracked[h])
+    // Opened by a key into a hand (VrHandsUpdate): a squeeze of that hand
+    // takes it, as one taken from the belt, and opening the hand puts it
+    // away. It stayed in that hand with no way to put it back: a hand
+    // holding the device grabs nothing and takes nothing from the body.
+    static bool grip_was[2]{};
+    if (out && shown>=0 && !pickup.device_gripped && tracked[shown] && grip[shown] && !grip_was[shown])
     {
-        if (pickup.device_hand==h && !grip[h])
+        pickup.device_gripped=true;
+        pickup.device_taken_time=Device.dwTimeGlobal;
+        vr::HandHaptic(shown,0.1f);
+        if (vr::ContactDebug()>0)
+            Msg("* [VR hands] %s: taken by the %s hand it was opened in",device->cNameSect().c_str(),
+                shown ? "right" : "left");
+    }
+    for (int i=0; i<2; ++i) grip_was[i]=tracked[i] && grip[i];
+    if (const int h=shown; out && h>=0 && (tracked[h] || (pickup.device_gripped && !pickup.grip_held[h])))
+    {
+        if (pickup.device_gripped && !pickup.grip_held[h])
         {
             PressAction(actor,kDETECTOR);
             vr::HandHaptic(h,0.12f);
-            pickup.device_hand=-1;
+            pickup.device_gripped=false;
+            VrHandsLetGo(actor,h,vr::Holding::Device);
         }
         else
         {
@@ -2338,8 +2389,7 @@ void RenderVrBodySlots(CActor& actor)
     // longest side); none for a pocket whose item is in a hand.
     for (int pocket=0; pocket<4; ++pocket)
     {
-        const auto& held=actor.m_vr_pickup.pocket_held;
-        if (held[0]==pocket || held[1]==pocket) continue;
+        if (PocketInHand(actor,0)==pocket || PocketInHand(actor,1)==pocket) continue;
         IRenderVisual* visual=nullptr;
         Fmatrix pose;
         if (CarriedBodyPose(actor,vr::BodyPocket1+pocket,visual,pose)) DrawModel(visual,pose);
@@ -2348,25 +2398,240 @@ void RenderVrBodySlots(CActor& actor)
     {
         if (IRenderVisual* visual=item ? item->object().Visual() : nullptr) DrawModelAt(visual,pose,point);
     };
-    const auto& pickup=actor.m_vr_pickup;
     for (int h=0; h<2; ++h)
     {
         // In the fist, its up along the grip so a bottle stands in the hand.
         Fmatrix hand;
-        if (pickup.bolt_hand==h)
+        if (VrHands(actor).Holds(vr::SideFromIndex(h),vr::Holding::Bolt))
         {
             auto* bolt=smart_cast<CPhysicsShellHolder*>(actor.inventory().ItemFromSlot(BOLT_SLOT));
             if (bolt && VrHeldItemContactPose(actor,h,*bolt,hand)) DrawModel(bolt->Visual(),hand);
             else if (VrHeldItemPose(h,hand)) draw(actor.inventory().ItemFromSlot(BOLT_SLOT),hand,hand.c);
             continue;
         }
-        if (pickup.pocket_held[h]>=0)
+        if (const int pocket=PocketInHand(actor,h); pocket>=0)
         {
             if (!vr::HandTransform(h,false,hand)) continue;
             Fmatrix pose; pose.identity();
             pose.i=hand.i; pose.j=hand.k; pose.k.invert(hand.j);
-            draw(PocketItemThisFrame(actor,pickup.pocket_held[h]),pose,hand.c);
+            draw(PocketItemThisFrame(actor,pocket),pose,hand.c);
             continue;
         }
     }
+}
+
+// The one owner of what each hand holds (VrHandOccupancy.h, CONTEXT.md).
+// Every system claims and lets go here as its hand takes and opens; the
+// questions about what a hand may do next are the owner's.
+vr::HandOccupancy& VrHands(CActor& actor)
+{
+    return actor.m_vr_pickup.hands;
+}
+
+int VrHandOf(CActor& actor, vr::Holding kind)
+{
+    vr::Side side;
+    return VrHands(actor).Find(kind,side) ? vr::Index(side) : -1;
+}
+
+namespace
+{
+const char* SideName(vr::Side side) { return side==vr::Side::Right ? "right" : "left"; }
+}
+
+bool VrHandsClaim(CActor& actor, int hand, vr::Holding kind, u16 id, int detail)
+{
+    if (hand<0 || hand>1) return false;
+    auto& hands=VrHands(actor);
+    const vr::Side side=vr::SideFromIndex(hand);
+    // A weapon drawn replaces the one held; the same weapon claimed by the
+    // other hand (a draw placed there) moves to it.
+    vr::Side held;
+    if (kind==vr::Holding::Weapon && hands.WeaponSide(held) && (hands.At(held).id!=id || held!=side)) hands.LetGo(held);
+    if (hands.Claim(side,kind,id,detail)) return true;
+    if (vr::ContactDebug()>0)
+    {
+        const vr::Holding has=hands.Kind(side);
+        Msg("* [VR hands] %s hand: %s refused, it %s %s",SideName(side),vr::HoldingName(kind),
+            has==vr::Holding::None ? "works" : "holds",has==vr::Holding::None ? "the weapon" : vr::HoldingName(has));
+    }
+    return false;
+}
+
+void VrHandsLetGo(CActor& actor, int hand, vr::Holding kind)
+{
+    if (hand<0 || hand>1) return;
+    auto& hands=VrHands(actor);
+    const vr::Side side=vr::SideFromIndex(hand);
+    if (hands.Kind(side)==kind) hands.LetGo(side);
+}
+
+void VrHandsLetGoOf(CActor& actor, vr::Holding kind)
+{
+    VrHands(actor).LetGoOf(kind);
+}
+
+bool VrHandsHoldItem(CActor& actor, int hand)
+{
+    return hand>=0 && hand<2 && VrHands(actor).HoldsItem(vr::SideFromIndex(hand));
+}
+
+void VrHandsClearForDraw(CActor& actor, const vr::HandOccupancy::Placement& place)
+{
+    using Clear=vr::HandOccupancy::Placement::Clear;
+    if (place.clear==Clear::None) return;
+    auto& pickup=actor.m_vr_pickup;
+    const int h=vr::Index(place.side);
+    switch (place.cleared.kind)
+    {
+    case vr::Holding::SlotItem:
+        if (PIItem active=actor.inventory().ActiveItem(); active && active->object().ID()==place.cleared.id)
+            actor.inventory().Activate(NO_ACTIVE_SLOT,true);
+        break;
+    case vr::Holding::Device:
+        if (auto* device=smart_cast<CCustomDevice*>(actor.inventory().ItemFromSlot(DETECTOR_SLOT)); device && !device->IsHidden())
+            PressAction(actor,kDETECTOR);
+        pickup.device_gripped=false;
+        break;
+    case vr::Holding::Grenade: pickup.missile_stowed=true; break;
+    case vr::Holding::Item: VrDropGrabbed(actor,h); break;
+    case vr::Holding::FloorMagazine: VrDropFloorMagazine(actor,h); break;
+    default: break;
+    }
+    VrHands(actor).LetGo(place.side);
+    vr::HandHaptic(h,0.1f);
+    Msg("* [VR hands] %s hand cleared for a draw: %s %s",SideName(place.side),vr::HoldingName(place.cleared.kind),
+        place.clear==Clear::PutBack ? "put back" : "let fall");
+}
+
+namespace
+{
+// Whether a holding's item is still there and still the actor's (spec
+// decision 10). A weapon on its way out (let go at the holster) no longer
+// holds its hand (decision 3); one on its way in (taken from the holster,
+// picked up) does.
+bool HoldingStillThere(CActor& actor, vr::Side side, const vr::HandHolding& held)
+{
+    const auto& pickup=actor.m_vr_pickup;
+    const int h=vr::Index(side);
+    CInventory& inventory=actor.inventory();
+    PIItem active=inventory.ActiveItem();
+    PIItem queued=inventory.ItemFromSlot(inventory.GetNextActiveSlot());
+    const auto is=[&](PIItem item) { return item && item->object().ID()==held.id; };
+    switch (held.kind)
+    {
+    case vr::Holding::Weapon:
+    {
+        // On its way out: another item queued, or hiding. Not one just made
+        // active, its show asked and the state still the old one (hidden, or
+        // a weapon picked up off the ground still hiding from when it was
+        // dropped) until its show event arrives.
+        const CHudItem* hud=active ? active->cast_hud_item() : nullptr;
+        const bool showing=hud && hud->GetNextState()==CHUDState::eShowing;
+        const bool away=inventory.GetNextActiveSlot()!=inventory.GetActiveSlot() ||
+            (hud && !showing && (hud->GetState()==CHUDState::eHiding || hud->GetNextState()==CHUDState::eHiding ||
+            hud->IsHidden()));
+        return (is(active) && !away) || (is(queued) && queued!=active) || pickup.wield_id==held.id;
+    }
+    case vr::Holding::Item: return held.id!=u16(-1) && Level().Objects.net_Find(held.id)!=nullptr;
+    case vr::Holding::FloorMagazine: return VrFloorMagazineHand(h);
+    case vr::Holding::Pocket: return held.detail>=0 && held.detail<4 && PocketItem(actor,held.detail)!=nullptr;
+    case vr::Holding::Bolt: return is(inventory.ItemFromSlot(BOLT_SLOT));
+    case vr::Holding::SlotItem: return is(active) || is(queued);
+    case vr::Holding::Device: return is(inventory.ItemFromSlot(DETECTOR_SLOT));
+    // Taken from the belt, it is the active item once its draw is processed.
+    case vr::Holding::Grenade: return (is(active) && smart_cast<CMissile*>(active)) || (is(queued) && smart_cast<CMissile*>(queued));
+    // The ladder still there (one climbed over its top is let go by
+    // CActor::VrClimbLadder, one let go by the hand by its update).
+    case vr::Holding::Rung: return Level().Objects.net_Find(held.id)!=nullptr;
+    default: return true;
+    }
+}
+
+}
+
+namespace
+{
+// Lets go of holdings whose item is gone or on its way out (spec decision 10).
+void LetGoOfGone(CActor& actor)
+{
+    VrHands(actor).Reconcile([&](vr::Side side, const vr::HandHolding& held)
+    {
+        if (HoldingStillThere(actor,side,held)) return true;
+        if (vr::ContactDebug()>0)
+            Msg("* [VR hands] %s hand let go of %s: it is gone or no longer in the hand",SideName(side),
+                vr::HoldingName(held.kind));
+        // Why a weapon counts as gone (a picked-up AEK was let go the frame
+        // it was adopted, 2026-11-28): the inventory and HUD state then.
+        if (vr::ContactDebug()>0 && held.kind==vr::Holding::Weapon)
+        {
+            CInventory& inventory=actor.inventory();
+            PIItem active=inventory.ActiveItem();
+            const CHudItem* hud=active ? active->cast_hud_item() : nullptr;
+            Msg("* [VR hands]   held %u; active %u in slot %u, next slot %u (item %u); state %d, next %d, hidden %d; wield %u",
+                unsigned(held.id),active ? unsigned(active->object().ID()) : 65535u,unsigned(inventory.GetActiveSlot()),
+                unsigned(inventory.GetNextActiveSlot()),
+                inventory.ItemFromSlot(inventory.GetNextActiveSlot()) ?
+                    unsigned(inventory.ItemFromSlot(inventory.GetNextActiveSlot())->object().ID()) : 65535u,
+                hud ? int(hud->GetState()) : -1,hud ? int(hud->GetNextState()) : -1,hud ? int(hud->IsHidden()) : -1,
+                unsigned(actor.m_vr_pickup.wield_id));
+        }
+        return false;
+    });
+}
+}
+
+void VrHandsUpdate(CActor& actor)
+{
+    auto& hands=VrHands(actor);
+    auto& pickup=actor.m_vr_pickup;
+    if (!g_vr_owns_present) { hands.Clear(); return; }
+    LetGoOfGone(actor);
+    // A device opened by a key, not taken by a hand: into the off hand as a
+    // holding (spec decision 5); with no hand for it, it waits.
+    // Not one on its way away (put back by the hand that held it): placing it
+    // for its last frames could clear the other hand for nothing.
+    auto* device=smart_cast<CCustomDevice*>(actor.inventory().ItemFromSlot(DETECTOR_SLOT));
+    const bool hiding=device && (device->GetState()==CHUDState::eHiding || device->GetNextState()==CHUDState::eHiding);
+    vr::Side side;
+    if (device && !device->IsHidden() && !hiding && !pickup.device_gripped && !hands.Find(vr::Holding::Device,side))
+    {
+        vr::Side weapon;
+        const vr::Side preferred=hands.WeaponSide(weapon) ? vr::Other(weapon) :
+            vr::Other(vr::SideFromIndex(vr::DominantHand()));
+        vr::HandOccupancy::Placement place;
+        if (hands.PlaceDrawn(preferred,false,place))
+        {
+            VrHandsClearForDraw(actor,place);
+            if (hands.Claim(place.side,vr::Holding::Device,device->ID()))
+                Msg("* [VR hands] %s opened without a hand: in the %s hand",device->cNameSect().c_str(),SideName(place.side));
+        }
+    }
+    if ((!device || device->IsHidden()) && !pickup.device_gripped) hands.LetGoOf(vr::Holding::Device);
+    // A weapon drawn in a hand the owner has no holding for (VR resumed with
+    // it out, or a claim refused): held again where it is drawn, and logged,
+    // since its cause is a bookkeeping error to find.
+    if (CWeapon* weapon=VrHeldWeapon(actor); weapon && !VrActiveItemLeaving(actor) && weapon->VrInteraction() &&
+        weapon->VrInteraction()->InHand() && !weapon->VrInteraction()->IsSlotItem() && !hands.WeaponSide(side))
+    {
+        const int h=weapon->VrWeaponHand();
+        if (VrHandsClaim(actor,h,vr::Holding::Weapon,weapon->ID()))
+            Msg("* [VR hands] mismatch: %s was drawn in the %s hand without its holding; held again",
+                weapon->cNameSect().c_str(),h ? "right" : "left");
+    }
+}
+
+void VrHandsFinish(CActor& actor)
+{
+    if (!g_vr_owns_present) return;
+    // What left a hand during this update (a weapon let go at the holster)
+    // frees it now, not a frame later (spec decision 3).
+    LetGoOfGone(actor);
+}
+
+void VrHandsNoteSupport(CActor& actor)
+{
+    // Support work counts only while the weapon is in VR mode (spec decision 4).
+    CWeapon* weapon=VrHeldWeapon(actor);
+    VrHands(actor).SetSupportBusy(weapon && weapon->VrMode() && weapon->VrSupportBusy());
 }

@@ -6,7 +6,7 @@ namespace vr
 bool StereoActive();
 bool ShouldEnterVr();
 bool PrepareVr(unsigned long& low, long& high, unsigned& feature);
-bool StartVr(ID3D11Device*, unsigned, unsigned, int);
+bool StartVr(ID3D11Device*);
 void StopVr();
 void PollVrEvents();
 void PrepareStereoSimulation();

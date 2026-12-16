@@ -26,7 +26,11 @@ public:
 
 protected:
 	virtual void FireStart();
+	virtual void FireTrace(const Fvector& P, const Fvector& D);
 	virtual u8 AddCartridge(u8 cnt);
+private:
+	// Launches the next grenade; only from FireTrace, as its round is spent.
+	void LaunchLoadedRocket();
 
 DECLARE_SCRIPT_REGISTER_FUNCTION
 };

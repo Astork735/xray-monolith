@@ -297,9 +297,18 @@ void CRender::render_menu()
 
 extern u32 g_r;
 extern ENGINE_API int vr_legacy_water; // device.cpp
+// rendertarget_phase_nightvision.cpp: Beef's night-vision values for this
+// VR render (its tubes on the eye's axis), the console's back afterwards.
+void vr_night_vision_begin();
+void vr_night_vision_end();
 
 void CRender::Render()
 {
+    struct VrNightVision
+    {
+        VrNightVision() { vr_night_vision_begin(); }
+        ~VrNightVision() { vr_night_vision_end(); }
+    } vr_night_vision;
     struct PerfDrawCount
     {
         bool active = vr::PerfFrameActive();
@@ -503,10 +512,10 @@ void CRender::Render()
 		PIX_EVENT(DEFER_PART0_NO_SPLIT);
 		// level, DO NOT SPLIT
 		Target->phase_scene_begin();
-		r_dsgraph_render_hud();
-		r_dsgraph_render_graph(0);
-		r_dsgraph_render_lods(true, true);
-		if (Details) Details->Render();
+		{ vr::PerfScope part(vr::PerfStage::GeoHud, true); r_dsgraph_render_hud(); }
+		{ vr::PerfScope part(vr::PerfStage::GeoLevel, true); r_dsgraph_render_graph(0); }
+		{ vr::PerfScope part(vr::PerfStage::GeoLods, true); r_dsgraph_render_lods(true, true); }
+		if (Details) { vr::PerfScope part(vr::PerfStage::GeoGrass, true); Details->Render(); }
 		if (ps_r2_ls_flags.test(R2FLAG_TERRAIN_PREPASS)) r_dsgraph_render_landscape(1, true);
 		if (Blood) Blood->RenderParticles();
 		Target->phase_scene_end();
@@ -517,7 +526,7 @@ void CRender::Render()
 		PIX_EVENT(DEFER_PART0_SPLIT);
 		// level, SPLIT
 		Target->phase_scene_begin();
-		r_dsgraph_render_graph(0);
+		{ vr::PerfScope part(vr::PerfStage::GeoLevel, true); r_dsgraph_render_graph(0); }
 		Target->disable_aniso();
 	}
 
@@ -622,9 +631,9 @@ void CRender::Render()
 
 		// level
 		Target->phase_scene_begin();
-		r_dsgraph_render_hud();
-		r_dsgraph_render_lods(true, true);
-		if (Details) Details->Render();
+		{ vr::PerfScope part(vr::PerfStage::GeoHud, true); r_dsgraph_render_hud(); }
+		{ vr::PerfScope part(vr::PerfStage::GeoLods, true); r_dsgraph_render_lods(true, true); }
+		if (Details) { vr::PerfScope part(vr::PerfStage::GeoGrass, true); Details->Render(); }
 		if (ps_r2_ls_flags.test(R2FLAG_TERRAIN_PREPASS)) r_dsgraph_render_landscape(1, true);
 		if (Blood) Blood->RenderParticles();
 		Target->phase_scene_end();
@@ -633,6 +642,7 @@ void CRender::Render()
 	// Wall marks
 	if (Wallmarks)
 	{
+		vr::PerfScope timing(vr::PerfStage::Wallmarks, true);
 		PIX_EVENT(DEFER_WALLMARKS);
 		Target->phase_wallmarks();
 
@@ -657,6 +667,8 @@ void CRender::Render()
 			}
 		}
 		Lights_LastFrame.clear();
+		// And any query still out for a light no longer in that list.
+		smapvis::flush_outstanding();
 	}
 
 	// full screen pass to mark msaa-edge pixels in highest stencil bit
@@ -692,6 +704,7 @@ void CRender::Render()
 
 		if (RImplementation.o.ssfx_sss && !Device.m_SecondViewport.IsSVPFrame())
 		{
+			vr::PerfScope timing(vr::PerfStage::SsfxSss, true);
 			static bool sss_rendered, sss_extended_rendered;
 
 			// SSS Shadows
@@ -745,6 +758,8 @@ void CRender::Render()
 		Target->accum_direct_blend();
 	}
 
+	std::optional<vr::PerfScope> emissive_perf;
+	emissive_perf.emplace(vr::PerfStage::Emissive, true);
 	{
 		PIX_EVENT(DEFER_SELF_ILLUM);
 		Target->phase_accumulator();
@@ -772,6 +787,7 @@ void CRender::Render()
 		Target->u_setrt(Target->rt_ssfx_bloom_emissive, NULL, NULL, !RImplementation.o.dx10_msaa ? HW.pBaseZB : Target->rt_MSAADepth->pZRT);
 		RImplementation.r_dsgraph_render_emissive(true, true);
 	}
+	emissive_perf.reset();
 
 	// Lighting, non dependant on OCCQ
 	{

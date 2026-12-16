@@ -36,17 +36,25 @@ bool operator ==(const recvItem& i1, const recvItem& i2)
 }
 
 static xr_vector<const CDialogHolder*> g_live_dialog_holders;
+static u32 g_input_receivers_generation = 0;
+
+u32 CDialogHolder::InputReceiversGeneration()
+{
+	return g_input_receivers_generation;
+}
 
 CDialogHolder::CDialogHolder()
 {
 	m_b_in_update = false;
 	g_live_dialog_holders.push_back(this);
+	++g_input_receivers_generation;
 }
 
 CDialogHolder::~CDialogHolder()
 {
 	g_live_dialog_holders.erase(std::remove(g_live_dialog_holders.begin(), g_live_dialog_holders.end(), this),
 	                            g_live_dialog_holders.end());
+	++g_input_receivers_generation;
 }
 
 bool CDialogHolder::IsAlive(const CDialogHolder* holder)
@@ -57,6 +65,7 @@ bool CDialogHolder::IsAlive(const CDialogHolder* holder)
 
 void CDialogHolder::ForgetDialog(CUIDialogWnd* pDialog)
 {
+	++g_input_receivers_generation;
 	m_input_receivers.erase(std::remove_if(m_input_receivers.begin(), m_input_receivers.end(),
 	                                       [pDialog](const recvItem& item) { return item.m_item == pDialog; }),
 	                        m_input_receivers.end());
@@ -250,6 +259,7 @@ void CDialogHolder::SetMainInputReceiver(CUIDialogWnd* ir, bool _find_remove)
 	if (!ir || _find_remove)
 	{
 		if (m_input_receivers.empty()) return;
+		++g_input_receivers_generation;
 
 		if (!ir)
 			m_input_receivers.pop_back();
@@ -274,6 +284,7 @@ void CDialogHolder::SetMainInputReceiver(CUIDialogWnd* ir, bool _find_remove)
 	}
 	else
 	{
+		++g_input_receivers_generation;
 		m_input_receivers.push_back(recvItem(ir));
 	}
 };
@@ -322,6 +333,7 @@ void CDialogHolder::OnFrame()
 
 void CDialogHolder::CleanInternals()
 {
+	++g_input_receivers_generation;
 	while (!m_input_receivers.empty())
 		m_input_receivers.pop_back();
 
