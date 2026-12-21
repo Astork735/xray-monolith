@@ -29,7 +29,6 @@ public:
 	void Invalidate() { ClearState(); }
 
 	bool HasRecentState() const { return m_last_sync && GetTickCount64() - m_last_sync < 250; }
-	bool  IsReady() const { return m_ready; }
 
 	bool  HandActive(int hand) const { return hand >= 0 && hand < 2 && m_active[hand]; }
 	bool  GripPose(int hand, XrPosef& out) const;

@@ -754,8 +754,6 @@ void CVrWeaponInteraction::CacheReloadMagazines(IKinematics& model)
     if (candidates.empty()) return;
     // Where the weapon's idle shows each of them (ReloadOnlyMagazine): a
     // second magazine it shows on the gun is part of the model.
-    LPCSTR hud=m_weapon.HudSection().c_str();
-    (void)hud;
     std::unique_ptr<VrClipSampler> own_clips;
     VrClipSampler& clips=Clips(own_clips);
     const VrSampledClip* idle_clip=clips.Bones()==count && bind.size()>=count ? clips.Idle() : nullptr;
@@ -1065,6 +1063,30 @@ u16 CVrWeaponInteraction::DeriveReload(IKinematics& model, u16 trigger)
     const xr_vector<Fbox> sight_meshes=covers ? SightMeshBoxes(model) : xr_vector<Fbox>();
     Fbox magazine_box;
     const bool magazine_measured=covers && MeasureBone(model,magazine,magazine_box,true);
+    // How far the shot animation turns a part: a cover never moves when the
+    // gun fires, a bolt-action's handle lifts on every shot (GAMMA's
+    // Remington 700 and L96A1: as a cover over the magazine it refused the
+    // magazine and every rack until lifted, and lifted it could not be
+    // closed).
+    const VrSampledClip* shot=nullptr;
+    if (covers && clips.Bones()==count)
+        for (LPCSTR shot_key:{"anm_shots","anm_shot"})
+            if ((shot=clips.Clip(shot_key,240))!=nullptr) break;
+    const auto shot_turn=[&](u16 id)
+    {
+        float most=0.f;
+        const u16 parent=model.LL_GetData(id).GetParentID();
+        if (!shot || parent>=count) return most;
+        const Fmatrix& rest=rested ? m_profile.rest_local[id] : bind_local[id];
+        Fquaternion a; a.set(rest);
+        for (int step=0,steps=ClipSteps(shot->length,240);step<steps;++step)
+        {
+            Fmatrix now; now.mul_43(Fmatrix().invert(shot->At(step,parent)),shot->At(step,id));
+            Fquaternion b; b.set(now);
+            most=std::max(most,2.f*acosf(clampr(_abs(a.x*b.x+a.y*b.y+a.z*b.z+a.w*b.w),0.f,1.f)));
+        }
+        return most;
+    };
     for (u16 id=0;covers && id<count && m_profile.part_count<vr::max_parts;++id)
     {
         Fbox box;
@@ -1089,6 +1111,13 @@ u16 CVrWeaponInteraction::DeriveReload(IKinematics& model, u16 trigger)
             }
         }
         if (magazine!=BI_NONE && OnOneChain(model,id,magazine)) continue;
+        const float fired=shot_turn(id);
+        if (fired>=0.5f*turn[id])
+        {
+            Note("%s turns %.0f deg in %s and %.0f deg in the shots: the action, not a cover",
+                model.LL_BoneName_dbg(id),rad2deg(turn[id]),source,rad2deg(fired));
+            continue;
+        }
         // A child turning with its parent is part of the parent's part.
         const u16 parent=model.LL_GetData(id).GetParentID();
         bool inside=false;
@@ -2315,7 +2344,8 @@ CInifile* VrMechanicsOverrides()
             xr_string unused;
             unsigned count=0;
             for (const CInifile::Sect& section:overrides->sections())
-                if (xr_strcmp(section.Name.c_str(),"vr_derivation") && !used.count(section.Name))
+                if (xr_strcmp(section.Name.c_str(),"vr_derivation") && xr_strcmp(section.Name.c_str(),"vr_ballistics") &&
+                    !used.count(section.Name))
                 {
                     unused.append(count++ ? ", " : "").append(section.Name.c_str());
                 }
@@ -2845,6 +2875,29 @@ void CVrWeaponInteraction::DetectShells(IKinematics& model, u16 trigger)
     }
     if (m_profile.break_action)
     {
+        // Another round part in the same chamber (within 1 cm), which would
+        // stay drawn in an emptied barrel: GAMMA's TOZ-34 sawn-off has
+        // cartridgeup/dn and shellup/dn in the same places.
+        for (int c=0;c<2;++c)
+        {
+            m_profile.shell_twins[c]="";
+            if (!m_profile.shell_bones[c].size() || (c==1 && m_profile.shell_bones[1]==m_profile.shell_bones[0]))
+                continue;
+            float nearest=0.01f;
+            for (u16 id=0;id<count;++id)
+            {
+                LPCSTR name=model.LL_BoneName_dbg(id);
+                Fbox box; Fvector middle;
+                if (!name || !RoundName(name) || m_profile.shell_bones[0]==name || m_profile.shell_bones[1]==name ||
+                    (c==1 && m_profile.shell_twins[0]==name) || !MeasureBone(model,id,box,true)) continue;
+                box.getcenter(middle);
+                const float distance=middle.distance_to(m_profile.shell_center[c]);
+                if (distance<nearest) { nearest=distance; m_profile.shell_twins[c]=name; }
+            }
+            if (m_profile.shell_twins[c].size())
+                Note("chamber %d: %s drawn with %s",c,m_profile.shell_twins[c].c_str(),m_profile.shell_bones[c].c_str());
+        }
+        if (m_profile.shell_bones[1]==m_profile.shell_bones[0]) m_profile.shell_twins[1]=m_profile.shell_twins[0];
         // Parts bound elsewhere that the reload swings open with the barrels
         // (a sawn-off barrel drawn inside the long one): where the barrels
         // turn furthest, each keeps its rest place against them (within
@@ -2945,7 +2998,7 @@ void CVrWeaponInteraction::DetectShells(IKinematics& model, u16 trigger)
     // one or else a long part ahead of the trigger. Without animations only
     // a named one counts.
     const auto slides=[&](u16 id) { return sampled ? back[id]>=0.03f : true; };
-    u16 pump=BI_NONE;
+    u16 pump=BI_NONE, fore_end=BI_NONE;
     bool named_still=false;
     for (u16 id=0;id<count && pump==BI_NONE;++id)
     {
@@ -2968,16 +3021,28 @@ void CVrWeaponInteraction::DetectShells(IKinematics& model, u16 trigger)
         // Below the bore (round the magazine tube), not a bolt in the receiver.
         Fvector centre; box.getcenter(centre);
         const bool under=m_profile.muzzle.square_magnitude()<EPS_S || centre.y<m_profile.muzzle.y-0.015f;
-        if (box.min.z>trigger_z+0.04f && box.max.z-box.min.z>0.12f && box.max.z<muzzle_z && under && slides(id)) pump=id;
+        if (!(box.min.z>trigger_z+0.04f && box.max.z-box.min.z>0.12f && box.max.z<muzzle_z && under)) continue;
+        if (slides(id)) { pump=id; continue; }
+        // A fore-end hung from a part the strokes slide (GAMMA's Remington
+        // 870 and KS-23: bolt_foregrip under bolt): still against its
+        // parent, it was no pump, and the bolt it rides cycled itself on
+        // every shot. That part is the pump, held at this fore-end. Not the
+        // receiver chain carrying the trigger.
+        for (u16 a=model.LL_GetData(id).GetParentID(); a<count && model.LL_GetData(a).GetParentID()<count;
+            a=model.LL_GetData(a).GetParentID())
+        {
+            if (a==trigger || (trigger!=BI_NONE && Descends(model,trigger,a))) break;
+            if (back[a]>=0.03f) { pump=a; fore_end=id; break; }
+        }
     }
     Fbox box;
-    if (pump!=BI_NONE && MeasureBone(model,pump,box,false))
+    if (pump!=BI_NONE && MeasureBone(model,fore_end!=BI_NONE ? fore_end : pump,box,false))
     {
         m_profile.pump_bone=model.LL_BoneName_dbg(pump);
         box.getcenter(m_profile.pump_grab);
         xr_vector<Fvector> points;
         PointCollector collector(points);
-        model.EnumBoneVertices(collector,pump);
+        model.EnumBoneVertices(collector,fore_end!=BI_NONE ? fore_end : pump);
         Fvector sum; sum.set(0,0,0); unsigned used=0;
         const float bore=m_profile.muzzle.square_magnitude()>EPS_S ? m_profile.muzzle.y : box.max.y;
         for (const Fvector& p:points)
@@ -2985,8 +3050,9 @@ void CVrWeaponInteraction::DetectShells(IKinematics& model, u16 trigger)
         if (used>=10) m_profile.pump_grab=sum.div(float(used));
         m_profile.pump_travel=sampled && !named_still ? clampr(back[pump],0.04f,0.12f) : 0.08f;
         m_profile.pump_still=sampled && named_still;
-        Note("pump %s, %.0f mm stroke%s, held at (%.3f %.3f %.3f)",
-            m_profile.pump_bone.c_str(),m_profile.pump_travel*1000.f,
+        Note("pump %s%s%s, %.0f mm stroke%s, held at (%.3f %.3f %.3f)",
+            m_profile.pump_bone.c_str(),fore_end!=BI_NONE ? " carrying the fore-end " : "",
+            fore_end!=BI_NONE ? model.LL_BoneName_dbg(fore_end) : "",m_profile.pump_travel*1000.f,
             m_profile.pump_still ? " (no animation slides it: its bolt is measured too)" : "",
             m_profile.pump_grab.x,m_profile.pump_grab.y,m_profile.pump_grab.z);
     }
@@ -3028,7 +3094,6 @@ bool CVrWeaponInteraction::SampleInsertPath(IKinematics& model, u16 magazine, vr
     // transform of the seated magazine (identity when seated). Its last
     // approach to the seat is the way in: straight for a box magazine,
     // rocked in for an AK's, slid up a rail for a drum.
-    LPCSTR hud=m_weapon.HudSection().c_str();
     const u16 count=model.LL_BoneCount();
     xr_vector<Fmatrix> bind;
     model.LL_GetBindTransform(bind);
@@ -3036,7 +3101,6 @@ bool CVrWeaponInteraction::SampleInsertPath(IKinematics& model, u16 magazine, vr
     const u16 parent=model.LL_GetData(magazine).GetParentID();
     if (parent>=count) return false;
     xr_vector<Fmatrix> track;
-    (void)hud;
     std::unique_ptr<VrClipSampler> own_clips;
     VrClipSampler& clips=Clips(own_clips);
     LPCSTR key=nullptr;
@@ -3136,19 +3200,13 @@ void CVrWeaponInteraction::BuildContact(IKinematics& model)
     const bool pump=PumpGun();
     const shared_str& moving_name=pump ? m_profile.pump_bone : m_profile.cycle_bone;
     const u16 moving=moving_name.size() ? model.LL_BoneID(moving_name.c_str()) : u16(BI_NONE);
-    // A charging handle that moves on its own (an HK's, not hung from the
-    // bolt): its own surface, which follows its drawn pose. Left in the
-    // receiver's, fingers closed on where it rests while it was pulled.
+    // The cycling part and a charging handle that moves on its own (an HK's,
+    // not hung from the bolt) are left out of the receiver's surface: drawn
+    // where they rest, the way in would be found against a pulled handle.
     const u16 handle=!pump && m_profile.handle_bone.size() ? model.LL_BoneID(m_profile.handle_bone.c_str()) : u16(BI_NONE);
     const bool separate_handle=handle!=BI_NONE && handle!=moving && !(moving!=BI_NONE && Descends(model,handle,moving));
-    std::vector<vr::Tri> receiver, cycle, held, handle_tris;
-    TriangleCollector to_receiver(receiver), to_cycle(cycle), to_magazine(held), to_handle(handle_tris);
-    {
-        xr_vector<Fmatrix> binds;
-        model.LL_GetBindTransform(binds);
-        if (moving!=BI_NONE && moving<binds.size()) { contact->cycle_bone=moving; contact->cycle_bind=binds[moving]; }
-        if (separate_handle && handle<binds.size()) { contact->handle_bone=handle; contact->handle_bind=binds[handle]; }
-    }
+    std::vector<vr::Tri> receiver, held;
+    TriangleCollector to_receiver(receiver), to_magazine(held);
     // The magazine as VR draws it: its contents at rest (belt links).
     const xr_vector<Fmatrix>* rest=m_profile.MagazineRest();
     xr_vector<Fmatrix> bind;
@@ -3172,8 +3230,8 @@ void CVrWeaponInteraction::BuildContact(IKinematics& model)
         if (magazine!=BI_NONE && InMagazine(model,id,magazine,magazine_height))
             EnumRestVertices(model,to_magazine,id,magazine,rest,bind);
         else if (magazine!=BI_NONE && Descends(model,id,magazine)) continue;  // a spare
-        else if (moving!=BI_NONE && Descends(model,id,moving)) model.EnumBoneVertices(to_cycle,id);
-        else if (separate_handle && Descends(model,id,handle)) model.EnumBoneVertices(to_handle,id);
+        else if (moving!=BI_NONE && Descends(model,id,moving)) continue;
+        else if (separate_handle && Descends(model,id,handle)) continue;
         else model.EnumBoneVertices(to_receiver,id);
     }
     bool path_animated=false;
@@ -3228,7 +3286,7 @@ void CVrWeaponInteraction::BuildContact(IKinematics& model)
     // way in); the fields are built on the worker.
     VrNoteWork("contact geometry (game thread part)",m_weapon.cNameSect().c_str(),timer.GetElapsed_sec()*1000.f);
     vrwi::ContactJobs().Start([job,contact,timer,axis,way_in,choose_way,section=std::string(m_profile.section.c_str()),
-        receiver=std::move(receiver),cycle=std::move(cycle),held=std::move(held)]() mutable
+        receiver=std::move(receiver),held=std::move(held)]() mutable
     {
     // The receiver's distance field is needed only here, to find the
     // magazine's way in and where it enters the well: built, used and
@@ -3277,8 +3335,8 @@ void CVrWeaponInteraction::BuildContact(IKinematics& model)
     // body needs no hand surface.
     contact->magazine_mesh.Build(held);
     contact->build_ms=timer.GetElapsed_sec()*1000.f;
-    Msg("* [VR weapon] %s: contact geometry: %u receiver and %u moving triangles, way-in field %u KB (freed), "
-        "magazine %u samples, hand mesh %u KB; %.0f ms",section.c_str(),unsigned(receiver.size()),unsigned(cycle.size()),
+    Msg("* [VR weapon] %s: contact geometry: %u receiver triangles, way-in field %u KB (freed), "
+        "magazine %u samples, hand mesh %u KB; %.0f ms",section.c_str(),unsigned(receiver.size()),
         unsigned(receiver_field.Bytes()/1024),unsigned(contact->magazine.samples.size()),
         unsigned(contact->magazine_mesh.Bytes()/1024),contact->build_ms);
     job->result=contact;
@@ -3370,7 +3428,9 @@ void CVrWeaponInteraction::MeasureGeometry(IKinematics& model)
             m_profile.grip_from_mesh=true;
             m_profile.hand_grip_angle=rake;
             m_profile.hand_grip_radius=clampr(spread[size_t(0.9f*float(spread.size()-1))],0.008f,0.03f);
-            if (m_profile.automatic || !m_profile.grip_offset.square_magnitude())
+            // Only where no grip was placed (AutoProfile places it, and
+            // clears `automatic` first).
+            if (!m_profile.grip_offset.square_magnitude())
                 m_profile.grip_offset=centre;
         }
     }
@@ -3379,9 +3439,10 @@ void CVrWeaponInteraction::MeasureGeometry(IKinematics& model)
     // the grip to the muzzle, at the middle of the mesh's height there (the
     // fist closes round it). The grip's height plus 2 cm sat 5-10 cm under
     // the fore-end of guns held by a stock's wrist (BM-16, Remington 700),
-    // whose grip is far below the bore.
+    // whose grip is far below the bore. `derived`, not `automatic`:
+    // AutoProfile clears that before this runs, which left it never measured.
     m_profile.forend_point.reset();
-    if (m_profile.automatic && m_profile.two_handed && !Handgun() && !m_model_data.cloud.empty() &&
+    if (m_profile.derived && m_profile.two_handed && !Handgun() && !m_model_data.cloud.empty() &&
         m_profile.muzzle.square_magnitude()>EPS_S)
     {
         const Fvector grip=m_profile.hand_grip_center.value_or(m_profile.grip_offset);

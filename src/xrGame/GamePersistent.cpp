@@ -33,6 +33,7 @@
 #include "UI/UIGameTutorial.h"
 
 #include "../xrEngine/xr_input.h"
+#include "../xrEngine/shader_bus.h"
 
 #ifndef MASTER_GOLD
 #	include "custommonster.h"
@@ -595,6 +596,33 @@ static constexpr u32 vr_loading_prompt_min_ms=500;
 
 void CGamePersistent::game_loaded()
 {
+	// The prompt callbacks run scripts that use db.actor (GAMMA's ledge
+	// grabbing indexes it in on_loading_screen_key_prompt). A save loaded
+	// from inside the game was ready a few frames before its actor spawned:
+	// the loading screen waits for it (armed again each frame), at most 30 s.
+	// VR only, as the rest of this fork's changes.
+	static u32 waiting_for_actor = 0, waited_frame = 0;
+	// A wait cut short (the level left during it) leaves no stale start for
+	// the next load: this runs every frame while it waits.
+	if (waiting_for_actor && Device.dwFrame - waited_frame > 10)
+		waiting_for_actor = 0;
+	waited_frame = Device.dwFrame;
+	if (g_vr_owns_present && Device.dwPrecacheFrame <= 2 && g_pGameLevel && g_pGameLevel->bReady &&
+		m_game_params.m_e_game_type == eGameIDSingle && !g_actor)
+	{
+		if (!waiting_for_actor)
+		{
+			waiting_for_actor = Device.dwTimeContinual | 1;
+			Msg("* game loaded before its actor spawned: the loading screen waits for it");
+		}
+		if (Device.dwTimeContinual - waiting_for_actor < 30000)
+			return;
+		Msg("! game loaded: no actor after 30 s, continuing without it");
+	}
+	else if (waiting_for_actor && g_actor)
+		Msg("* game loaded: actor spawned after %u ms", Device.dwTimeContinual - waiting_for_actor);
+	waiting_for_actor = 0;
+
 	if (Device.dwPrecacheFrame <= 2)
 	{
 		if (g_pGameLevel &&
@@ -942,6 +970,7 @@ void CGamePersistent::OnEvent(EVENT E, u64 P1, u64 P2)
 		game_sv_Single* game = smart_cast<game_sv_Single*>(Level().Server->game);
 		R_ASSERT(game);
 		game->restart_simulator(saved_name);
+		ShaderBus::level_loaded();
 		xr_free(saved_name);
 		return;
 	}

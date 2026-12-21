@@ -421,7 +421,10 @@ void UpdateVrWeapons(CActor& actor)
         pickup.native_reload_armed=false;
         pickup.pick_id=u16(-1);
         actor.m_vr_climb_delta=0.f;
-        // Off the headset a carried floor magazine falls; the rest still expire.
+        // Off the headset a carried floor magazine falls (the hands' owner is
+        // cleared above, so it must not stay held); the rest still expire.
+        for (int h=0;h<2;++h)
+            if (VrFloorMagazineHand(h)) VrDropFloorMagazine(actor,h);
         const bool none[2]{};
         const Fmatrix idle[2]{Fidentity,Fidentity};
         UpdateVrFloorMagazines(actor,false,none,idle,none,none,nullptr);

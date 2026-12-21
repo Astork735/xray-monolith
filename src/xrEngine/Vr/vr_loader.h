@@ -72,9 +72,6 @@
 // (XR_META_body_tracking_fidelity) still starts VR.
 #define VR_XR_BODY_FUNCTIONS(X) 	X(xrGetSystemProperties) 	X(xrCreateBodyTrackerFB) 	X(xrDestroyBodyTrackerFB) 	X(xrLocateBodyJointsFB)
 #define VR_XR_FIDELITY_FUNCTIONS(X) 	X(xrRequestBodyTrackingFidelityMETA)
-// Optional (vr::LoadOpenXRVisibilityMask): the area of each eye the lenses
-// never show (XR_KHR_visibility_mask).
-#define VR_XR_VISIBILITY_MASK_FUNCTIONS(X) 	X(xrGetVisibilityMaskKHR)
 
 #define VR_XR_DECLARE(NAME) extern PFN_##NAME NAME##_p;
 extern PFN_xrGetInstanceProcAddr xrGetInstanceProcAddr_p;
@@ -82,7 +79,6 @@ VR_XR_GLOBAL_FUNCTIONS(VR_XR_DECLARE)
 VR_XR_INSTANCE_FUNCTIONS(VR_XR_DECLARE)
 VR_XR_BODY_FUNCTIONS(VR_XR_DECLARE)
 VR_XR_FIDELITY_FUNCTIONS(VR_XR_DECLARE)
-VR_XR_VISIBILITY_MASK_FUNCTIONS(VR_XR_DECLARE)
 #undef VR_XR_DECLARE
 
 // Map the API names onto the resolved pointers.
@@ -131,7 +127,6 @@ VR_XR_VISIBILITY_MASK_FUNCTIONS(VR_XR_DECLARE)
 #define xrDestroyBodyTrackerFB                 xrDestroyBodyTrackerFB_p
 #define xrLocateBodyJointsFB                   xrLocateBodyJointsFB_p
 #define xrRequestBodyTrackingFidelityMETA      xrRequestBodyTrackingFidelityMETA_p
-#define xrGetVisibilityMaskKHR                 xrGetVisibilityMaskKHR_p
 
 namespace vr
 {
@@ -147,10 +142,6 @@ namespace vr
 	// off. The fidelity request is resolved only when `fidelity` is set and
 	// may stay null.
 	bool LoadOpenXRBodyTracking(XrInstance instance, bool fidelity);
-
-	// Resolves xrGetVisibilityMaskKHR (only once XR_KHR_visibility_mask was
-	// enabled). Never fails VR: false leaves the mask unknown.
-	bool LoadOpenXRVisibilityMask(XrInstance instance);
 
 	// Releases the loader DLL and clears all pointers.
 	void UnloadOpenXR();

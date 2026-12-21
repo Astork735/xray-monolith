@@ -140,6 +140,38 @@ public:
 	}
 };
 
+#if XRCORE_PROFILER == PROFILER_OPTICK
+// Records the given number of frames in the profiler and saves them to logs\optick.opt
+extern ENGINE_API int g_prof_capture_frames;
+class CCC_ProfCapture : public IConsole_Command
+{
+public:
+	CCC_ProfCapture(LPCSTR N) : IConsole_Command(N) {}
+
+	virtual void Execute(LPCSTR args)
+	{
+		int frames = atoi(args);
+		if (frames <= 0)
+		{
+			InvalidSyntax();
+			return;
+		}
+		if (g_prof_capture_frames > 0)
+		{
+			Msg("! profiler capture already running, %d frames left", g_prof_capture_frames);
+			return;
+		}
+		PROF_START_CAPTURE();
+		g_prof_capture_frames = frames;
+	}
+
+	virtual void Info(TInfo& I)
+	{
+		xr_strcpy(I, sizeof(I), "frame count, records that many frames to logs\\optick.opt");
+	}
+};
+#endif
+
 //-----------------------------------------------------------------------
 #ifdef DEBUG_MEMORY_MANAGER
 class CCC_MemStat : public IConsole_Command
@@ -626,6 +658,17 @@ public:
 
 		if (!Device.b_is_Ready)
 			return;
+
+		// VR: the headset is the display, the desktop window only mirrors it.
+		// Resetting the device (and switching exclusive fullscreen) under a
+		// running OpenXR session crashed the game: the mode is saved and
+		// applies at the next start.
+		if (g_vr_owns_present)
+		{
+			if (prev_mode != g_screenmode)
+				Msg("* rs_screenmode %s: saved, it applies at the next start (VR owns the display)", args);
+			return;
+		}
 
 		if ((prev_mode != g_screenmode))
 		{
@@ -1118,6 +1161,9 @@ void CCC_Register()
 	// General
 	CMD1(CCC_Help, "help");
 	CMD1(CCC_Quit, "quit");
+#if XRCORE_PROFILER == PROFILER_OPTICK
+	CMD1(CCC_ProfCapture, "prof_capture");
+#endif
 	CMD1(CCC_Start, "start");
 	CMD1(CCC_Disconnect, "disconnect");
 	CMD1(CCC_SaveCFG, "cfg_save");

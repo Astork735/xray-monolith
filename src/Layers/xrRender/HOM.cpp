@@ -271,6 +271,7 @@ void CHOM::Render(CFrustum& base)
 		return;
 	}
 	if (!bEnabled) return;
+	PROF_EVENT("CHOM::Render", PROF_CAT(Visibility));
 
 	Device.Statistic->RenderCALC_HOM.Begin();
 	Raster.clear();

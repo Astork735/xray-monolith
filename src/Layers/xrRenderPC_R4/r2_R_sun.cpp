@@ -1132,10 +1132,14 @@ void CRender::render_sun_cascade(u32 cascade_ind)
 	// VR (vr_shared_shadows): the first eye fits the cascade to one camera
 	// taking in both eyes and keeps its shadow map; the second eye puts that
 	// map in and only accumulates. Anything not kept this frame (the first
-	// eye skipped, translucent shadows) is rendered as usual.
+	// eye skipped, translucent shadows) is rendered as usual. The SSFX core
+	// path keeps a map per cascade, so there the second eye simply reuses the
+	// first eye's map and matrix (its cascade delay below) and nothing is
+	// exchanged.
 	const bool vr_shared = g_vr_rendering_eye && !o.Tshadows && cascade_ind < 3;
 	const bool vr_record = vr_shared && g_vr_shadow_share == 1;
-	if (vr_shared && g_vr_shadow_share == 2 && Target->vr_sun_frame[cascade_ind] == Device.dwFrame &&
+	const bool vr_own_map = g_vr_rendering_eye && !(vr_shared && g_vr_shadow_share);
+	if (!o.ssfx_core && vr_shared && g_vr_shadow_share == 2 && Target->vr_sun_frame[cascade_ind] == Device.dwFrame &&
 		Target->vr_sun_put(cascade_ind, true))
 	{
 		fuckingsun->X.D.combine = Target->vr_sun_combine[cascade_ind];
@@ -1155,6 +1159,10 @@ void CRender::render_sun_cascade(u32 cascade_ind)
 	Fmatrix cam_world; cam_world.invert(cam_view);
 	const Fvector cam_position = vr_record ? cam_world.c : Device.vCameraPosition;
 	const Fvector cam_direction = vr_record ? cam_world.k : Device.vCameraDirection;
+    float smapsize = float(RImplementation.o.smapsize);
+
+    if (RImplementation.o.ssfx_core)
+        smapsize = Target->rt_sun_smap_depth[cascade_ind]->dwWidth;
 
 	// calculate view-frustum bounds in world space
 	Fmatrix ex_project, ex_full, ex_full_inverse;
@@ -1267,7 +1275,7 @@ void CRender::render_sun_cascade(u32 cascade_ind)
 		/**/
 
 		// build viewport xform
-		float view_dim = float(RImplementation.o.smapsize);
+        float view_dim = smapsize;
 		Fmatrix m_viewport = {
 			view_dim / 2.f, 0.0f, 0.0f, 0.0f,
 			0.0f, -view_dim / 2.f, 0.0f, 0.0f,
@@ -1373,7 +1381,7 @@ void CRender::render_sun_cascade(u32 cascade_ind)
 
 		m_sun_cascades[cascade_ind].xform = cull_xform;
 
-		s32 limit = RImplementation.o.smapsize - 1;
+		s32 limit = smapsize - 1;
 		fuckingsun->X.D.minX = 0;
 		fuckingsun->X.D.maxX = limit;
 		fuckingsun->X.D.minY = 0;
@@ -1394,44 +1402,68 @@ void CRender::render_sun_cascade(u32 cascade_ind)
 		//		fuckingsun->svis.begin					();
 	}
 
-	// Fill the database
-	{
-		vr::PerfScope timing(vr::PerfStage::SunCull);
-		r_dsgraph_render_subspace(cull_sector, &cull_frustum, cull_xform, cull_COP, TRUE);
-	}
+    bool RenderSMAP = true;
 
-	// Finalize & Cleanup
-	fuckingsun->X.D.combine = cull_xform; //*((Fmatrix*)&m_LightViewProj);
+    if (RImplementation.o.ssfx_core)
+    {
+        // A VR eye not sharing the first eye's cascade renders its own.
+        if (Device.dwFrame <= m_sun_frame[cascade_ind] && !vr_own_map)
+            RenderSMAP = false;
+        else
+        {
+            m_sun_frame[cascade_ind] = Device.dwFrame + ps_ssfx_sun_delay[cascade_ind];
+            m_sun_savematrix[cascade_ind] = cull_xform;
+        }
+        fuckingsun->X.D.combine = m_sun_savematrix[cascade_ind];
+    }
 
-	// Render shadow-map
-	//. !!! We should clip based on shrinked frustum (again)
-	{
-		bool bNormal = mapNormalPasses[0][0].size() || mapMatrixPasses[0][0].size();
-		bool bSpecial = mapNormalPasses[1][0].size() || mapMatrixPasses[1][0].size() || mapSorted.size();
-		if (bNormal || bSpecial)
-		{
-			vr::PerfScope timing(vr::PerfStage::SunShadow, true);
-			Target->phase_smap_direct(fuckingsun, SE_SUN_FAR);
-			RCache.set_xform_world(Fidentity);
-			RCache.set_xform_view(Fidentity);
-			RCache.set_xform_project(fuckingsun->X.D.combine);
-			r_dsgraph_render_graph(0);
-			if (psDeviceFlags2.test(rsGrassShadow) && cascade_ind <= ps_ssfx_grass_shadows.x)
-			{
-				vr::PerfScope grass(vr::PerfStage::SunGrass, true);
-				Details->fade_distance = dm_fade * dm_fade * ps_ssfx_grass_shadows.y;
-				Details->Render();
-			}
-			fuckingsun->X.D.transluent = FALSE;
-			if (bSpecial)
-			{
-				fuckingsun->X.D.transluent = TRUE;
-				Target->phase_smap_direct_tsh(fuckingsun, SE_SUN_FAR);
-				r_dsgraph_render_graph(1); // normal level, secondary priority
-				r_dsgraph_render_sorted(); // strict-sorted geoms
-			}
-		}
-	}
+    if (RenderSMAP)
+    {
+        // Fill the database
+        {
+            vr::PerfScope timing(vr::PerfStage::SunCull);
+            r_dsgraph_render_subspace(cull_sector, &cull_frustum, cull_xform, cull_COP, TRUE);
+        }
+
+        // Finalize & Cleanup
+        fuckingsun->X.D.combine = cull_xform; //*((Fmatrix*)&m_LightViewProj);
+
+        // Render shadow-map
+        //. !!! We should clip based on shrinked frustum (again)
+        {
+            bool bNormal = mapNormalPasses[0][0].size() || mapMatrixPasses[0][0].size();
+            bool bSpecial = mapNormalPasses[1][0].size() || mapMatrixPasses[1][0].size() || mapSorted.size();
+            if (bNormal || bSpecial)
+            {
+                PIX_EVENT(SE_SUN_SMAP);
+                vr::PerfScope timing(vr::PerfStage::SunShadow, true);
+#if defined(USE_DX11)
+                Target->phase_smap_direct(fuckingsun, RImplementation.o.ssfx_core ? cascade_ind : SE_SUN_FAR);
+#else
+                Target->phase_smap_direct(fuckingsun, SE_SUN_FAR);
+#endif
+                RCache.set_xform_world(Fidentity);
+                RCache.set_xform_view(Fidentity);
+                RCache.set_xform_project(fuckingsun->X.D.combine);
+                r_dsgraph_render_graph(0);
+                if (psDeviceFlags2.test(rsGrassShadow) && cascade_ind <= ps_ssfx_grass_shadows.x)
+                {
+                    PIX_EVENT(SE_SUN_SMAP_GRASS);
+                    vr::PerfScope grass(vr::PerfStage::SunGrass, true);
+                    Details->fade_distance = dm_fade * dm_fade * ps_ssfx_grass_shadows.y;
+                    Details->Render();
+                }
+                fuckingsun->X.D.transluent = FALSE;
+                if (bSpecial)
+                {
+                    fuckingsun->X.D.transluent = TRUE;
+                    Target->phase_smap_direct_tsh(fuckingsun, SE_SUN_FAR);
+                    r_dsgraph_render_graph(1); // normal level, secondary priority
+                    r_dsgraph_render_sorted(); // strict-sorted geoms
+                }
+            }
+        }
+    }
 
 	// End SMAP-render
 	{
@@ -1443,7 +1475,7 @@ void CRender::render_sun_cascade(u32 cascade_ind)
 
 	// VR: keep this cascade's map for the second eye (after accumulating:
 	// keeping takes it out of rt_smap_depth).
-	if (vr_record && Target->vr_sun_keep(cascade_ind))
+	if (!o.ssfx_core && vr_record && Target->vr_sun_keep(cascade_ind))
 	{
 		Target->vr_sun_combine[cascade_ind] = fuckingsun->X.D.combine;
 		Target->vr_sun_frame[cascade_ind] = Device.dwFrame;

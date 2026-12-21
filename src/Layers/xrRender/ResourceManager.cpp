@@ -626,6 +626,7 @@ void CResourceManager::BackgroundShutdown()
 
 void CResourceManager::DeferredUpload()
 {
+	PROF_EVENT("CResourceManager::DeferredUpload", PROF_CAT(Streaming));
 	if (!RDEVICE.b_is_Ready) return;
 	BackgroundWaitAll();
 

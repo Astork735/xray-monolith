@@ -173,10 +173,6 @@ float VrHolsterDistance(CActor& actor, const Fvector& holster, const Fvector& ha
     if (ahead>0.f) to.mad(forward,ahead);
     return to.magnitude();
 }
-bool VrAtBackpack(CActor& actor, const Fvector& point)
-{
-    return VrStoreTarget(actor,point,false)==VrStoreBackpack;
-}
 VrStore VrStoreTarget(CActor& actor, const Fvector& hand, bool ammunition, Fvector* centre)
 {
     // The pouch first: it is the nearer, more particular place.
@@ -204,8 +200,9 @@ VrStore VrStoreTarget(CActor& actor, const Fvector& hand, bool ammunition, Fvect
 Fvector VrPouchPoint(CActor& actor)
 {
     // Above the support hand's thigh, beside the central PDA: the left for
-    // a right weapon hand, the right for a left one.
-    auto* weapon=smart_cast<CWeapon*>(actor.inventory().ActiveItem());
+    // a right weapon hand, the right for a left one. A knife or binoculars
+    // held as animated (no VR weapon) count as no weapon, as everywhere.
+    CWeapon* weapon=VrHeldWeapon(actor);
     const int support=weapon ? 1-weapon->VrWeaponHand() : 1-vr::DominantHand();
     return VrHipPoint(actor,support==1,true);
 }

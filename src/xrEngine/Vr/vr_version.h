@@ -17,8 +17,8 @@
 // never edited: it is the executable's link time (UTC), so every build
 // differs and a log names the build it came from.
 #define VR_VERSION_MAJOR 0
-#define VR_VERSION_MINOR 32
-#define VR_VERSION_PATCH 1
+#define VR_VERSION_MINOR 33
+#define VR_VERSION_PATCH 11
 #define VR_VERSION_PRERELEASE "alpha"
 #define VR_PRODUCT_NAME "Anomaly XR"
 

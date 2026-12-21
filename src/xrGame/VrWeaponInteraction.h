@@ -66,11 +66,6 @@ struct VrWeaponContact
     vr::TriMesh magazine_mesh;
     // Told apart from an earlier build at the same address.
     unsigned version=0;
-    // A charging handle that moves apart from the cycling part (its own
-    // surface, not part of the receiver's). Both are placed where they are
-    // drawn: their bones' poses against these bind poses (MagazineScene users).
-    u16 cycle_bone=u16(-1), handle_bone=u16(-1);
-    Fmatrix cycle_bind=Fidentity, handle_bind=Fidentity;
     vr::MagazineBody magazine;
     // The seated magazine's exposed surface (below where it enters the
     // receiver), in model space: what a hand takes it out by.
@@ -491,9 +486,6 @@ private:
         // bone, shown only while it is loaded.
         std::optional<Fvector> launcher_fire_grip;
         shared_str launcher_round_bone;
-        // The launcher's body (its launcher-named parts and its trigger, not
-        // its round), at rest; min above max when none was found.
-        Fvector launcher_box_min{1.f,1.f,1.f}, launcher_box_max{-1.f,-1.f,-1.f};
         // A revolver's cylinder worked by hand (MeasureRevolver): each
         // chamber's round (its case, and its bullet when that is a part of its
         // own), shown live, fired or empty; where each round sits and the
@@ -531,6 +523,9 @@ private:
         // Break-action (hinged barrels) loaded one shell at a time.
         bool break_action=false;
         shared_str hinge_bone, shell_bones[2];
+        // A second round part in the same chamber (GAMMA's TOZ-34 draws a
+        // live cartridge and a spent hull there): shown and hidden with it.
+        shared_str shell_twins[2];
         // Parts bound elsewhere that the reload swings open rigidly with the
         // barrels (a Gunslinger TOZ-34's sawn-off barrel inside the long one).
         shared_str hinge_parts[2];
@@ -637,6 +632,11 @@ private:
     mutable u32 m_recoil_time=0;
     // How fast it springs back (per second): slower held in one hand.
     float m_recoil_settle=14.f;
+    // The bore's height above the butt (vr::RiseFactor), measured once on
+    // the mesh cloud it was measured on (null until measured).
+    const Fvector* m_rise_cloud=nullptr;
+    float m_bore_height=0.f;
+    float BoreHeight();
     void DecayRecoil() const;
     bool m_reported_generic=false;
     bool m_basic_magazine=false;
@@ -1311,7 +1311,7 @@ private:
     void ReleaseTransientModels();
     void ReleaseProps();
     void RetireProp(DropProp& prop);
-    // Adds a loose prop for 20 s, retiring the oldest beyond 8.
+    // Adds a loose prop for 20 s, retiring the oldest beyond 16.
     void PushProp(DropProp prop);
     void ReturnCartridges(const xr_vector<CCartridge>& rounds);
     void MeasureLauncher(IKinematics& model);
@@ -1601,8 +1601,6 @@ constexpr float vr_pouch_reach=0.11f;
 Fvector VrPouchPoint(CActor& actor);
 // Left/right shoulder: long guns are stowed and picked-up items stored there.
 Fvector VrShoulderPoint(CActor& actor, bool right);
-// Over either shoulder: what a hand brings there goes into the backpack.
-bool VrAtBackpack(CActor& actor, const Fvector& point);
 // Where letting go of what a hand carries puts it away. The pouch takes
 // ammunition (boxes, a magazine's rounds) and is there with or without a
 // weapon in the hand or ammunition left in it; the backpack, over either

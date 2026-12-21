@@ -2,7 +2,6 @@
 #include "vr_common.h"
 #include "vr_graphics_d3d11.h"
 #include "vr_body_tracking.h"
-#include "vr_visibility_mask.h"
 #include "vr_pacing.h"
 #include <vector>
 #ifdef VR_ENABLED
@@ -67,7 +66,6 @@ public:
     // has finished the previous frame, so the simulation overlaps it.
     bool AcquireUi();
     ID3D11RenderTargetView* UiTarget() const;
-    ID3D11Texture2D* MirrorTexture() const;
     ID3D11Device* D3DDevice() const { return m_device; }
     XrInstance Instance() const { return m_instance; }
     XrSession Session() const { return m_session; }
@@ -112,10 +110,6 @@ public:
     // relative to the calibrated eye, in engine units. False without STAGE.
     bool RealFloorInBody(float& y) const;
     const char* StateName() const;
-    // XR_KHR_visibility_mask: the share (0..1) of the eye's image the lenses
-    // hide, once its mask and field of view are known; -1 before (or when the
-    // runtime does not offer the mask).
-    float VisibilityMaskShare(int eye) const { return eye >= 0 && eye < 2 ? m_mask_share[eye] : -1.f; }
 private:
 #ifdef XR_VR_TEST
     friend struct VrTestAccess;
@@ -163,17 +157,6 @@ private:
     // made while vr_body_tracking is on.
     bool m_body_extension = false, m_fidelity_extension = false;
     CVrBodyTracker m_body;
-    // XR_KHR_visibility_mask: each eye's hidden triangles (view-space
-    // tangents), fetched at start and again when the runtime says they
-    // changed. The share is measured (and logged) once the eye's field of
-    // view is known.
-    bool m_visibility_mask_extension = false;
-    std::vector<vr::MaskPoint> m_mask_vertices[2];
-    std::vector<uint32_t> m_mask_indices[2];
-    bool m_mask_report[2]{};
-    float m_mask_share[2]{-1.f, -1.f};
-    void QueryVisibilityMask(int eye);
-    void ReportVisibilityMask();
     void UpdateBodyTracking(XrTime time);
     // The STAGE space's origin (the real floor) in the tracking space.
     XrPosef m_floor_pose{{0,0,0,1},{0,0,0}};

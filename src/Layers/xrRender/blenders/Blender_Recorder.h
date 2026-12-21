@@ -35,9 +35,12 @@ public:
 	// the scope's lens itself, and an opaque lens texture covered a sight
 	// seen through it (GAMMA's SCAR with its G33 magnifier's pso_1m2 lens
 	// in front of the holographic sight).
+	// 3DSS reflex reticles (models\reflex_reticle*) too: SSS 24 draws them
+	// after upscaling, where the flat-screen reticle came out huge and
+	// bloomed in the headset over VR's own dot.
 	static bool IsVrSight(LPCSTR shader, LPCSTR textures)
 	{
-		return (shader && strstr(shader, "lfo_")) ||
+		return (shader && (strstr(shader, "lfo_") || strstr(shader, "reflex_reticle"))) ||
 			(textures && (strstr(textures, "crosshair") || strstr(textures, "_lense") ||
 				(strstr(textures, "wpn\\") && strstr(textures, "lens") && !strstr(textures, "cap"))));
 	}
@@ -187,6 +190,8 @@ public:
 		return r_dx10Texture(ResourceName, texture.c_str());
 	};
 	u32 r_dx10Sampler(LPCSTR ResourceName);
+	// the pass constant of that name, null when no stage declares it
+	R_constant* r_Constant(LPCSTR name) { return ctable.get(name); }
 #else	//	USE_DX10
 	u32 r_Sampler(LPCSTR name, LPCSTR texture, bool b_ps1x_ProjectiveDivide = false, u32 address = D3DTADDRESS_WRAP,
 	              u32 fmin = D3DTEXF_LINEAR, u32 fmip = D3DTEXF_LINEAR, u32 fmag = D3DTEXF_LINEAR);

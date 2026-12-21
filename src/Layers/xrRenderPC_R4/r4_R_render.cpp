@@ -7,6 +7,7 @@
 
 #include "../xrRender/QueryHelper.h"
 #include "r4_blood.h"
+#include "../xrRenderDX10/dx10GpuTimeline.h"
 
 namespace
 {
@@ -14,6 +15,10 @@ bool ui_3d_icon_atlas_active = false;
 Fmatrix ui_3d_icon_project_saved;
 Fmatrix ui_3d_icon_full_transform_saved;
 }
+
+#if XRCORE_PROFILER == PROFILER_OPTICK
+extern CRender::_stats g_prof_stats_tagged;
+#endif
 
 IC bool pred_sp_sort(ISpatial* _1, ISpatial* _2)
 {
@@ -147,7 +152,9 @@ void CRender::render_main(Fmatrix& m_ViewProjection, bool _fportals)
 					v_orig.accept_frame = v_copy.accept_frame;
 					v_orig.hom_frame = v_copy.hom_frame;
 					v_orig.hom_tested = v_copy.hom_tested;
-					if (!bVisible) break; // exit loop on frustums
+					// an object holding a layer bit or an item with one stays in the frame when occlusion hides it, particles draw no layer
+					if (!bVisible && !(bus_layer_bits && ((renderable->renderable.bus_mask & bus_layer_bits) || ShaderBus::layer_root(renderable))
+						&& !((dxRender_Visual*)renderable->renderable.visual)->dcast_ParticleCustom())) break; // exit loop on frustums
 
 					// Rendering
 					set_Object(renderable);
@@ -156,6 +163,14 @@ void CRender::render_main(Fmatrix& m_ViewProjection, bool _fportals)
 				}
 				break; // exit loop on frustums
 			}
+		}
+		// tagged objects the frame drew nowhere are culled while occlusion is live and join the forward mask draw
+		if (bus_hidden_bits && phase == PHASE_NORMAL)
+		{
+			if (pmask[0] && !pmask[1])
+				r_dsgraph_collect_bus_hidden();
+			else if (pmask[1])
+				r_dsgraph_add_bus_hidden();
 		}
 		if (g_pGameLevel && (phase == PHASE_NORMAL))
 		{
@@ -255,7 +270,7 @@ void CRender::render_menu()
 
 	// Main Render
 	{
-		Target->u_setrt(Target->rt_Generic_0, 0, 0, HW.pBaseZB); // LDR RT
+        Target->u_setrt(RImplementation.o.ssfx_core ? Target->rt_sceneAA : Target->rt_Generic_0, 0, 0, HW.pBaseZB); // LDR RT
 		g_pGamePersistent->OnRenderPPUI_main(); // PP-UI
 	}
 
@@ -351,8 +366,19 @@ void CRender::Render()
     Target->vr_simple_water = g_vr_rendering_eye && vr_legacy_water && o.ssfx_water;
 
 	PIX_EVENT(CRender_Render);
+	bus_live_bits = ShaderBus::mask_live_bits(&bus_layer_bits, &bus_hidden_bits, &bus_forward_bits);
+	if (!Target->rt_bus_mask_layer || Device.m_SecondViewport.IsSVPFrame())
+		bus_layer_bits = 0;
+	if (!Target->rt_bus_cover_mask || Device.m_SecondViewport.IsSVPFrame())
+	{
+		bus_hidden_bits = 0;
+		bus_forward_bits = 0;
+	}
 
 	VERIFY(0 == mapDistort.size() + mapHUDDistort.size());
+
+    Device.dwWidth = Device.Target_Width;
+    Device.dwHeight = Device.Target_Height;
 
 	rmNormal();
 
@@ -375,14 +401,19 @@ void CRender::Render()
 
 	if (m_bFirstFrameAfterReset)
 	{
+        UpdateSSFXTerrain_Textures = true;
 		m_bFirstFrameAfterReset = false;
 		return;
 	}
+
+    Device.dwWidth = Device.Real_Width;
+    Device.dwHeight = Device.Real_Height;
 
 	//.	VERIFY					(g_pGameLevel && g_pGameLevel->pHUD);
 
 	// Blood simulation runs once per frame, before the first eye's G-buffer.
 	if (Blood) Blood->FrameUpdate();
+	Target->phase_bus(ShaderBus::stage_frame);
 
 	// Configure
 	RImplementation.o.distortion = FALSE; // disable distorion
@@ -439,7 +470,25 @@ void CRender::Render()
 		T.Start();
 		BOOL result = FALSE;
 		HRESULT hr = S_FALSE;
+		const u64 wait_begin = Device.frame_record_on ? CPU::QPC() : 0;
 		//while	((hr=q_sync_point[q_sync_count]->GetData	(&result,sizeof(result),D3DGETDATA_FLUSH))==S_FALSE) {
+#if XRCORE_PROFILER == PROFILER_OPTICK
+		// One zone around the spin, only when the GPU has not reached the sync point
+		if ((hr = GetData(q_sync_point[q_sync_count], &result, sizeof(result))) == S_FALSE)
+		{
+			PROF_EVENT("GPU::SyncPoint", PROF_CAT(Wait));
+			do
+			{
+				if (!SwitchToThread()) Sleep(ps_r2_wait_sleep);
+				if (T.GetElapsed_ms() > 500)
+				{
+					result = FALSE;
+					break;
+				}
+			}
+			while ((hr = GetData(q_sync_point[q_sync_count], &result, sizeof(result))) == S_FALSE);
+		}
+#else
 		while ((hr = GetData(q_sync_point[q_sync_count], &result, sizeof(result))) == S_FALSE)
 		{
 			if (!SwitchToThread()) Sleep(ps_r2_wait_sleep);
@@ -449,6 +498,9 @@ void CRender::Render()
 				break;
 			}
 		}
+#endif
+		if (wait_begin)
+			Device.frame_record.wait += CPU::QPC() - wait_begin;
 	}
 	Device.Statistic->RenderDUMP_Wait_S.End();
 	q_sync_count = (q_sync_count + 1) % HW.Caps.iGPUNum;
@@ -482,6 +534,7 @@ void CRender::Render()
 
 	if (RImplementation.o.ssfx_motionvectors)
 	{
+		PIX_EVENT(DEFER_SKY_MVECTORS);
 		Target->u_setrt(Device.dwWidth, Device.dwHeight, 0, 0, Target->rt_ssfx_motion_vectors->pRT, 0);
 
 		FLOAT ColorRGBA[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -498,12 +551,16 @@ void CRender::Render()
 
 	if (ps_r2_ls_flags.test(R2FLAG_TERRAIN_PREPASS))
 	{
+		PIX_EVENT(DEFER_TERRAIN_PREPASS);
 		Target->u_setrt(Device.dwWidth, Device.dwHeight, NULL, NULL, NULL, !RImplementation.o.dx10_msaa ? HW.pBaseZB : Target->rt_MSAADepth->pZRT);
 		r_dsgraph_render_landscape(0, false);
 	}
 
 	BOOL split_the_scene_to_minimize_wait = FALSE;
 	if (ps_r2_ls_flags.test(R2FLAG_EXP_SPLIT_SCENE)) split_the_scene_to_minimize_wait = TRUE;
+
+	// tagged world items keep their matrix nodes for the mask pass after the scene
+	const bool bus_mask = bus_live_bits && Target->rt_bus_mask && !Device.m_SecondViewport.IsSVPFrame();
 
 	//******* Main render :: PART-0	-- first
 	if (!split_the_scene_to_minimize_wait)
@@ -513,12 +570,13 @@ void CRender::Render()
 		// level, DO NOT SPLIT
 		Target->phase_scene_begin();
 		{ vr::PerfScope part(vr::PerfStage::GeoHud, true); r_dsgraph_render_hud(); }
-		{ vr::PerfScope part(vr::PerfStage::GeoLevel, true); r_dsgraph_render_graph(0); }
+		{ vr::PerfScope part(vr::PerfStage::GeoLevel, true); r_dsgraph_render_graph(0, !bus_mask); }
 		{ vr::PerfScope part(vr::PerfStage::GeoLods, true); r_dsgraph_render_lods(true, true); }
 		if (Details) { vr::PerfScope part(vr::PerfStage::GeoGrass, true); Details->Render(); }
 		if (ps_r2_ls_flags.test(R2FLAG_TERRAIN_PREPASS)) r_dsgraph_render_landscape(1, true);
 		if (Blood) Blood->RenderParticles();
 		Target->phase_scene_end();
+		if (bus_mask) r_dsgraph_render_bus_mask();
 	}
 	else
 	{
@@ -526,16 +584,26 @@ void CRender::Render()
 		PIX_EVENT(DEFER_PART0_SPLIT);
 		// level, SPLIT
 		Target->phase_scene_begin();
-		{ vr::PerfScope part(vr::PerfStage::GeoLevel, true); r_dsgraph_render_graph(0); }
+		{ vr::PerfScope part(vr::PerfStage::GeoLevel, true); r_dsgraph_render_graph(0, !bus_mask); }
+
+        if (RImplementation.o.ssfx_ice)
+        {
+            HW.pContext->CopyResource(RImplementation.Target->rt_ssfx_temp->pSurface, RImplementation.Target->rt_Color->pSurface);
+            HW.pContext->CopyResource(RImplementation.Target->rt_ssfx_accum->pSurface, RImplementation.Target->rt_Position->pSurface);
+            RImplementation.r_dsgraph_render_water();
+        }
+
 		Target->disable_aniso();
 	}
 
 	//  Redotix99: for 3D Shader Based Scopes 	
 	if (scope_3D_fake_enabled && !g_vr_rendering_eye)
 	{
+		PIX_EVENT(DEFER_SCOPE_ZB_COPY);
 		ID3D11Resource* zbuffer_res;
 		HW.pBaseZB->GetResource(&zbuffer_res);
 		HW.pContext->CopyResource(RImplementation.Target->rt_tempzb->pSurface, zbuffer_res);
+		zbuffer_res->Release();
 	}
 
 	//******* Occlusion testing of volume-limited light-sources
@@ -631,12 +699,15 @@ void CRender::Render()
 
 		// level
 		Target->phase_scene_begin();
+		if (Details) { vr::PerfScope part(vr::PerfStage::GeoGrass, true); Details->Render(); }
+        if (RImplementation.o.ssfx_core) HW.pContext->CopyResource(RImplementation.Target->rt_Accumulator->pSurface, RImplementation.Target->rt_Position->pSurface);
 		{ vr::PerfScope part(vr::PerfStage::GeoHud, true); r_dsgraph_render_hud(); }
 		{ vr::PerfScope part(vr::PerfStage::GeoLods, true); r_dsgraph_render_lods(true, true); }
-		if (Details) { vr::PerfScope part(vr::PerfStage::GeoGrass, true); Details->Render(); }
-		if (ps_r2_ls_flags.test(R2FLAG_TERRAIN_PREPASS)) r_dsgraph_render_landscape(1, true);
+
+        if (ps_r2_ls_flags.test(R2FLAG_TERRAIN_PREPASS)) r_dsgraph_render_landscape(1, true);
 		if (Blood) Blood->RenderParticles();
 		Target->phase_scene_end();
+		if (bus_mask) r_dsgraph_render_bus_mask();
 	}
 
 	// Wall marks
@@ -678,6 +749,17 @@ void CRender::Render()
 		Target->mark_msaa_edges();
 	}
 
+    if (RImplementation.o.ssfx_core)
+    {
+        Target->phase_ssfx_special_pos();
+
+        if (RImplementation.o.ssfx_terrain && UpdateSSFXTerrain_Textures)
+        {
+            UpdateSSFXTerrain_Textures = false;
+            Target->phase_ssfx_build_terrain();
+        }
+    }
+
 	//	TODO: DX10: Implement DX10 rain.
 	if (ps_r2_ls_flags.test(R3FLAG_DYN_WET_SURF))
 	{
@@ -686,19 +768,29 @@ void CRender::Render()
 		render_rain();
 	}
 
+	Target->phase_bus(ShaderBus::stage_gbuffer);
+
 	{
 		// Save previus and current matrices
 		{
 			// One per view: each VR eye and the scope's view reproject from
 			// their own previous frame (vr_view_slot).
-			static Fmatrix mm_saved_viewproj[CRenderTarget::vr_view_slots];
+			static Fmatrix mm_saved_viewproj[CRenderTarget::vr_view_slots], mm_prev_to_cur[CRenderTarget::vr_view_slots];
 
 			if (!Device.m_SecondViewport.IsSVPFrame())
 			{
 				Fmatrix& saved = mm_saved_viewproj[Target->vr_view_slot()];
+				Fmatrix& prev_to_cur = mm_prev_to_cur[Target->vr_view_slot()];
 				Target->Matrix_previous.mul(saved, Device.mInvView);
 				Target->Matrix_current.set(Device.mProject);
 				saved.set(Device.mFullTransform);
+
+				Fmatrix inv_prev;
+				inv_prev.invert(prev_to_cur);
+				prev_to_cur.mul_43(Device.mView, inv_prev);
+				Target->Matrix_Prev_to_Cur.set(prev_to_cur);
+
+				prev_to_cur.set(Device.mView);
 			}
 		}
 
@@ -710,6 +802,7 @@ void CRender::Render()
 			// SSS Shadows
 			if (ps_ssfx_sss_quality.z > 0)
 			{
+				PIX_EVENT(phase_ssfx_sss);
 				Target->phase_ssfx_sss();
 				sss_rendered = true;
 			}
@@ -726,6 +819,7 @@ void CRender::Render()
 			if (ps_ssfx_sss_quality.w > 0)
 			{
 				// Extra lights
+				PIX_EVENT(phase_ssfx_sss_ext);
 				Target->phase_ssfx_sss_ext(Lights.package);
 				sss_extended_rendered = true;
 			}
@@ -781,11 +875,12 @@ void CRender::Render()
 
 	if (RImplementation.o.ssfx_bloom)
 	{
+		PIX_EVENT(DEFER_EMISSIVE_BLOOM);
 		// Render Emissive on `rt_ssfx_bloom_emissive`
 		FLOAT ColorRGBA[4] = { 0,0,0,0 };
 		HW.pContext->ClearRenderTargetView(Target->rt_ssfx_bloom_emissive->pRT, ColorRGBA);
 		Target->u_setrt(Target->rt_ssfx_bloom_emissive, NULL, NULL, !RImplementation.o.dx10_msaa ? HW.pBaseZB : Target->rt_MSAADepth->pZRT);
-		RImplementation.r_dsgraph_render_emissive(true, true);
+		RImplementation.r_dsgraph_render_emissive(true, false);
 	}
 	emissive_perf.reset();
 
@@ -809,8 +904,11 @@ void CRender::Render()
 
 	{
 		vr::PerfScope timing(vr::PerfStage::VolumetricBlur, true);
-		if (RImplementation.o.ssfx_volumetric)
+		if (RImplementation.o.ssfx_volumetric && RImplementation.o.advancedpp)
+		{
+			PIX_EVENT(phase_ssfx_volumetric_blur);
 			Target->phase_ssfx_volumetric_blur();
+		}
 	}
 
 	// Postprocess
@@ -824,6 +922,15 @@ void CRender::Render()
 	if (Details)
 		Details->details_clear();
 
+#if XRCORE_PROFILER == PROFILER_OPTICK
+	// Counts since the last tag, the stats screen zeroes these counters
+	// The shadowed light count is set fresh each frame
+	PROF_TAG("lights visible", stats.l_visible - g_prof_stats_tagged.l_visible);
+	PROF_TAG("lights shadowed", stats.l_shadowed);
+	PROF_TAG("occlusion queries", stats.o_queries - g_prof_stats_tagged.o_queries);
+	PROF_TAG("occlusion culled", stats.o_culled - g_prof_stats_tagged.o_culled);
+	g_prof_stats_tagged = stats;
+#endif
 	VERIFY(0 == mapDistort.size() + mapHUDDistort.size());
 }
 
@@ -927,6 +1034,7 @@ void CRender::render_forward()
 		r_dsgraph_render_graph(1); // normal level, secondary priority
 		PortalTraverser.fade_render(); // faded-portals
 		r_dsgraph_render_sorted(); // strict-sorted geoms
+		r_dsgraph_render_bus_forward();
 		//g_pGamePersistent->Environment().RenderLast(); // rain/thunder-bolts
 	}
 
@@ -946,6 +1054,7 @@ void CRender::render_Reticle()
 
 void CRender::RenderToTarget(RRT target)
 {
+	PIX_EVENT(render_to_target);
 	ref_rt* RT = nullptr;
 
 	switch (target)
@@ -965,4 +1074,15 @@ void CRender::RenderToTarget(RRT target)
 	HW.m_pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (LPVOID*)&pBuffer);
 	HW.pContext->CopyResource((*RT)->pSurface, pBuffer);
 	pBuffer->Release();
+}
+
+u32 CRender::ScopeBegin(LPCWSTR name)
+{
+	return ps_r__gpu_timeline ? gpu_timeline::scope_begin(name) : gpu_timeline::no_scope;
+}
+
+void CRender::ScopeEnd(u32 scope)
+{
+	if (scope != gpu_timeline::no_scope)
+		gpu_timeline::scope_end(scope);
 }

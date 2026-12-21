@@ -5,6 +5,9 @@
 
 #include "../xrRender/dxEnvironmentRender.h"
 #include "../xrRender/FBasicVisual.h"
+void bus_readback_capture(u32 source, ID3D11Resource* res);
+
+#include "NGXWrapper.h"
 
 #define STENCIL_CULL 0
 
@@ -66,6 +69,7 @@ void CRenderTarget::DoAsyncScreenshot()
 	//	TODO: fox that later
 	if (RImplementation.m_bMakeAsyncSS)
 	{
+		PIX_EVENT(async_screenshot);
 		HRESULT hr;
 
 		//	HACK: unbind RT. CopyResourcess needs src and targetr to be unbound.
@@ -99,6 +103,8 @@ void CRenderTarget::phase_combine()
 
 	//	TODO: DX10: Remove half poxel offset
 	bool _menu_pp = g_pGamePersistent ? g_pGamePersistent->OnRenderPPUI_query() : false;
+	bus_readback_capture(ShaderBus::readback_light, rt_Accumulator->pSurface);
+	phase_bus(ShaderBus::stage_lighting);
 
 	u32 Offset = 0;
 	Fvector2 p0, p1;
@@ -131,6 +137,7 @@ void CRenderTarget::phase_combine()
 	{
 		if (ps_r_ssao > 0)
 		{
+			PIX_EVENT(phase_hdao);
 			phase_hdao();
 		}
 	}
@@ -138,11 +145,15 @@ void CRenderTarget::phase_combine()
 	{
 		if (RImplementation.o.ssao_opt_data)
 		{
+			PIX_EVENT(phase_downsamp);
 			phase_downsamp();
 			//phase_ssao();
 		}
 		else if (RImplementation.o.ssao_blur_on)
+		{
+			PIX_EVENT(phase_ssao);
 			phase_ssao();
+		}
 	}
 
 	// Save previus and current matrices
@@ -172,9 +183,12 @@ void CRenderTarget::phase_combine()
 		if (!Device.m_SecondViewport.IsSVPFrame())
 		{
 			// Clear RT
-			FLOAT ColorRGBA[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-			HW.pContext->ClearRenderTargetView(rt_ssfx_temp->pRT, ColorRGBA);
-			HW.pContext->ClearRenderTargetView(rt_ssfx_temp2->pRT, ColorRGBA);
+			{
+				PIX_EVENT(combine_clear_ssfx);
+				FLOAT ColorRGBA[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+				HW.pContext->ClearRenderTargetView(rt_ssfx_temp->pRT, ColorRGBA);
+				HW.pContext->ClearRenderTargetView(rt_ssfx_temp2->pRT, ColorRGBA);
+			}
 
 			if (RImplementation.o.ssfx_ao && ps_ssfx_ao.y > 0)
 			{
@@ -184,6 +198,7 @@ void CRenderTarget::phase_combine()
 
 			if (RImplementation.o.ssfx_il && ps_ssfx_il.y > 0)
 			{
+				PIX_EVENT(phase_ssfx_il);
 				ssfx_PrevPos_Requiered = true;
 				phase_ssfx_il(); // [SSFX] - New IL Phase
 			}
@@ -194,12 +209,14 @@ void CRenderTarget::phase_combine()
 	// low/hi RTs
 	if (!RImplementation.o.dx10_msaa)
 	{
+		PIX_EVENT(combine_clear_generic);
 		HW.pContext->ClearRenderTargetView(rt_Generic_0->pRT, ColorRGBA);
 		HW.pContext->ClearRenderTargetView(rt_Generic_1->pRT, ColorRGBA);
 		u_setrt(rt_Generic_0, rt_Generic_1, rt_Heat, HW.pBaseZB);	//--DSR-- HeatVision
 	}
 	else
 	{
+		PIX_EVENT(combine_clear_generic_msaa);
 		HW.pContext->ClearRenderTargetView(rt_Generic_0_r->pRT, ColorRGBA);
 		HW.pContext->ClearRenderTargetView(rt_Generic_1_r->pRT, ColorRGBA);
 		u_setrt(rt_Generic_0_r, rt_Generic_1_r, rt_Heat, RImplementation.Target->rt_MSAADepth->pZRT);	//--DSR-- HeatVision
@@ -214,6 +231,7 @@ void CRenderTarget::phase_combine()
 	perf.Next(vr::PerfStage::PostSky);
 	if (1)
 	{
+		PIX_EVENT(combine_sky);
 		//	Moved to shader!
 		//RCache.set_ColorWriteEnable					();
 		//	Moved to shader!
@@ -400,15 +418,20 @@ void CRenderTarget::phase_combine()
 	// with no water and the others off skips it. (3DSS scope reticles read
 	// it too, but the eyes never draw them.)
 	const bool vr_scene_copy_unread = g_vr_rendering_eye && !vr::PerfLegacy() && !RImplementation.o.dx10_msaa &&
-		!RImplementation.o.ssfx_ssr && !RImplementation.o.ssfx_rain && RImplementation.mapWater.size() == 0;
-	if (vr_scene_copy_unread) {}
-	else if (!RImplementation.o.dx10_msaa)
-		HW.pContext->CopyResource(rt_Generic_temp->pSurface, rt_Generic_0->pSurface);
-	else
-		HW.pContext->CopyResource(rt_Generic_temp->pSurface, rt_Generic_0_r->pSurface);
+		!RImplementation.o.ssfx_ssr && !RImplementation.o.ssfx_rain && !RImplementation.o.ssfx_ice &&
+		RImplementation.mapWater.size() == 0;
+	if (!vr_scene_copy_unread)
+	{
+		PIX_EVENT(copy_generic_temp);
+		if (!RImplementation.o.dx10_msaa)
+			HW.pContext->CopyResource(rt_Generic_temp->pSurface, rt_Generic_0->pSurface);
+		else
+			HW.pContext->CopyResource(rt_Generic_temp->pSurface, rt_Generic_0_r->pSurface);
+	}
 
 	if (RImplementation.o.ssfx_ssr && !Device.m_SecondViewport.IsSVPFrame())
 	{
+        PIX_EVENT(SSFX_SSR);
 		ssfx_PrevPos_Requiered = true;
 		phase_ssfx_ssr(); // [SSFX] - New SSR Phase
 	}
@@ -441,9 +464,20 @@ void CRenderTarget::phase_combine()
 		}
 	}
 
+	// [SSFX] - Rain ripples: a simulation stepped by time, so in VR the first
+	// view of a frame steps it for the others. Rain on any surface reads it,
+	// so a view without water steps it too.
+	if (RImplementation.o.ssfx_water && !Device.m_SecondViewport.IsSVPFrame() &&
+		(!g_vr_rendering_eye || vr_ripples_frame != Device.dwFrame))
+	{
+		phase_ssfx_rain_ripples();
+		vr_ripples_frame = g_vr_rendering_eye ? Device.dwFrame : u32(-1);
+	}
+
 	// [SSFX] - Water SSR rendering
 	if (water_work)
 	{
+		PIX_EVENT(phase_ssfx_water);
 		FLOAT ColorRGBA[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 		HW.pContext->ClearRenderTargetView(rt_ssfx_temp->pRT, ColorRGBA);
 		HW.pContext->ClearRenderTargetView(rt_ssfx_temp2->pRT, ColorRGBA);
@@ -494,39 +528,48 @@ void CRenderTarget::phase_combine()
 		else
 			HW.pContext->CopyResource(rt_ssfx_water->pSurface, rt_ssfx_temp->pSurface);
 
-		// Water SSR Blur. In VR only the half-size area the water's
-		// reflections can spread to: the water's area plus the two passes'
-		// reach (at most 12 and 24 half-size pixels, 13 taps each).
-		if (water_area)
+		// SSFX ice has no waves phase.
+		if (!RImplementation.o.ssfx_ice && RImplementation.mapWater.size() > 0)
 		{
-			const float hw = w / 2, hh = h / 2, reach = 32.f;
-			Irect blur_area;
-			blur_area.x1 = iFloor(clampr(water_uv.x * hw - reach, 0.f, hw));
-			blur_area.y1 = iFloor(clampr(water_uv.y * hh - reach, 0.f, hh));
-			blur_area.x2 = iCeil(clampr(water_uv.z * hw + reach, 0.f, hw));
-			blur_area.y2 = iCeil(clampr(water_uv.w * hh + reach, 0.f, hh));
-			phase_ssfx_water_blur(&blur_area);
-		}
-		else
-			phase_ssfx_water_blur();
+			// Water SSR Blur. In VR only the half-size area the water's
+			// reflections can spread to: the water's area plus the two passes'
+			// reach (at most 12 and 24 half-size pixels, 13 taps each).
+			PIX_EVENT(phase_ssfx_water_blur);
+			if (water_area)
+			{
+				const float hw = w / 2, hh = h / 2, reach = 32.f;
+				Irect blur_area;
+				blur_area.x1 = iFloor(clampr(water_uv.x * hw - reach, 0.f, hw));
+				blur_area.y1 = iFloor(clampr(water_uv.y * hh - reach, 0.f, hh));
+				blur_area.x2 = iCeil(clampr(water_uv.z * hw + reach, 0.f, hw));
+				blur_area.y2 = iCeil(clampr(water_uv.w * hh + reach, 0.f, hh));
+				phase_ssfx_water_blur(&blur_area);
+			}
+			else
+				phase_ssfx_water_blur();
 
-		// Water waves: from time and wind only, so in VR the first view of a
-		// frame makes them for the others.
-		if (!g_vr_rendering_eye || vr_waves_frame != Device.dwFrame)
-		{
-			phase_ssfx_water_waves();
-			vr_waves_frame = g_vr_rendering_eye ? Device.dwFrame : u32(-1);
+			// Water waves: from time and wind only, so in VR the first view of a
+			// frame makes them for the others.
+			if (!g_vr_rendering_eye || vr_waves_frame != Device.dwFrame)
+			{
+				PIX_EVENT(phase_ssfx_water_waves);
+				phase_ssfx_water_waves();
+				vr_waves_frame = g_vr_rendering_eye ? Device.dwFrame : u32(-1);
+			}
 		}
 	}
 
 	if (!RImplementation.o.dx10_msaa)
-		u_setrt(rt_Generic_0, 0, 0, HW.pBaseZB);
+		u_setrt(rt_Generic_0, 0, rt_ssfx_motion_vectors, HW.pBaseZB);
 	else
-		u_setrt(rt_Generic_0_r, 0, 0, rt_MSAADepth->pZRT);
+		u_setrt(rt_Generic_0_r, 0, rt_ssfx_motion_vectors, rt_MSAADepth->pZRT);
 
 	// Final water rendering ( All the code above can be omitted if the Water module isn't installed )
-	RCache.set_xform_world(Fidentity);
-	RImplementation.r_dsgraph_render_water();
+	{
+		PIX_EVENT(render_water);
+		RCache.set_xform_world(Fidentity);
+		RImplementation.r_dsgraph_render_water();
+	}
 	if (water_history_end.active)
 	{
 		water_history_end.active = false;
@@ -536,7 +579,10 @@ void CRenderTarget::phase_combine()
 	{
 		if (RImplementation.o.ssfx_rain)
 		{
-			phase_ssfx_rain(); // Render a small color buffer to do the refraction and more
+			{
+				PIX_EVENT(phase_ssfx_rain);
+				phase_ssfx_rain(); // Render a small color buffer to do the refraction and more
+			}
 
 			if (!RImplementation.o.dx10_msaa)
 				u_setrt(rt_Generic_0, 0, rt_ssfx_motion_vectors, HW.pBaseZB);
@@ -544,6 +590,7 @@ void CRenderTarget::phase_combine()
 				u_setrt(rt_Generic_0_r, 0, rt_ssfx_motion_vectors, rt_MSAADepth->pZRT);
 		}
 
+		PIX_EVENT(render_last);
 		g_pGamePersistent->Environment().RenderLast(); // rain/thunder-bolts
 	}
 
@@ -553,6 +600,7 @@ void CRenderTarget::phase_combine()
 	// Update rt_Generic_temp ( rain and water )
 	if (RImplementation.o.ssfx_glass)
 	{
+		PIX_EVENT(copy_glass);
 		if (!RImplementation.o.dx10_msaa)
 			HW.pContext->CopyResource(rt_Generic_temp->pSurface, rt_Generic_0->pSurface);
 		else
@@ -599,6 +647,7 @@ void CRenderTarget::phase_combine()
 
 	if (RImplementation.o.dx10_msaa)
 	{
+		PIX_EVENT(resolve_msaa);
 		// we need to resolve rt_Generic_1 into rt_Generic_1_r
 		HW.pContext->ResolveSubresource(rt_Generic_1->pSurface, 0,
 		                                rt_Generic_1_r->pSurface, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -606,6 +655,9 @@ void CRenderTarget::phase_combine()
 		                                rt_Generic_0_r->pSurface, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
 	}
 
+	phase_bus(ShaderBus::stage_scene);
+
+	bus_readback_capture(ShaderBus::readback_scene, rt_Generic_0->pSurface);
 	// for msaa we need a resolved color buffer - Holger
 	phase_bloom(); // HDR RT invalidated here
 
@@ -666,84 +718,250 @@ void CRenderTarget::phase_combine()
 
 	if (RImplementation.o.ssfx_fog && ps_ssfx_fog_scattering > 0)
 	{
+        PIX_EVENT(SSFX_FOG_SCATTERING);
 		phase_ssfx_fog_scattering();
 	}
 
 	if (RImplementation.o.ssfx_motionblur && ps_ssfx_motionblur.y > 0)
 	{
+        PIX_EVENT(SSFX_MOTION_BLUR);
 		phase_ssfx_motion_blur();
 	}
 
-	// The flat-screen scope passes; VR draws its own lens and red dot.
-	if (scope_3D_fake_enabled && !g_vr_rendering_eye)
-	{
-		phase_3DSSReticle(); // Redotix99: for 3D Shader Based Scopes
-	}
+    // Vanilla Path -------------------------------------------
+    if (!RImplementation.o.ssfx_core)
+    {
 
-	//Compute blur textures
-	perf.Next(vr::PerfStage::PostBlur);
-	if (!Device.m_SecondViewport.IsSVPFrame()) // Temp fix for blur buffer and SVP
-		phase_blur();
+	    // The flat-screen scope passes; VR draws its own lens and red dot.
+	    if (scope_3D_fake_enabled && !g_vr_rendering_eye)
+	    {
+		    PIX_EVENT(phase_3DSSReticle);
+		    phase_3DSSReticle(); // Redotix99: for 3D Shader Based Scopes
+	    }
 
-	//Compute bloom (new)
-	if (RImplementation.o.ssfx_bloom)
-	{
-		if (!Device.m_SecondViewport.IsSVPFrame())
-			phase_ssfx_bloom();
-		else
-			HW.pContext->ClearRenderTargetView(rt_ssfx_bloom1->pRT, ColorRGBA);
-	}
-	else
-	{
-		phase_pp_bloom();
-	}
+	    //Compute blur textures
+	    perf.Next(vr::PerfStage::PostBlur);
+	    //if (!Device.m_SecondViewport.IsSVPFrame()) // Temp fix for blur buffer and SVP
+		    phase_blur();
+
+	    //Compute bloom (new)
+	    /*if (RImplementation.o.ssfx_bloom)
+	    {
+		    if (!Device.m_SecondViewport.IsSVPFrame())
+			    phase_ssfx_bloom();
+		    else
+			    HW.pContext->ClearRenderTargetView(rt_ssfx_bloom1->pRT, ColorRGBA);
+	    }
+	    else*/
+	    {
+		    PIX_EVENT(phase_pp_bloom);
+		    phase_pp_bloom();
+	    }
 	
-	if (ps_r2_ls_flags.test(R2FLAG_DOF))
-	{	
-		phase_dof();
-	}
+	    if (ps_r2_ls_flags.test(R2FLAG_DOF))
+	    {	
+		    phase_dof();
+	    }
 
-	perf.Next(vr::PerfStage::PostGrade);
-	phase_lut();
+	    perf.Next(vr::PerfStage::PostGrade);
+	    phase_lut();	
 
-	if(ps_r2_mask_control.x > 0)
-	{
-		phase_gasmask_dudv();
-		if (ps_r2_drops_control.x > 0)
-		{
-			phase_gasmask_drops();
-		}
-	}
-	
-	if(ps_r2_nightvision > 0)
-		phase_nightvision();
+	    if(ps_r2_mask_control.x > 0)
+	    {
+		    {
+			    PIX_EVENT(phase_gasmask_dudv);
+			    phase_gasmask_dudv();
+		    }
+		    if (ps_r2_drops_control.x > 0)
+		    {
+			    PIX_EVENT(phase_gasmask_drops);
+			    phase_gasmask_drops();
+		    }
+	    }
 
-	//--DSR-- HeatVision_start
-	if (ps_r2_heatvision > 0)
-		phase_heatvision();
-	//--DSR-- HeatVision_end
+	    if(ps_r2_nightvision > 0)
+	    {
+		    PIX_EVENT(phase_nightvision);
+		    phase_nightvision();
+	    }
 
-	if (scope_fake_enabled && !g_vr_rendering_eye)
-	{
-		phase_fakescope(); //crookr
-	}
+	    //--DSR-- HeatVision_start
+	    if (ps_r2_heatvision > 0)
+	    {
+		    PIX_EVENT(phase_heatvision);
+		    phase_heatvision();
+	    }
+	    //--DSR-- HeatVision_end
 
-    //SMAA
-	perf.Next(vr::PerfStage::PostAa);
-	if (ps_smaa_quality)
-	{
-        //PIX_EVENT(SMAA);
-        phase_smaa();
-        RCache.set_Stencil(FALSE);
-    }    
-	
-	if (RImplementation.o.ssfx_taa && ps_ssfx_taa.x > 0)
-	{
-		phase_ssfx_taa();
-	}
+	    if (scope_fake_enabled && !g_vr_rendering_eye)
+	    {
+		    PIX_EVENT(phase_fakescope);
+		    phase_fakescope(); //crookr
+	    }
 
-	if (ssfx_PrevPos_Requiered)
-		HW.pContext->CopyResource(rt_ssfx_prevPos->pSurface, rt_Position->pSurface);
+        //SMAA
+	    perf.Next(vr::PerfStage::PostAa);
+	    if (ps_smaa_quality)
+	    {
+            PIX_EVENT(SMAA);
+            phase_smaa();
+            RCache.set_Stencil(FALSE);
+        }
+    }
+    else
+    {
+        if (RImplementation.o.ssfx_core)
+        {
+            // Reset to Target Resolution
+            Device.dwWidth = Device.Target_Width;
+            Device.dwHeight = Device.Target_Height;
+            set_viewport_size(HW.pContext, Device.dwWidth, Device.dwHeight);
+
+
+            perf.Next(vr::PerfStage::PostAa);
+            if (ps_ssfx_upscaler <= Device.Upscalers::NONE || RImplementation.o.dx10_msaa)
+            {
+                if (RImplementation.o.ssfx_taa && ps_ssfx_taa.x > 0)
+                {
+                    PIX_EVENT(SSFX_TAA);
+                    phase_ssfx_taa();
+                }
+                else
+                {
+                    HW.pContext->CopyResource(RImplementation.Target->rt_sceneAA->pSurface, RImplementation.Target->rt_Generic_0->pSurface);
+                }
+            }
+            else
+            {
+                // Update rt_tempzb
+                ID3D11Resource* zbuffer_res;
+                HW.pBaseZB->GetResource(&zbuffer_res);
+                HW.pContext->CopyResource(RImplementation.Target->rt_tempzb->pSurface, zbuffer_res);
+
+                switch (ps_ssfx_upscaler)
+                {
+                case Device.Upscalers::FSR:
+                    phase_ssfx_fsr();
+                    phase_ssfx_dlss_sharp();
+                    break;
+                case Device.Upscalers::DLSS:
+                    phase_ssfx_dlss();
+                    phase_ssfx_dlss_sharp();
+                    break;
+                }
+            }
+
+            // SceneAA is the upscaled/TAA result --->
+
+            {
+                // Full res stencil
+                PIX_EVENT(SSFX_FULLRES_STENCIL);
+                FLOAT ColorRGBA[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                HW.pContext->ClearRenderTargetView(rt_ssfx_taa_data->pRT, ColorRGBA);
+
+                HW.pContext->ClearDepthStencilView(rt_tempzb->pZRT, D3D_CLEAR_DEPTH, 1.0f, 0);
+                u_setrt(rt_ssfx_taa_data, NULL, NULL, NULL, rt_tempzb->pZRT);
+                RImplementation.r_dsgraph_render_hudfull();
+                RImplementation.r_dsgraph_render_3DSSFix(0);
+            }
+
+            // Upscale position buffer & heat buffer ( Compatibility for 3DSS, NV and HV )
+            {
+                PIX_EVENT(SSFX_POS_UPSCALE);
+                phase_ssfx_upscale_pos();
+            }
+
+            // The flat-screen scope passes; VR draws its own lens and red dot.
+            if (scope_3D_fake_enabled && !g_vr_rendering_eye)
+            {
+                // Fix gap
+                if (RImplementation.mapScopeHUDFix.size() > 0)
+                {
+                    FLOAT ColorRGBA[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    HW.pContext->ClearRenderTargetView(rt_ssfx_3dssmask->pRT, ColorRGBA);
+
+                    // Scope mask
+                    u_setrt(rt_ssfx_3dssmask, 0, 0, rt_tempzb->pZRT);
+                    RImplementation.r_dsgraph_render_3DSSFix(0);
+
+                    // Dilated mask
+                    u_setrt(rt_sceneAA, 0, 0, 0);
+                    RImplementation.r_dsgraph_render_3DSSFix(1);
+
+                    phase_3DSSReticle(); // Redotix99: for 3D Shader Based Scopes
+                }
+            }
+
+            // Always clear
+            RImplementation.HUDMask.clear();  // r_dsgraph_render_hudfull()
+            RImplementation.mapScopeHUDFix.clear(); // r_dsgraph_render_ScopeSorted_fix()
+
+            ///////////////////////////////////////////////////////////////////
+            if (ssfx_PrevPos_Requiered)
+                HW.pContext->CopyResource(rt_ssfx_prevPos->pSurface, rt_Position->pSurface);
+
+            // Render stuff after upscaling
+            if (RImplementation.afterUpscaling.size() > 0)
+            {
+                u_setrt(rt_sceneAA, 0, 0, rt_tempzb->pZRT);
+                RImplementation.r_dsgraph_render_afterupscaling();
+            }
+
+
+            perf.Next(vr::PerfStage::PostBlur);
+            if (!Device.m_SecondViewport.IsSVPFrame()) // Temp fix for blur buffer and SVP
+            {
+                Device.dwWidth = Device.Real_Width;
+                Device.dwHeight = Device.Real_Height;
+                set_viewport_size(HW.pContext, Device.Real_Width, Device.Real_Height);
+
+                phase_blur();
+
+                if (RImplementation.o.ssfx_bloom)
+                {
+                    if (!Device.m_SecondViewport.IsSVPFrame())
+                    {
+                        PIX_EVENT(SSFX_BLOOM);
+                        phase_ssfx_bloom();
+                    }
+                    else
+                        HW.pContext->ClearRenderTargetView(rt_ssfx_bloom1->pRT, ColorRGBA);
+                }
+
+                Device.dwWidth = Device.Target_Width;
+                Device.dwHeight = Device.Target_Height;
+                set_viewport_size(HW.pContext, Device.dwWidth, Device.dwHeight);
+
+                if (!RImplementation.o.ssfx_bloom) // Vanilla Bloom after resolution restore
+                    phase_pp_bloom();
+            }
+
+            if (ps_r2_ls_flags.test(R2FLAG_DOF))
+            {
+                phase_dof();
+            }
+
+            perf.Next(vr::PerfStage::PostGrade);
+            phase_lut();
+
+            if (ps_r2_mask_control.x > 0)
+            {
+                phase_gasmask_dudv();
+
+                if (ps_r2_drops_control.x > 0)
+                    phase_gasmask_drops();
+            }
+
+            if (ps_r2_nightvision > 0)
+                phase_nightvision();
+
+            if (ps_r2_heatvision > 0)
+                phase_heatvision();
+
+            if (scope_fake_enabled && !g_vr_rendering_eye)
+                phase_fakescope(); //crookr
+        }
+    }
 
 	// PP enabled ?
 	perf.Next(vr::PerfStage::PostFinal);
@@ -757,12 +975,12 @@ void CRenderTarget::phase_combine()
 	// Combine everything + perform AA
 	if (RImplementation.o.dx10_msaa)
 	{
-		if (PP_Complex) u_setrt(rt_Generic, 0, 0, HW.pBaseZB); // LDR RT
+		if (PP_Complex) u_setrt(RImplementation.o.ssfx_core ? rt_sceneFinal : rt_Generic, 0, 0, HW.pBaseZB); // LDR RT
 		else u_setrt(Device.dwWidth, Device.dwHeight, HW.pBaseRT,NULL,NULL, HW.pBaseZB);
 	}
 	else
 	{
-		if (PP_Complex) u_setrt(rt_Color, 0, 0, HW.pBaseZB); // LDR RT
+		if (PP_Complex) u_setrt(RImplementation.o.ssfx_core ? rt_sceneFinal : rt_Color, 0, 0, HW.pBaseZB); // LDR RT
 		else u_setrt(Device.dwWidth, Device.dwHeight, HW.pBaseRT,NULL,NULL, HW.pBaseZB);
 	}
 	//. u_setrt				( Device.dwWidth,Device.dwHeight,HW.pBaseRT,NULL,NULL,HW.pBaseZB);
@@ -880,10 +1098,12 @@ void CRenderTarget::phase_combine()
 	if (RImplementation.o.dx11_hdr10) {
 		// TODO: we should be able to avoid a copy if both are enabled
 		if (ps_r4_hdr10_bloom_on) {
+			PIX_EVENT(phase_hdr10_bloom);
 			HW.pContext->CopyResource(rt_Generic_0->pSurface, rt_Color->pSurface);
 			phase_hdr10_bloom(); // samples from rt_Generic_0, writes to rt_Color
 		}
 		if (ps_r4_hdr10_flare_on) {
+			PIX_EVENT(phase_hdr10_lens_flare);
 			HW.pContext->CopyResource(rt_Generic_0->pSurface, rt_Color->pSurface);
 			phase_hdr10_lens_flare(); // samples from rt_Generic_0, writes to rt_Color
 		}
@@ -892,7 +1112,12 @@ void CRenderTarget::phase_combine()
 	//	if FP16-BLEND !not! supported - draw flares here, overwise they are already in the bloom target
 	/* if (!RImplementation.o.fp16_blend)*/
 	if (ps_r2_anomaly_flags.test(R2_AN_FLAG_FLARES) && ps_r2_heatvision == 0) //--DSR-- HeatVision
+	{
+		PIX_EVENT(render_flares);
 		g_pGamePersistent->Environment().RenderFlares(); // lens-flares
+	}
+
+	phase_bus(ShaderBus::stage_post);
 
 	//	PP-if required
 	perf.Next(vr::PerfStage::PostPp);
@@ -1015,6 +1240,7 @@ void CRenderTarget::phase_combine()
 	dbg_lines.clear		();
 	dbg_planes.clear	();
 #endif
+	bus_readback_capture(ShaderBus::readback_backbuffer, nullptr);
 }
 
 void CRenderTarget::phase_wallmarks()

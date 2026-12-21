@@ -47,6 +47,9 @@ struct WeaponMechanics
     bool magazine_removable = false;
     // False: the game's own reload (no VR reload is offered).
     bool vr_reload_supported = false;
+    // The share of the recoil a muzzle brake takes off (an M82's, about
+    // 0.6), which no model or animation shows: 0 to 0.8.
+    float muzzle_brake = 0.f;
 };
 
 // What derivation measured on the weapon.
@@ -390,6 +393,14 @@ inline bool ApplyMechanicsValue(WeaponMechanics& m, const char* key, const char*
     if (is("ambidextrous_handle")) return flag(m.ambidextrous_handle);
     if (is("open_bolt")) return flag(m.open_bolt);
     if (is("vr_reload_supported")) return flag(m.vr_reload_supported);
+    if (is("muzzle_brake"))
+    {
+        char* end = nullptr;
+        const float share = std::strtof(value, &end);
+        if (end == value || *end || share < 0.f || share > 0.8f) return false;
+        m.muzzle_brake = share;
+        return true;
+    }
     return false;
 }
 }

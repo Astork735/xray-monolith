@@ -23,7 +23,6 @@ struct PlacementDefaults
     float palm_gap=0.008f;
     float max_shift=0.08f;
     float settle_seconds=0.12f;
-    float pad_gap=0.0002f;
 };
 
 inline GripStrategy ItemGrip(const V3& extent)
@@ -206,11 +205,9 @@ public:
         // Coarser cells for a huge model, or one with too many faces that
         // span very many cells (those are looked at by every query).
         m_cell=std::max(cell,1e-4f);
-        for (int tries=0;tries<40 && !BuildGrid();++tries) { m_cell*=1.5f; m_coarsened=true; }
+        for (int tries=0;tries<40 && !BuildGrid();++tries) m_cell*=1.5f;
         if (field) m_field.Build(m_tris,kFieldCell,kFieldBand);
     }
-    // The grid had to be coarser than asked (for a log).
-    bool Coarsened() const { return m_coarsened; }
 
     // The fast path every fit runs on: a sparse distance field sampled from
     // these triangles at build time (VrContactField.h, 2 mm cells), so a
@@ -259,10 +256,6 @@ public:
 
     // The nearest surface point within `max_dist`.
     bool Closest(const V3& p, float max_dist, Hit& hit) const { return Nearest(p,max_dist,nullptr,hit); }
-    // The nearest point of a face that turns toward -`dir` (faces a palm
-    // pressing along `dir`).
-    bool ClosestFacing(const V3& p, float max_dist, const V3& dir, Hit& hit) const
-    { return Nearest(p,max_dist,&dir,hit); }
     // Distance from segment a..b to the surface, at most `max_dist` (that
     // when nothing is nearer). Exact; bounded by the grid cells around the
     // segment.
@@ -479,7 +472,6 @@ private:
     int m_dims[3]={1,1,1};
     float m_cell=0.01f;
     ContactField m_field;
-    bool m_coarsened=false;
     bool m_closed=false;
 };
 
@@ -540,18 +532,15 @@ struct HandScene
         parts[count].to_part=part_to_scene.Inverse();
         ++count;
     }
-    // The nearest surface point within `max_dist`, in the scene's space;
-    // with `facing`, only faces turned against that direction.
-    bool Closest(const V3& p, float max_dist, TriMesh::Hit& hit, const V3* facing=nullptr) const
+    // The nearest surface point within `max_dist`, in the scene's space.
+    bool Closest(const V3& p, float max_dist, TriMesh::Hit& hit) const
     {
         bool found=false;
         for (int n=0;n<count;++n)
         {
             TriMesh::Hit local;
             const V3 q=parts[n].to_part.Apply(p);
-            const bool got=facing ? parts[n].mesh->ClosestFacing(q,max_dist,parts[n].to_part.Rotate(*facing),local) :
-                parts[n].mesh->Closest(q,max_dist,local);
-            if (!got) continue;
+            if (!parts[n].mesh->Closest(q,max_dist,local)) continue;
             max_dist=local.dist;
             hit=local;
             hit.on=parts[n].to_scene.Apply(local.on);
@@ -1284,40 +1273,6 @@ inline HandFootprint PalmFootprint(const HandRig& rig, const V3& forward, bool f
         f.Add(knuckle-forward*0.045f);
     }
     return f;
-}
-// Lays an object against a whole face of the hand, not one point of it:
-// rays along `out` over a footprint (`across` and `along` the face, half
-// extents given) find the object's first surface under each, and the object
-// is moved so the nearest of them sits `skin` out. No part of the object
-// under the hand is left inside it: a bottle's shoulder under the little
-// finger keeps the neck off the palm by as much as it must, instead of
-// entering the hand. Falls back to the single-point placement when no ray
-// meets the object.
-inline bool FootprintPlacement(const HandScene& scene, const V3& point, const V3& out, const V3& across, const V3& along,
-    float half_across, float half_along, V3& shift, float skin, float limit=PlacementDefaults().max_shift,
-    float behind=0.06f)
-{
-    const V3 dir=Normalized(out);
-    const V3 u=Normalized(across-dir*Dot(across,dir)), v=Normalized(along-dir*Dot(along,dir)-u*Dot(along,u));
-    float nearest=1e30f;
-    int hits=0;
-    for (int a=-2;a<=2;++a)
-        for (int b=-1;b<=1;++b)
-        {
-            const V3 origin=point+u*(half_across*0.5f*float(a))+v*(half_along*float(b))-dir*behind;
-            float t; V3 normal;
-            if (!scene.Ray(origin,dir,limit+behind,t,normal)) continue;
-            // A face the ray runs along (within 20 degrees of edge-on) is
-            // grazed, not met: as in PalmPlacement.
-            if (std::abs(Dot(normal,dir))<0.342f) continue;
-            nearest=std::min(nearest,t-behind);
-            ++hits;
-        }
-    if (!hits) return PalmPlacement(scene,point,dir,shift,skin,limit,behind);
-    shift=dir*(skin-nearest);
-    const float len=Length(shift);
-    if (len>limit) shift=shift*(limit/len);
-    return true;
 }
 // Lays a taken object onto the palm over the hand's own footprint
 // (PalmFootprint, the same space as the scene): rays along the palm's

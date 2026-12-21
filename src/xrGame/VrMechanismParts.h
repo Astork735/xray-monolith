@@ -45,7 +45,6 @@ struct PartDef
     // Free, it falls back to its minimum from below open_at (a cover that
     // was not lifted all the way drops shut); held open it stays open.
     bool falls_closed=true;
-    float lost_grace=0.2f; // seconds of lost tracking before letting go
 };
 
 struct PartState
@@ -170,12 +169,10 @@ inline unsigned StepPart(const PartDef& def, PartState& state, int hand, const P
     unsigned events=0;
     if (state.hand==hand)
     {
-        if (!in.tracked)
-        {
-            state.lost+=in.dt;
-            if (state.lost>def.lost_grace) { state.hand=-1; events|=PartReleased|PartSlipped; }
-        }
-        else if (!in.grip) { state.hand=-1; events|=PartReleased; }
+        // Out of tracking it stays where it is, held, however long: only
+        // opening the hand lets go (the grip is read tracked or not).
+        if (!in.grip) { state.hand=-1; events|=PartReleased; }
+        else if (!in.tracked) state.lost+=in.dt;
         else
         {
             state.lost=0.f;

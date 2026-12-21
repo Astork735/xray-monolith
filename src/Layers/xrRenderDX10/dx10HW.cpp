@@ -546,13 +546,13 @@ void CHW::CreateDevice(HWND hwnd, bool move_window)
 #ifdef DEBUG
 	//createDeviceFlags |= D3Dxx_CREATE_DEVICE_DEBUG;
 #endif
-    HRESULT R;
+    HRESULT R = S_OK; // DX11: every creation failure is already R_CHK'd
     // Create the device
     //	DX10 don't need it?
 	//u32 GPU		= selectGPU();
 #ifdef USE_DX11
     D3D_FEATURE_LEVEL pFeatureLevels[] = {
-        // D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_1,
         D3D_FEATURE_LEVEL_11_0,
         // D3D_FEATURE_LEVEL_10_1,
         // D3D_FEATURE_LEVEL_10_0,
@@ -586,20 +586,31 @@ void CHW::CreateDevice(HWND hwnd, bool move_window)
         }
         if (!vr_adapter) Msg("! [VR] required adapter unavailable; session will fall back to desktop");
     }
+    // The VR runtime's minimum level: ask for it alone when it is above every
+    // listed level, otherwise drop the listed levels under it.
+    UINT level_count = ARRAYSIZE(pFeatureLevels);
     if (vr_adapter && vr_feature > unsigned(pFeatureLevels[0]))
+    {
         pFeatureLevels[0] = static_cast<D3D_FEATURE_LEVEL>(vr_feature);
+        level_count = 1;
+    }
+    else if (vr_adapter)
+    {
+        while (level_count > 1 && unsigned(pFeatureLevels[level_count - 1]) < vr_feature)
+            --level_count;
+    }
     R = D3D11CreateDevice(
         vr_adapter,
         vr_adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
-        nullptr, create_device_flags, pFeatureLevels, 1, D3D11_SDK_VERSION,
+        nullptr, create_device_flags, pFeatureLevels, level_count, D3D11_SDK_VERSION,
         &device, &FeatureLevel, &context);
     if (FAILED(R) && vr_adapter)
     {
         Msg("! [VR] D3D11 device creation on runtime adapter failed: %08x; retrying desktop adapter", R);
         vr_engine_stop();
-        pFeatureLevels[0] = D3D_FEATURE_LEVEL_11_0;
+        pFeatureLevels[0] = D3D_FEATURE_LEVEL_11_1;
         R = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-            create_device_flags, pFeatureLevels, 1, D3D11_SDK_VERSION,
+            create_device_flags, pFeatureLevels, ARRAYSIZE(pFeatureLevels), D3D11_SDK_VERSION,
             &device, &FeatureLevel, &context);
     }
     R_CHK(R);

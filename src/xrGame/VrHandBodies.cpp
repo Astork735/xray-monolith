@@ -51,6 +51,21 @@ bool VrPlayerBodyGeom(const dxGeomUserData* data)
         data->object_callbacks->HasCallback(VrWeaponContact));
 }
 
+// A loose VR prop (a spent case, a round, a dropped magazine) passes
+// through the player: a case thrown from a bolt worked toward the chest
+// (with the hand's velocity) struck the player's own capsule and jerked the
+// view. Everything else, the world and other characters, still stops it.
+static void VrPropContact(bool& do_colide, bool bo1, dContact& c, SGameMtl*, SGameMtl*)
+{
+    dxGeomUserData* data=retrieveGeomUserData(bo1 ? c.geom.g2 : c.geom.g1);
+    IPhysicsShellHolder* owner=data ? data->ph_ref_object : nullptr;
+    if (owner && owner->IsActor()) do_colide=false;
+}
+void VrIgnorePlayerContacts(CPhysicsShell* shell)
+{
+    if (shell) shell->set_ObjectContactCallback(VrPropContact);
+}
+
 bool VrHandBodyPosition(CActor& actor, int side, Fvector& position)
 {
     // Only hands that stop on the world are drawn at their bodies.

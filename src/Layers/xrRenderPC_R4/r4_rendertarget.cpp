@@ -26,6 +26,9 @@
 #include "blender_nightvision.h"
 #include "blender_lut.h"
 
+#include "NGXWrapper.h"
+#include "FSR3Wrapper.h"
+
 // HDR10
 #include "blender_hdr10_bloom.h"
 #include "blender_hdr10_lens_flare.h"
@@ -444,6 +447,8 @@ CRenderTarget::CRenderTarget()
 	b_ssfx_ssr = xr_new<CBlender_ssfx_ssr>(); // SSR
 	b_ssfx_volumetric_blur = xr_new<CBlender_ssfx_volumetric_blur>(); // Volumetric Blur
 	b_ssfx_ao = xr_new<CBlender_ssfx_ao>(); // AO
+    b_ssfx_dlss = xr_new<CBlender_ssfx_dlss>(); // DLSS
+    b_ssfx_terrain = xr_new<CBlender_ssfx_terrain>();
 
 	// HDAO
 	b_hdao_cs = xr_new<CBlender_CS_HDAO>();
@@ -488,15 +493,16 @@ CRenderTarget::CRenderTarget()
 	}
 	//	NORMAL
 	{
-		u32 w = Device.dwWidth, h = Device.dwHeight;
-		rt_Position.create(r2_RT_P, w, h, D3DFMT_A16B16G16R16F, SampleCount);
+        u32 w_target = Device.Target_Width, h_target = Device.Target_Height;
+        u32 w = Device.Real_Width, h = Device.Real_Height;
+        rt_Position.create(r2_RT_P, w, h, D3DFMT_A16B16G16R16F, SampleCount);
 
 		if (RImplementation.o.dx10_msaa)
 		{
 			rt_MSAADepth.create(r2_RT_MSAAdepth, w, h, D3DFMT_D24S8, SampleCount);
 		}
 
-		rt_tempzb.create("$user$temp_zb", w, h, D3DFMT_D24S8); // Redotix99: for 3D Shader Based Scopes
+        rt_tempzb.create("$user$temp_zb", w_target, h_target, D3DFMT_D24S8); // Redotix99: for 3D Shader Based Scopes
 
 		// select albedo & accum
 		if (RImplementation.o.mrtmixdepth)
@@ -552,15 +558,15 @@ CRenderTarget::CRenderTarget()
 			rt_Generic_temp.create("$user$generic_temp", w, h, D3DFMT_A8R8G8B8, RImplementation.o.dx10_msaa ? SampleCount : 1);
 		}
 
-		rt_dof.create(r2_RT_dof, w, h, RImplementation.o.dx11_hdr10 ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8);
+        rt_dof.create(r2_RT_dof, w_target, h_target, RImplementation.o.dx11_hdr10 ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8);
 
 		if (RImplementation.o.dx11_hdr10) {
 			rt_secondVP.create(r2_RT_secondVP, w, h, D3DFMT_A2R10G10B10, 1); //--#SM+#-- +SecondVP+ // NOTE: this is a hack to use DXGI R10G10B10A2_UNORM
-			rt_ui_pda.create(r2_RT_ui, w, h, D3DFMT_A2R10G10B10); // NOTE: this is a hack to use DXGI R10G10B10A2_UNORM
-		} else {
+            rt_ui_pda.create(r2_RT_ui, w_target, h_target, D3DFMT_A2R10G10B10); // NOTE: this is a hack to use DXGI R10G10B10A2_UNORM
+        } else {
 			rt_secondVP.create(r2_RT_secondVP, w, h, D3DFMT_A8R8G8B8, 1); //--#SM+#-- +SecondVP+
-			rt_ui_pda.create(r2_RT_ui, w, h, D3DFMT_A8R8G8B8);
-		}
+            rt_ui_pda.create(r2_RT_ui, w_target, h_target, D3DFMT_A8R8G8B8);
+        }
 
 		if (ps_r4_atlas)
 		{
@@ -599,12 +605,22 @@ CRenderTarget::CRenderTarget()
 		rt_pp_bloom.create(r2_RT_pp_bloom, w, h, D3DFMT_A8R8G8B8);
 
 		// Screen Space Shaders Stuff
-		rt_ssfx_taa.create(r2_RT_ssfx_taa, w, h, D3DFMT_A16B16G16R16F, SampleCount); // Temp RT
+        //
+        // Buffers at Target resolution
+        rt_sceneFinal.create(r2_RT_sceneFinal, w_target, h_target, RImplementation.o.dx11_hdr10 ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8, 1);
+        rt_sceneAA.create(r2_RT_sceneAA, w_target, h_target, RImplementation.o.dx11_hdr10 ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8, 1, true); // UAV ( Upscalers Output )
 
-		if (RImplementation.o.dx11_hdr10)
-			rt_ssfx_prev_frame.create(r2_RT_ssfx_prev_frame, w, h, D3DFMT_A16B16G16R16F); // Temp RT
-		else
-			rt_ssfx_prev_frame.create(r2_RT_ssfx_prev_frame, w, h, D3DFMT_A8R8G8B8); // Temp RT
+        rt_upscaled_pos.create(r2_RT_upscaled_pos, w_target, h_target, D3DFMT_A16B16G16R16F);
+        rt_upscaled_heat.create(r2_RT_upscaled_heat, w_target, h_target, D3DFMT_A8R8G8B8);
+        rt_upscaled_pos_pv.create(r2_RT_upscaled_pos_pv, w_target, h_target, D3DFMT_A16B16G16R16F); // Pos.xy, Depth, Heat
+        rt_upscaled_data_pv.create(r2_RT_upscaled_data_pv, w_target, h_target, D3DFMT_A8R8G8B8); // Prev HUD, MV History
+
+        rt_ssfx_3dssmask.create("$user$3dssmask", w_target, h_target, D3DFMT_L8);
+
+        {
+            rt_ssfx_taa_data.create(r2_RT_ssfx_taa_data, w_target, h_target, D3DFMT_A16B16G16R16F, SampleCount); // TAA data (MV, Depth, MV Len history)
+            rt_ssfx_taa_pv_frame.create(r2_RT_ssfx_taa_pv_frame, w, h, RImplementation.o.dx11_hdr10 ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8); // TAA Prev Frame
+        }
 
 		rt_ssfx_motion_vectors.create(r2_RT_ssfx_motion_vectors, w, h, D3DFMT_A16B16G16R16F, SampleCount); // HUD mask & Velocity buffer
 		
@@ -613,6 +629,7 @@ CRenderTarget::CRenderTarget()
 		rt_ssfx_temp2.create(r2_RT_ssfx_temp2, w, h, D3DFMT_A8R8G8B8); // Temp RT
 		rt_ssfx_temp3.create(r2_RT_ssfx_temp3, w, h, D3DFMT_A8R8G8B8); // Temp RT
 
+        rt_ssfx_pos_special.create(r2_RT_ssfx_pos_special, w, h, D3DFMT_A16B16G16R16F, 1); // Volumetric Acc
 		rt_ssfx_accum.create(r2_RT_ssfx_accum, w, h, D3DFMT_A16B16G16R16F, SampleCount); // Volumetric Acc
 		rt_ssfx_ssr.create(r2_RT_ssfx_ssr, w, h, D3DFMT_A8R8G8B8); // SSR Acc
 		rt_ssfx_water.create(r2_RT_ssfx_water, w, h, D3DFMT_A8R8G8B8); // Water Acc
@@ -649,7 +666,13 @@ CRenderTarget::CRenderTarget()
 		rt_ssfx_volumetric.create(r2_RT_ssfx_volumetric, w / 8.0f, h / 8.0f, D3DFMT_A16B16G16R16F); // Volumetric
 		rt_ssfx_volumetric_tmp.create(r2_RT_ssfx_volumetric_tmp, w / 8.0f, h / 8.0f, D3DFMT_A16B16G16R16F); // Volumetric
 		rt_ssfx_rain.create(r2_RT_ssfx_rain, w / 8.0f, h / 8.0f, D3DFMT_A8R8G8B8); // Rain refraction buffer
-		rt_ssfx_water_waves.create(r2_RT_ssfx_water_waves, 512, 512, D3DFMT_A8R8G8B8); // Water Waves
+        rt_ssfx_rain_ripples_prev.create(r2_RT_ssfx_rain_ripples_prev, 512, 512, D3DFMT_G16R16F, 1); // Rain ripples
+        rt_ssfx_rain_ripples.create(r2_RT_ssfx_rain_ripples, 512, 512, D3DFMT_A16B16G16R16F, -1); // Rain ripples
+        rt_ssfx_terrain_height.create(r2_RT_ssfx_terrain_h, 2048, 2048, D3DFMT_A8R8G8B8, -1); // Height data x 4 (Mipmaps)
+
+        rt_ssfx_water_waves.create(r2_RT_ssfx_water_waves, 256, 256, D3DFMT_A8R8G8B8, -1); // Water Waves ( Mipmaps )
+        rt_ssfx_water_waves_tmp.create(r2_RT_ssfx_water_waves_tmp, 256, 256, D3DFMT_A8R8G8B8, 1); // Water Waves temp
+
 
 		rt_ssfx_prevPos.create(r2_RT_ssfx_prevPos, w, h, D3DFMT_A16B16G16R16F, SampleCount);
 
@@ -702,6 +725,7 @@ CRenderTarget::CRenderTarget()
 	s_occq.create(b_occq, "r2\\occq");
 
 	// Screen Space Shaders Stuff
+    s_ssfx_special_pos.create("ssfx_special_pos"); // Special Pos buffer ( No HUD POS, POS and MAT_ID )
 	s_ssfx_fog_scattering.create(b_ssfx_fog_scattering, "ssfx_fog_scattering"); // SSS Fog Scattering
 	s_ssfx_motion_blur.create(b_ssfx_motion_blur, "ssfx_motion_blur"); // SSS Motion Blur
 	s_ssfx_taa.create(b_ssfx_taa, "ssfx_taa"); // SSS TAA
@@ -716,10 +740,17 @@ CRenderTarget::CRenderTarget()
 	s_ssfx_volumetric_blur.create(b_ssfx_volumetric_blur, "ssfx_volumetric_blur"); // Volumetric Blur
 	
 	s_ssfx_water_ssr.create("ssfx_water_ssr"); // Water SSR
-	s_ssfx_water.create("ssfx_water"); // Water
+	//s_ssfx_water.create("ssfx_water"); // Water
 	s_ssfx_water_blur.create(b_ssfx_water_blur, "ssfx_water_blur"); // Water
 
 	s_ssfx_ao.create(b_ssfx_ao, "ssfx_ao"); // SSR
+
+    s_ssfx_3dss_mask.create("ssfx_3dss_mask");
+    s_ssfx_3dss_edge.create("ssfx_3dss_border");
+    s_ssfx_dlss.create(b_ssfx_dlss, "ssfx_upscale_pos"); // DLSS
+
+    if (RImplementation.o.ssfx_ice)
+        s_ssfx_ice.create("ssfx_ice"); // Ice Shader
 
 	// SSS 23: Deprecated
 	/*string32 cskin_buffer;
@@ -739,6 +770,20 @@ CRenderTarget::CRenderTarget()
 
 		u32 size = RImplementation.o.smapsize;
 		rt_smap_depth.create(r2_RT_smap_depth, size, size, depth_format);
+
+        if (RImplementation.o.ssfx_core)
+        {
+            LPCSTR smap_name[] = { r2_RT_sun_smap_depth0, r2_RT_sun_smap_depth1, r2_RT_sun_smap_depth2 };
+
+            for (int i = 0; i < 3; ++i)
+            {
+                int ResFactor = size;
+                if (ps_ssfx_sun_resolution[i] > 0)
+                    ResFactor = std::min(4096, std::max(512, int(ps_ssfx_sun_resolution[i])));
+
+                rt_sun_smap_depth[i].create(smap_name[i], ResFactor, ResFactor, depth_format);
+            }
+        }
 
 		if (RImplementation.o.dx10_minmax_sm)
 		{
@@ -1328,10 +1373,12 @@ CRenderTarget::CRenderTarget()
 	for (ref_rt* rt : {&rt_Position, &rt_MSAADepth, &rt_tempzb, &rt_Color, &rt_Accumulator,
 		&rt_Accumulator_temp, &rt_Generic_0, &rt_Generic_1, &rt_Generic, &rt_fakescope, &rt_Heat,
 		&rt_Generic_temp, &rt_dof, &rt_secondVP, &rt_ui_pda, &rt_sunshafts_0, &rt_sunshafts_1, &rt_pp_bloom,
-		&rt_ssfx_taa, &rt_ssfx_prev_frame, &rt_ssfx_motion_vectors, &rt_ssfx, &rt_ssfx_temp, &rt_ssfx_temp2,
-		&rt_ssfx_temp3, &rt_ssfx_accum, &rt_ssfx_ssr, &rt_ssfx_water, &rt_ssfx_ao, &rt_ssfx_il, &rt_ssfx_sss,
+		&rt_ssfx_taa_data, &rt_ssfx_taa_pv_frame, &rt_ssfx_motion_vectors, &rt_ssfx, &rt_ssfx_temp, &rt_ssfx_temp2,
+		&rt_ssfx_temp3, &rt_ssfx_pos_special, &rt_ssfx_accum, &rt_ssfx_ssr, &rt_ssfx_water, &rt_ssfx_ao, &rt_ssfx_il, &rt_ssfx_sss,
 		&rt_ssfx_sss_ext, &rt_ssfx_sss_ext2, &rt_ssfx_sss_tmp, &rt_ssfx_bloom_emissive, &rt_ssfx_prevPos,
-		&rt_Generic_0_r, &rt_Generic_1_r, &rt_Generic_2, &rt_smaa_edgetex, &rt_smaa_blendtex, &rt_ssao_temp})
+		&rt_Generic_0_r, &rt_Generic_1_r, &rt_Generic_2, &rt_smaa_edgetex, &rt_smaa_blendtex, &rt_ssao_temp,
+		&rt_sceneFinal, &rt_sceneAA, &rt_upscaled_pos, &rt_upscaled_heat, &rt_upscaled_pos_pv,
+		&rt_upscaled_data_pv, &rt_ssfx_3dssmask})
 		vr_register_screen_target(*rt, 1);
 	for (ref_rt* rt : {&rt_HDR10_HalfRes[0], &rt_HDR10_HalfRes[1], &rt_blur_h_2, &rt_blur_2, &rt_ssfx_bloom1,
 		&rt_ssfx_bloom_tmp2})
@@ -1513,19 +1560,45 @@ bool CRenderTarget::vr_make_twins(u32 size)
 	if (vr_twin_size == size) return true;
 	// A size that failed is not retried (and logged) every scope frame.
 	if (vr_twin_failed == size) return false;
-	vr_release_twins();
-	for (auto& target : vr_screen_targets)
+	if (vr_twin_building != size)
 	{
+		// The current set is kept for a step back; a set only partly made
+		// for another size is let go.
+		if (vr_twin_size) vr_park_twins();
+		else
+			for (auto& target : vr_screen_targets) vr_release_twin(target);
+		vr_twin_size = 0;
+		if (vr_unpark_twins(size))
+		{
+			vr_twin_size = size;
+			return true;
+		}
+		vr_twin_building = size;
+		vr_twin_next = 0;
+	}
+	// Made a few targets per scope frame: all of them at once (about fifty,
+	// with their views) stalled the first frame through a scope, and each
+	// size step, by tens of ms. Meanwhile the view renders at eye size, as
+	// when a twin cannot be made: the same picture, at more GPU cost for
+	// those few frames.
+	const size_t per_frame = 8;
+	const size_t end = std::min<size_t>(vr_twin_next + per_frame, vr_screen_targets.size());
+	for (; vr_twin_next < end; ++vr_twin_next)
+	{
+		auto& target = vr_screen_targets[vr_twin_next];
 		const u32 twin_size = _max(1u, size / target.divisor);
 		if (!vr_create_twin(target, twin_size, twin_size))
 		{
 			Msg("! [VR] scope view: no %ux%u twin for %s; rendering it at eye size", twin_size, twin_size,
 				target.rt->_get()->cName.c_str());
-			vr_release_twins();
+			for (auto& made : vr_screen_targets) vr_release_twin(made);
+			vr_twin_building = 0;
 			vr_twin_failed = size;
 			return false;
 		}
 	}
+	if (vr_twin_next < vr_screen_targets.size()) return false;
+	vr_twin_building = 0;
 	vr_twin_size = size;
 	// A screen-sized target missing from the list above keeps its full size
 	// while the rest shrink: name any (a new or third-party effect), once.
@@ -1551,7 +1624,57 @@ void CRenderTarget::vr_release_twins()
 {
 	VERIFY(!vr_twins_in);
 	for (auto& target : vr_screen_targets) vr_release_twin(target);
-	vr_twin_size = 0;
+	for (auto& set : vr_twin_sets)
+		for (auto& twin : set.twins) vr_release_twin(twin);
+	vr_twin_sets.clear();
+	vr_twin_size = vr_twin_building = 0;
+	vr_twin_next = 0;
+}
+
+void CRenderTarget::vr_park_twins()
+{
+	VERIFY(!vr_twins_in && vr_twin_size);
+	VrTwinSet set;
+	set.size = vr_twin_size;
+	set.used = Device.dwFrame;
+	set.twins.resize(vr_screen_targets.size());
+	for (size_t n = 0; n < vr_screen_targets.size(); ++n)
+	{
+		VrScreenTarget& from = vr_screen_targets[n];
+		VrScreenTarget& to = set.twins[n];
+		to = from;
+		from.surface = nullptr; from.texture_surface = nullptr;
+		from.rtv = nullptr; from.dsv = nullptr; from.uav = nullptr; from.srv = nullptr;
+		from.width = from.height = 0;
+	}
+	vr_twin_sets.push_back(std::move(set));
+	// Past the kept count: the least recently used set goes.
+	while (vr_twin_sets.size() > vr_twin_sets_kept)
+	{
+		auto oldest = std::min_element(vr_twin_sets.begin(), vr_twin_sets.end(),
+			[](const VrTwinSet& a, const VrTwinSet& b) { return a.used < b.used; });
+		for (auto& twin : oldest->twins) vr_release_twin(twin);
+		vr_twin_sets.erase(oldest);
+	}
+}
+
+bool CRenderTarget::vr_unpark_twins(u32 size)
+{
+	for (auto set = vr_twin_sets.begin(); set != vr_twin_sets.end(); ++set)
+	{
+		if (set->size != size || set->twins.size() != vr_screen_targets.size()) continue;
+		for (size_t n = 0; n < vr_screen_targets.size(); ++n)
+		{
+			VrScreenTarget& to = vr_screen_targets[n];
+			const VrScreenTarget& from = set->twins[n];
+			to.surface = from.surface; to.texture_surface = from.texture_surface;
+			to.rtv = from.rtv; to.dsv = from.dsv; to.uav = from.uav; to.srv = from.srv;
+			to.width = from.width; to.height = from.height;
+		}
+		vr_twin_sets.erase(set);
+		return true;
+	}
+	return false;
 }
 
 void CRenderTarget::vr_swap_twins()
@@ -1626,6 +1749,11 @@ bool CRenderTarget::vr_scope_begin(u32 size)
 	// equals it outside the scope's view.
 	vr_saved_size[0] = Device.dwWidth; vr_saved_size[1] = Device.dwHeight;
 	vr_saved_half[0] = Device.fWidth_2; vr_saved_half[1] = Device.fHeight_2;
+	// The renderer takes the size from these at the start of each view, and
+	// the post chain switches between them.
+	vr_saved_target[0] = Device.Target_Width; vr_saved_target[1] = Device.Target_Height;
+	vr_saved_target[2] = Device.Real_Width; vr_saved_target[3] = Device.Real_Height;
+	Device.Target_Width = Device.Target_Height = Device.Real_Width = Device.Real_Height = size;
 	Device.dwWidth = Device.dwHeight = dwWidth = dwHeight = size;
 	Device.fWidth_2 = Device.fHeight_2 = float(size / 2);
 	return true;
@@ -1637,6 +1765,8 @@ void CRenderTarget::vr_scope_end()
 	vr_swap_twins();
 	Device.dwWidth = dwWidth = vr_saved_size[0]; Device.dwHeight = dwHeight = vr_saved_size[1];
 	Device.fWidth_2 = vr_saved_half[0]; Device.fHeight_2 = vr_saved_half[1];
+	Device.Target_Width = vr_saved_target[0]; Device.Target_Height = vr_saved_target[1];
+	Device.Real_Width = vr_saved_target[2]; Device.Real_Height = vr_saved_target[3];
 }
 
 void CRenderTarget::phase_ui_3d_icons_postprocess()
@@ -1750,6 +1880,8 @@ CRenderTarget::~CRenderTarget()
 	xr_delete(b_smaa);
 
 	// [ SSS Stuff ]
+    g_FSR3Wrapper.Destroy(); // FSR
+    xr_delete(b_ssfx_dlss); // DLSS
 	xr_delete(b_ssfx_fog_scattering); // SSS MotionBlur
 	xr_delete(b_ssfx_motion_blur); // SSS MotionBlur
 	xr_delete(b_ssfx_taa); // SSS TAA

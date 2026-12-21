@@ -69,6 +69,14 @@ struct HUD_SOUND_ITEM
 class HUD_SOUND_COLLECTION
 {
 public:
+	HUD_SOUND_COLLECTION() = default;
+	// moving keeps the items where they are, so their active sound pointers stay valid when a vector grows
+	HUD_SOUND_COLLECTION(HUD_SOUND_COLLECTION&& other) noexcept
+		: m_alias(other.m_alias), m_layer_file(other.m_layer_file), m_sound_items(std::move(other.m_sound_items))
+	{
+	}
+	// erase() moves the later layers down: this one's own sounds go first
+	HUD_SOUND_COLLECTION& operator=(HUD_SOUND_COLLECTION&& other) noexcept;
 	~HUD_SOUND_COLLECTION();
 	shared_str m_alias; //Alundaio: For use when it's part of a layered Collection
 	shared_str m_layer_file; // the file a layer plays (layered collections)
@@ -89,7 +97,8 @@ public:
 //Alundaio:
 class HUD_SOUND_COLLECTION_LAYERED
 {
-	xr_vector<HUD_SOUND_COLLECTION> m_sound_items;
+	// std::vector moves layers as it grows, xalloc can only copy them
+	std::vector<HUD_SOUND_COLLECTION> m_sound_items;
 public:
 	~HUD_SOUND_COLLECTION_LAYERED();
 	HUD_SOUND_ITEM* FindSoundItem(LPCSTR alias, bool b_assert);
@@ -100,6 +109,7 @@ public:
 	void LoadSound(LPCSTR section, LPCSTR line, LPCSTR alias, bool exclusive = false, int type = sg_SourceType);
 	void LoadSound(CInifile const* ini, LPCSTR section, LPCSTR line, LPCSTR alias, bool exclusive = false,
 	               int type = sg_SourceType);
+	void UnLoadSound(LPCSTR alias);
 	void SetPosition(LPCSTR alias, const Fvector& pos);
 	void UpdateAllSoundsPositions(const Fvector& P);
 	// VR: drops the layers of a sound whose file names a hand-worked action

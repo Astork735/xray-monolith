@@ -87,6 +87,7 @@ public:
 		std::swap(pSurface, surface);
 		std::swap(m_pSRView, view);
 	}
+	void								view_set(ID3DBaseTexture* surf, ID3DShaderResourceView* view);
 #endif	//	USE_DX10
 
 private:

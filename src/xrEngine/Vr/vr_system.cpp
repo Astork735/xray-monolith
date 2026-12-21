@@ -57,7 +57,6 @@ bool CVrSystem::CreateInstance()
     bool d3d11 = false;
     m_depth_extension = m_hp_extension = false;
     m_body_extension = m_fidelity_extension = false;
-    m_visibility_mask_extension = false;
     for (const auto& extension : extensions)
     {
         if (!strcmp(extension.extensionName, XR_KHR_D3D11_ENABLE_EXTENSION_NAME)) d3d11 = true;
@@ -68,18 +67,15 @@ bool CVrSystem::CreateInstance()
         // Optional: Meta body tracking (Virtual Desktop's VDXR forwards it).
         if (!strcmp(extension.extensionName, XR_FB_BODY_TRACKING_EXTENSION_NAME)) m_body_extension = true;
         if (!strcmp(extension.extensionName, XR_META_BODY_TRACKING_FIDELITY_EXTENSION_NAME)) m_fidelity_extension = true;
-        // Optional: the area of each eye the lenses hide.
-        if (!strcmp(extension.extensionName, XR_KHR_VISIBILITY_MASK_EXTENSION_NAME)) m_visibility_mask_extension = true;
     }
     m_fidelity_extension = m_fidelity_extension && m_body_extension;
     if (!d3d11) { Msg("! [VR] runtime lacks XR_KHR_D3D11_enable"); return false; }
-    const char* enabled[6] = {XR_KHR_D3D11_ENABLE_EXTENSION_NAME};
+    const char* enabled[5] = {XR_KHR_D3D11_ENABLE_EXTENSION_NAME};
     uint32_t enabled_count = 1;
     if (m_depth_extension) enabled[enabled_count++] = XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME;
     if (m_hp_extension) enabled[enabled_count++] = XR_EXT_HP_MIXED_REALITY_CONTROLLER_EXTENSION_NAME;
     if (m_body_extension) enabled[enabled_count++] = XR_FB_BODY_TRACKING_EXTENSION_NAME;
     if (m_fidelity_extension) enabled[enabled_count++] = XR_META_BODY_TRACKING_FIDELITY_EXTENSION_NAME;
-    if (m_visibility_mask_extension) enabled[enabled_count++] = XR_KHR_VISIBILITY_MASK_EXTENSION_NAME;
     XrInstanceCreateInfo info{XR_TYPE_INSTANCE_CREATE_INFO};
     info.enabledExtensionCount = enabled_count; info.enabledExtensionNames = enabled;
     info.applicationInfo.apiVersion = XR_API_VERSION_1_0;
@@ -95,8 +91,6 @@ bool CVrSystem::CreateInstance()
     // (VDXR), not through SteamVR.
     Msg("* [VR] body tracking (XR_FB_body_tracking): %s%s", m_body_extension ? "available" : "not offered by this runtime",
         m_body_extension && m_fidelity_extension ? ", high fidelity offered" : "");
-    if (m_visibility_mask_extension) m_visibility_mask_extension = vr::LoadOpenXRVisibilityMask(m_instance);
-    if (!m_visibility_mask_extension) Msg("* [VR] visibility mask (XR_KHR_visibility_mask): not offered by this runtime");
     return true;
 }
 // Frames are submitted with opaque composition: the game's world fills the
@@ -187,7 +181,6 @@ bool CVrSystem::Initialize(ID3D11Device* device)
     // Optional: without it the compositor reprojects colour only.
     if (m_depth_extension && !vr::CreateDepthSwapchains(m_session, Width(), Height(), m_depth))
         m_depth_extension = false;
-    for (int eye = 0; eye < 2; ++eye) QueryVisibilityMask(eye);
     m_start_time = GetTickCount64();
     // Polling frames (including empty ones) lets runtimes progress to VISIBLE.
     while (!m_lost && m_state != XR_SESSION_STATE_VISIBLE && m_state != XR_SESSION_STATE_FOCUSED &&
@@ -282,12 +275,6 @@ void CVrSystem::Shutdown()
     m_body.Destroy();
     m_body.ResetAvailability();
     m_body_extension = m_fidelity_extension = false;
-    m_visibility_mask_extension = false;
-    for (int eye = 0; eye < 2; ++eye)
-    {
-        m_mask_vertices[eye].clear(); m_mask_indices[eye].clear();
-        m_mask_report[eye] = false; m_mask_share[eye] = -1.f;
-    }
     m_floor_valid = false;
     VrInput::Get().Shutdown();
     if (destroy)
@@ -361,53 +348,6 @@ void CVrSystem::HandleSessionStateChanged(const XrEventDataSessionStateChanged& 
         m_lost = true; m_session_running = false;
     }
 }
-void CVrSystem::QueryVisibilityMask(int eye)
-{
-    m_mask_vertices[eye].clear(); m_mask_indices[eye].clear();
-    m_mask_report[eye] = false; m_mask_share[eye] = -1.f;
-    if (!m_visibility_mask_extension || !m_session || !xrGetVisibilityMaskKHR) return;
-    // Two calls: the counts, then the triangles. A failure only leaves the
-    // mask unknown; it never ends the session.
-    const auto config = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-    const auto type = XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR;
-    XrVisibilityMaskKHR mask{XR_TYPE_VISIBILITY_MASK_KHR};
-    XrResult result = xrGetVisibilityMaskKHR(m_session, config, uint32_t(eye), type, &mask);
-    std::vector<XrVector2f> vertices(XR_SUCCEEDED(result) ? mask.vertexCountOutput : 0);
-    std::vector<uint32_t> indices(XR_SUCCEEDED(result) ? mask.indexCountOutput : 0);
-    if (XR_SUCCEEDED(result) && !vertices.empty() && !indices.empty())
-    {
-        mask.vertexCapacityInput = uint32_t(vertices.size()); mask.vertices = vertices.data();
-        mask.indexCapacityInput = uint32_t(indices.size()); mask.indices = indices.data();
-        result = xrGetVisibilityMaskKHR(m_session, config, uint32_t(eye), type, &mask);
-        // On success the counts are within the capacities given.
-        vertices.resize(XR_SUCCEEDED(result) ? mask.vertexCountOutput : 0);
-        indices.resize(XR_SUCCEEDED(result) ? mask.indexCountOutput : 0);
-    }
-    if (XR_FAILED(result))
-    {
-        Msg("! [VR] visibility mask: eye %d not available (%s)", eye, vr::ResultToString(result));
-        return;
-    }
-    m_mask_vertices[eye].reserve(vertices.size());
-    for (const auto& vertex : vertices) m_mask_vertices[eye].push_back({vertex.x, vertex.y});
-    m_mask_indices[eye] = indices;
-    m_mask_report[eye] = true;
-}
-void CVrSystem::ReportVisibilityMask()
-{
-    for (int eye = 0; eye < 2; ++eye)
-    {
-        if (!m_mask_report[eye]) continue;
-        m_mask_report[eye] = false;
-        const XrFovf& fov = m_views[eye].fov;
-        const auto& vertices = m_mask_vertices[eye];
-        const auto& indices = m_mask_indices[eye];
-        m_mask_share[eye] = vr::HiddenImageShare(vertices.data(), vertices.size(), indices.data(), indices.size(),
-            tanf(fov.angleLeft), tanf(fov.angleRight), tanf(fov.angleDown), tanf(fov.angleUp));
-        Msg("* [VR] visibility mask: eye %d, %u triangles, %.1f%% of the image hidden", eye,
-            unsigned(indices.size() / 3), m_mask_share[eye] * 100.f);
-    }
-}
 void CVrSystem::PollEvents()
 {
     if (!m_instance || m_lost) return;
@@ -425,13 +365,6 @@ void CVrSystem::PollEvents()
             const auto& change = *reinterpret_cast<XrEventDataReferenceSpaceChangePending*>(&event);
             const auto type = m_view_space == m_stage_space ? XR_REFERENCE_SPACE_TYPE_STAGE : XR_REFERENCE_SPACE_TYPE_LOCAL;
             if (change.session == m_session && change.referenceSpaceType == type) m_space_change_time = change.changeTime;
-        }
-        else if (event.type == XR_TYPE_EVENT_DATA_VISIBILITY_MASK_CHANGED_KHR)
-        {
-            const auto& change = *reinterpret_cast<XrEventDataVisibilityMaskChangedKHR*>(&event);
-            if (change.session == m_session && change.viewConfigurationType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO &&
-                change.viewIndex < 2)
-                QueryVisibilityMask(int(change.viewIndex));
         }
         if (m_lost) break;
     }
@@ -469,7 +402,6 @@ bool CVrSystem::UpdateTracking()
     const XrResult result = xrLocateViews(m_session, &info, &state, 2, &count, m_views);
     const XrViewStateFlags valid = XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
     m_views_valid = Check(result, "xrLocateViews") && count == 2 && (state.viewStateFlags & valid) == valid;
-    if (m_views_valid && (m_mask_report[0] || m_mask_report[1])) ReportVisibilityMask();
     XrSpaceLocation head{XR_TYPE_SPACE_LOCATION};
     if (m_views_valid)
         m_views_valid = Check(xrLocateSpace(m_head_space, m_view_space, info.displayTime, &head), "locate head") &&
@@ -728,12 +660,6 @@ bool CVrSystem::AcquireUi()
 ID3D11RenderTargetView* CVrSystem::UiTarget() const
 {
     return m_ui_ready ? m_ui.views[m_ui.acquired_index] : nullptr;
-}
-ID3D11Texture2D* CVrSystem::MirrorTexture() const
-{
-    // Only expose images while they are acquired and waited, never after release.
-    if (m_ui_ready) return m_ui.images[m_ui.acquired_index].texture;
-    return nullptr;
 }
 bool CVrSystem::RenderScene(VrEyeRenderFn render, void* user)
 {

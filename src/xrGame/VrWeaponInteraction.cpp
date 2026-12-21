@@ -3,6 +3,7 @@
 #include "VrWeaponPose.h"
 #include "VrReloadDerivation.h"
 #include "VrSupportAction.h"
+#include "VrRecoil.h"
 #include "VrWeaponNames.h"
 #include "VrBodySlots.h"
 #include "VrSaveLedger.h"
@@ -623,6 +624,51 @@ void CVrWeaponInteraction::DecayRecoil() const
     m_recoil_pitch*=keep; m_recoil_yaw*=keep; m_recoil_back*=keep;
 }
 
+namespace
+{
+// [vr_ballistics] in configs\vr\vr_weapon_mechanics.ltx, read once: an ammo
+// section prefix = bullet g, powder g, muzzle m/s (or recoilless).
+const std::vector<vr::BallisticsEntry>& BallisticsTable()
+{
+    static std::vector<vr::BallisticsEntry> table;
+    static bool loaded=false;
+    if (loaded) return table;
+    loaded=true;
+    CInifile* ini=VrMechanicsOverrides();
+    if (!ini || !ini->section_exist("vr_ballistics")) return table;
+    for (const CInifile::Item& item:ini->r_section("vr_ballistics").Data)
+    {
+        vr::BallisticsEntry entry;
+        entry.prefix=item.first.c_str();
+        if (!item.second.size() || !vr::ParseBallistics(item.second.c_str(),entry.load))
+        {
+            Msg("! [VR recoil] vr_weapon_mechanics.ltx [vr_ballistics] %s: not \"bullet g, powder g, m/s\" or "
+                "recoilless; the game's data is used",entry.prefix.c_str());
+            continue;
+        }
+        table.push_back(entry);
+    }
+    Msg("* [VR recoil] %u calibres' real loads from vr_weapon_mechanics.ltx",unsigned(table.size()));
+    return table;
+}
+}
+float CVrWeaponInteraction::BoreHeight()
+{
+    // The bore at the muzzle above the middle of the butt: the weapon's
+    // rearmost 2 cm of mesh (no magazine, shells or attachments).
+    const xr_vector<Fvector>& cloud=m_model_data.cloud;
+    if (cloud.empty() || m_profile.muzzle.square_magnitude()<EPS_S) return 0.f;
+    if (m_rise_cloud==cloud.data()) return m_bore_height;
+    m_rise_cloud=cloud.data();
+    float rear=FLT_MAX;
+    for (const Fvector& p:cloud) rear=_min(rear,p.z);
+    float low=FLT_MAX, high=-FLT_MAX;
+    for (const Fvector& p:cloud)
+        if (p.z<=rear+0.02f) { low=_min(low,p.y); high=_max(high,p.y); }
+    m_bore_height=low<=high ? m_profile.muzzle.y-0.5f*(low+high) : 0.f;
+    return m_bore_height;
+}
+
 void CVrWeaponInteraction::OnShot()
 {
     // 120% of the setting is the base kick (the setting 1 kicks as 1.5 did).
@@ -631,16 +677,20 @@ void CVrWeaponInteraction::OnShot()
     DecayRecoil();
     // The kick is the free-recoil velocity of the weapon and the hand moving
     // with it, against an AK74's: the shot's impulse over their mass.
-    // - Impulse: the bullet's momentum plus the propellant gas's (leaving at
-    //   about 1.6 times the muzzle velocity) is 0.55-0.8 of the cartridge's
-    //   mass times the muzzle velocity; that share is taken as constant and
-    //   cancels against the reference. Both come from the game's data, for
-    //   any ammo and weapon pack: the cartridge's mass is its box's weight
-    //   over the box size, the muzzle velocity the weapon's bullet_speed
-    //   (not × the ammo's k_bullet_speed, which GBOOBS uses as a gameplay
-    //   speed-up of 1.5-1.9). Reference 5.45x39: 10.2 g at 880 m/s.
+    // - Impulse: the bullet's momentum plus the propellant gas's
+    //   (vr::ShotImpulse), from the calibre's real load in the override
+    //   ltx's [vr_ballistics]: the game's bullet_speed is a gameplay value
+    //   (GAMMA: 9x39 at 500 m/s, subsonic in reality; buckshot at 200-340),
+    //   and a cartridge's whole mass counts its case (a rifle round's
+    //   bullet and powder are half of it, a shotshell's three quarters).
+    //   A calibre the table does not name: the cartridge's mass (its box's
+    //   weight over the box size) times the weapon's bullet_speed, against
+    //   5.45x39's 10.2 g at 880 m/s. A recoilless launcher kicks least.
     // - Mass: the weapon's weight plus about 1 kg of hand and forearm that
     //   recoil with it; reference 3.3 + 1 kg.
+    // - A muzzle brake (an override's muzzle_brake) takes its share off.
+    // - The climb: the bore's height above the butt is the lever the shot
+    //   turns the weapon by (vr::RiseFactor), measured on the model.
     // Supported: an AK74 kicks 1.2 degrees, a PM about 1.3, an SVD 2.0, a
     // 12-gauge 2.1. Without the support hand on it a weapon kicks harder, the
     // more so the longer it is (the lever on the wrist): a pistol 20% more,
@@ -658,10 +708,20 @@ void CVrWeaponInteraction::OnShot()
         const float weight=READ_IF_EXISTS(pSettings,r_float,ammo,"inv_weight",0.f);
         if (box>=1.f && weight>0.f) cartridge=clampr(weight/box,0.002f,0.25f);
     }
-    const float velocity=m_weapon.GetBulletSpeed()>1.f ? clampr(m_weapon.GetBulletSpeed(),100.f,2000.f) : ref_velocity;
-    const float calibre=cartridge*velocity/(ref_cartridge*ref_velocity);
+    float velocity=m_weapon.GetBulletSpeed()>1.f ? clampr(m_weapon.GetBulletSpeed(),100.f,2000.f) : ref_velocity;
+    float calibre=cartridge*velocity/(ref_cartridge*ref_velocity);
+    const vr::BallisticsEntry* load=*ammo ? vr::FindBallistics(BallisticsTable(),ammo) : nullptr;
+    if (load)
+    {
+        calibre=vr::ShotImpulse(load->load)/vr::ReferenceImpulse();
+        cartridge=load->load.bullet;
+        velocity=load->load.velocity;
+    }
+    calibre*=1.f-m_mechanics.muzzle_brake;
     const float mass=(ref_mass+coupled_mass)/(_max(m_weapon.Weight(),0.3f)+coupled_mass);
     const bool two_handed=!Handgun();
+    // Handguns have no butt: their climb stays as it was.
+    const float rise=two_handed ? vr::RiseFactor(BoreHeight()) : 1.f;
     float length=0.f;
     if (IRenderVisual* visual=m_weapon.Visual())
     {
@@ -675,12 +735,14 @@ void CVrWeaponInteraction::OnShot()
     // Extreme data (a mod's box weights, an anti-materiel rifle) within
     // 0.15 to 5 AK74s; the climb caps below still apply.
     const float kick=clampr(calibre*mass,0.15f,5.f)*hands*(m_weapon.IsSilencerAttached() ? 0.85f : 1.f);
-    const float up=scale*deg2rad(1.5f)*kick;
+    const float up=scale*deg2rad(1.5f)*kick*rise;
     if (vr::ContactDebug()>0)
-        Msg("* [VR recoil] %s: %s, %s, length %.2f m, cartridge %.1f g at %.0f m/s (impulse x%.2f), "
-            "weight x%.2f, hands x%.2f, kick %.2f, climb %.1f deg",
+        Msg("* [VR recoil] %s: %s, %s, length %.2f m, %s %.1f g at %.0f m/s (impulse x%.2f%s), "
+            "weight x%.2f, hands x%.2f, kick %.2f, bore %.0f mm above the butt (rise x%.2f), climb %.1f deg",
             m_profile.section.c_str(),two_handed ? "two-handed" : "one-handed",
-            m_supporting ? "supported" : "one hand",length,cartridge*1000.f,velocity,calibre,mass,hands,kick,rad2deg(up));
+            m_supporting ? "supported" : "one hand",length,load ? (load->load.recoilless ? "recoilless" : "bullet") :
+            "cartridge",cartridge*1000.f,velocity,calibre,load ? ", real load" : ", game data",mass,hands,kick,
+            BoreHeight()*1000.f,rise,rad2deg(up));
     const bool unsteady=!m_supporting && two_handed;
     const float aside=scale*deg2rad(unsteady ? 0.7f : 0.4f)*kick*::Random.randF(-1.f,1.f);
     m_recoil_settle=unsteady ? 5.f : m_supporting ? 14.f : 12.f;
@@ -1697,7 +1759,31 @@ void CVrWeaponInteraction::JudgeAuthoredHand(bool right_index, const Fvector& ri
         // Kiparis's, a FAL's measured grip was 10-27 cm off the hand).
         if (right_index && m_profile.trigger_point)
         {
-            m_hands.index_trigger=right_index_tip.distance_to(*m_profile.trigger_point);
+            // The finger in line with the trigger but short of it (GAMMA's
+            // TOZ-66, wpn_bm16*: the arms animation holds the hand 12.7 cm
+            // behind the trigger, the fingertip 30 mm short of it): the hand
+            // slides forward along the bore until the finger meets it, so the
+            // weapon sits that much further back in the real hand. Along the
+            // bore only, and only with the finger within 2.5 cm of the
+            // trigger's line: a trigger point found above the real trigger
+            // (a Type 63's, 64 mm) never lifts the hand off the grip.
+            Fvector tip=right_index_tip;
+            {
+                Fvector to; to.sub(*m_profile.trigger_point,tip);
+                const float across=_sqrt(to.x*to.x+to.y*to.y);
+                if (to.z>0.012f && to.z<=0.05f && across<=0.025f)
+                {
+                    Fvector slide; slide.set(0.f,0.f,to.z-0.008f);
+                    AuthoredHandRef& hand=m_hands.authored[1];
+                    hand.palm.add(slide); hand.knuckles.add(slide);
+                    for (auto& finger:hand.finger) for (Fvector& joint:finger) joint.add(slide);
+                    m_hands.hand_in_item[1].c.add(slide);
+                    tip.add(slide);
+                    Note("the animation's index finger stops %.0f mm short of the trigger (%.0f mm across its line): "
+                        "the hand slides %.0f mm forward along the bore onto it",to.z*1000.f,across*1000.f,slide.z*1000.f);
+                }
+            }
+            m_hands.index_trigger=tip.distance_to(*m_profile.trigger_point);
             if (!m_hands.palm_trusted && m_hands.index_trigger<=0.04f)
             {
                 m_hands.palm_trusted=true;
@@ -2594,6 +2680,11 @@ void CVrWeaponInteraction::MeasureSightOption(const xr_vector<size_t>& shown, co
     }
     m_sight.front=std::max(reach,m_sight.rear+0.15f);
     if (scope) MeasureScopeOptics(shown,chosen);
+    // Its reticles load in the background now, not on the first look
+    // through it (vr_scope_lens).
+    vr_texture_prefetch(m_sight.reticle.c_str());
+    vr_texture_prefetch(m_sight.reflex.c_str());
+    if (scope) vr_texture_prefetch(m_weapon.VrScopeReticle().c_str());
     string64 power;
     if (m_sight.zoom_low>0.f)
         xr_sprintf(power,"%.1f-%.1fx (%d steps, %s focal plane)",m_sight.zoom_low,m_sight.magnification,m_sight.zoom_steps,
@@ -3588,7 +3679,6 @@ void CVrWeaponInteraction::MeasurePartMotion(IKinematics& model)
     // the part off its pivot give the axis (each moves square to it; the
     // bone's own axes, so they are never on one line), the bone's origin the
     // pivot, and the grab point's turn the opening angle.
-    LPCSTR hud=m_weapon.HudSection().c_str();
     const u16 count=model.LL_BoneCount();
     xr_vector<Fmatrix> bind;
     model.LL_GetBindTransform(bind);
@@ -3814,6 +3904,7 @@ void CVrWeaponInteraction::SyncChambers()
     for (int c=0;c<2 && live<rounds;++c) if (m_chambers[c]!=1) { m_chambers[c]=1; ++live; }
     for (int c=1;c>=0 && live>rounds;--c) if (m_chambers[c]==1) { m_chambers[c]=2; --live; }
 }
+void VrIgnorePlayerContacts(CPhysicsShell* shell); // VrHandBodies.cpp
 namespace vrwi
 {
 // A small loose box (a case, a magazine) thrown into the world from `pose`.
@@ -3832,6 +3923,7 @@ CPhysicsShell* CreateBoxShell(const Fvector& center, const Fvector& half, float 
     shell->SetAirResistance(0.002f,0.01f);
     shell->set_DynamicLimits(5.f,20.f);
     shell->SetSmall(); shell->EnableCollision();
+    VrIgnorePlayerContacts(shell);
     return shell;
 }
 }
@@ -4050,6 +4142,9 @@ void CVrWeaponInteraction::Pose(IKinematics& model, xr_vector<Fmatrix>& poses,
             m_profile.break_action && !m_chambers[0] ? m_profile.shell_bones[0].c_str() : nullptr,
             m_profile.break_action && !m_chambers[1] && m_profile.shell_bones[1]!=m_profile.shell_bones[0] ?
                 m_profile.shell_bones[1].c_str() : nullptr,
+            m_profile.break_action && !m_chambers[0] ? m_profile.shell_twins[0].c_str() : nullptr,
+            m_profile.break_action && !m_chambers[1] && m_profile.shell_twins[1]!=m_profile.shell_twins[0] ?
+                m_profile.shell_twins[1].c_str() : nullptr,
             m_profile.hidden_parts[0].c_str(),m_profile.hidden_parts[1].c_str(),
             m_profile.hidden_parts[2].c_str(),BeltHidden() ? m_profile.belt_free_bone.c_str() : nullptr,
             m_model_data.scope_hidden[0].c_str(),m_model_data.scope_hidden[1].c_str(),m_model_data.scope_hidden[2].c_str()},
@@ -4188,10 +4283,11 @@ bool CVrWeaponInteraction::CopyNativeVisibility(IKinematics& model, std::vector<
     if (!hud || hud==&model || hud->LL_BoneCount()!=count) return false;
     // Parts VR shows itself keep its state: the magazine, its rounds and
     // shells loaded by hand.
-    u16 owned[6]={BI_NONE,BI_NONE,BI_NONE,BI_NONE,BI_NONE,BI_NONE};
-    const shared_str* names[6]={&m_profile.mag_bone,&m_profile.mag_extra_bones[0],&m_profile.mag_extra_bones[1],
-        &m_profile.rounds_bone,&m_profile.shell_bones[0],&m_profile.shell_bones[1]};
-    for (int n=0;n<6;++n)
+    u16 owned[8]={BI_NONE,BI_NONE,BI_NONE,BI_NONE,BI_NONE,BI_NONE,BI_NONE,BI_NONE};
+    const shared_str* names[8]={&m_profile.mag_bone,&m_profile.mag_extra_bones[0],&m_profile.mag_extra_bones[1],
+        &m_profile.rounds_bone,&m_profile.shell_bones[0],&m_profile.shell_bones[1],
+        &m_profile.shell_twins[0],&m_profile.shell_twins[1]};
+    for (int n=0;n<8;++n)
         if (names[n]->size()) owned[n]=model.LL_BoneID(names[n]->c_str());
     // Nor the rounds the game hides by its ammunition count (bullet_bones: a
     // GAMMA belt shortening as it fires): VR shows its own count (Pose).
@@ -4234,7 +4330,7 @@ void CVrWeaponInteraction::PrepareParts(IKinematics& model)
     // VR moves the magazine, shells and hinged barrels itself.
     for (const shared_str* name:{&m_profile.mag_bone,&m_profile.rounds_bone,&m_profile.mag_extra_bones[0],
         &m_profile.mag_extra_bones[1],&m_profile.shell_bones[0],&m_profile.shell_bones[1],
-        &m_profile.hidden_parts[0],&m_profile.hidden_parts[1],&m_profile.hidden_parts[2],
+        &m_profile.shell_twins[0],&m_profile.shell_twins[1],&m_profile.hidden_parts[0],&m_profile.hidden_parts[1],&m_profile.hidden_parts[2],
         &m_profile.hinge_bone,&m_profile.belt_free_bone,&m_profile.part_bones[0],&m_profile.part_bones[1],
         &m_profile.part_bones[2],&m_profile.part_bones[3]})
         if (name->size())
@@ -4381,8 +4477,6 @@ void CVrWeaponInteraction::MeasureParts(IKinematics& model)
     m_model_data.trigger_bone[1]=model.LL_BoneID("trigger2");
     m_model_data.trigger_valid[0]=m_model_data.trigger_valid[1]=false;
     m_break_state=unsigned(m_weapon.m_magazine.size());
-    LPCSTR hud=m_weapon.HudSection().c_str();
-    (void)hud;
     std::unique_ptr<VrClipSampler> own_clips;
     VrClipSampler& clips=Clips(own_clips);
     const auto local=[&](const VrSampledClip& clip, int at, u16 id) -> Fmatrix
@@ -4536,7 +4630,6 @@ void CVrWeaponInteraction::MeasureLauncherLoad(IKinematics& model)
     m_profile.launcher_part=-1;
     m_profile.launcher_fire_grip.reset();
     m_profile.launcher_round_bone=nullptr;
-    m_profile.launcher_box_min.set(1.f,1.f,1.f); m_profile.launcher_box_max.set(-1.f,-1.f,-1.f);
     for (auto& name:m_profile.launcher_raise_bones) name=nullptr;
     const bool underbarrel=smart_cast<CWeaponMagazinedWGrenade*>(&m_weapon)!=nullptr;
     const bool rocket=!underbarrel && smart_cast<CWeaponRPG7*>(&m_weapon)!=nullptr;
@@ -4691,10 +4784,6 @@ void CVrWeaponInteraction::MeasureLauncherLoad(IKinematics& model)
         }
         m_profile.launcher_fire_grip=grip;
         Note("launcher grip at %s (%.3f %.3f %.3f)",grip_from,grip.x,grip.y,grip.z);
-        Fbox whole; whole.invalidate();
-        if (body.count) whole.merge(body.box);
-        if (own_trigger.count) whole.merge(own_trigger.box);
-        if (whole.is_valid()) { m_profile.launcher_box_min=whole.min; m_profile.launcher_box_max=whole.max; }
     }
     // The barrel: a slider part the support hand opens to load and closes to
     // fire.
@@ -4759,9 +4848,9 @@ bool CVrWeaponInteraction::LauncherClosed() const
 bool CVrWeaponInteraction::AnimatedHoldOnLauncher() const
 {
     // The animation's support hand holds the launcher itself: its fist within
-    // 6 cm of the launcher's round (GAMMA's M4 Siber idle on its M203 tube),
-    // or within 3 cm of the launcher's body (the AEK-971 idle on its GP-25,
-    // whose round sits 21 cm ahead at the muzzle).
+    // 6 cm of the launcher's round (GAMMA's M4 Siber idle on its M203 tube).
+    // The AEK-971's idle on its GP-25 needs no body test since 0.23.2: its
+    // hands are sampled from the idle matching the launcher (anm_idle_w_gl).
     if (!m_profile.launcher_load || !m_hands.authored[0].valid) return false;
     const Fvector& palm=m_hands.authored[0].palm;
     return palm.distance_to(m_profile.launcher_seat)<=0.06f;
@@ -5311,7 +5400,15 @@ void CVrWeaponInteraction::EmptyCylinder(const Fmatrix& world, float speed)
         const vr::ChamberState state=m_cylinder.chambers[c];
         if (state==vr::ChamberEmpty) continue;
         const bool round=state==vr::ChamberLive && !m_weapon.m_magazine.empty();
-        if (round) { rounds.push_back(m_weapon.m_magazine.back()); m_weapon.m_magazine.pop_back(); ++live; }
+        if (round)
+        {
+            // This chamber's own round (the list keeps no chamber order).
+            const int at=vr::PickRound(m_weapon.m_magazine,m_cylinder.RoundIn(c),
+                [](const CCartridge& cartridge) { return int(cartridge.m_LocalAmmoType); });
+            rounds.push_back(m_weapon.m_magazine[at]);
+            m_weapon.m_magazine.erase(m_weapon.m_magazine.begin()+at);
+            ++live;
+        }
         else ++spent;
         Fvector velocity=m_hand_velocity[1];
         velocity.mad(rear,speed*::Random.randF(0.8f,1.2f));
@@ -5918,7 +6015,7 @@ namespace
 // ---- Disk cache of derived measurements (appdata\vr_cache) ----------------
 // Bump when the file layout changes. Derivation changes need no bump: the key
 // carries this build's link stamp, so a rebuilt xrGame measures again.
-constexpr u32 vr_cache_format=19;
+constexpr u32 vr_cache_format=22;
 constexpr u32 vr_cache_magic=0x43445256; // "VRDC"
 enum : u32 { VrCacheMeasured=1, VrCacheHands=2, VrCacheLive=3 };
 
@@ -6171,7 +6268,7 @@ template<class A, class P> void VisitProfile(A& a, P& p)
     a(p.has_muzzle_silencer); a(p.has_muzzle2);
     a(p.launcher_grab);
     a(p.launcher_load); a(p.launcher_seat); a(p.launcher_axis); a(p.launcher_entry); a(p.launcher_part);
-    a(p.launcher_fire_grip); a(p.launcher_round_bone); a(p.launcher_box_min); a(p.launcher_box_max);
+    a(p.launcher_fire_grip); a(p.launcher_round_bone);
     a(p.cylinder); a(p.cylinder_bone); a(p.chamber_bones); a(p.chamber_tips); a(p.chamber_open);
     a(p.cylinder_open_centre); a(p.open_bones); a(p.open_local); a(p.open_rest);
     a(p.launcher_raise_bones); a(p.launcher_raise_rest); a(p.launcher_raise_up);
@@ -6180,7 +6277,7 @@ template<class A, class P> void VisitProfile(A& a, P& p)
     a(p.travel_limit); a(p.locks_on_empty);
     a(p.hand_grip_angle); a(p.hand_grip_radius); a(p.hand_grip_center); a(p.trigger_point);
     a(p.automatic); a(p.derived); a(p.break_action);
-    a(p.hinge_bone); a(p.shell_bones); a(p.hinge_parts); a(p.loose_round_visual);
+    a(p.hinge_bone); a(p.shell_bones); a(p.shell_twins); a(p.hinge_parts); a(p.loose_round_visual);
     a(p.hinge_angle); a(p.hinge_point); a(p.shell_center); a(p.shell_box_half);
     a(p.tube); a(p.loading_port); a(p.pump_grab); a(p.pump_bone); a(p.pump_travel);
     a(p.hidden_parts);
@@ -6308,7 +6405,7 @@ void CVrWeaponInteraction::SaveMeasuredToDisk() const
 #if defined(_WIN64) && _ITERATOR_DEBUG_LEVEL==0
     // A field added to one of these must be added to its visitor
     // (VisitProfile, VisitModel, VisitHands), then the size here updated.
-    static_assert(sizeof(Profile)==3232,"Profile changed: update VisitProfile");
+    static_assert(sizeof(Profile)==3208,"Profile changed: update VisitProfile");
     static_assert(sizeof(ModelMeasurements)==464,"ModelMeasurements changed: update VisitModel");
     static_assert(sizeof(SampledHands)==704,"SampledHands changed: update VisitHands");
 #endif
@@ -7032,7 +7129,10 @@ bool CVrWeaponInteraction::HolsterDistance(CActor& actor, float& distance, float
 bool CVrWeaponInteraction::WeaponReady() const
 {
     const u32 state=m_weapon.GetState();
-    return (state==CWeapon::eIdle || state==CWeapon::eMisfire) &&
+    // The bore state is the idle's: GAMMA's first-wield inspect (Doom-like
+    // weapon inspection) holds it up to 20 s, and the desktop's fire key
+    // cuts it short as the trigger does here (FireStart accepts it).
+    return (state==CWeapon::eIdle || state==CWeapon::eMisfire || state==CHUDState::eBore) &&
         m_weapon.GetNextState()==state && !m_weapon.IsPending();
 }
 bool CVrWeaponInteraction::NativeFirePending() const

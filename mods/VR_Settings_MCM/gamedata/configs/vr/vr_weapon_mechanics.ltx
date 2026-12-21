@@ -17,6 +17,7 @@
 ; has_bolt_catch, has_bolt_release, has_slide_stop, has_slide_release,
 ; supports_last_round_hold_open, has_dust_cover, handle_notch,
 ; ambidextrous_handle, open_bolt, vr_reload_supported = true | false
+; muzzle_brake = 0 to 0.8: the share of the recoil a muzzle brake takes off
 ;   (open_bolt: fires from the rear, cocked on its sear; home after the last
 ;   round until racked again. Found from where the idle or the model rests
 ;   the bolt; this names one the model does not show)
@@ -74,7 +75,8 @@
 ;                    shape (a scope on a machine gun's top cover)
 ; sight_textures     texture names of sight meshes: left out of that shape too
 ;                    (sights skinned to the cover itself)
-; Shader and texture parts match exactly; bone and ammunition parts ignore case.
+; Shader and texture parts match exactly. Bone and ammunition parts are written
+; in lower case and match a name in any case.
 
 [vr_derivation]
 spent_case_bones   = gilza, casing
@@ -102,6 +104,47 @@ grenade_pin_bones  = eka, pin, ring
 ; past the drawn barrel (GAMMA's TT-33 sets fire_point twice; the later one,
 ; wpn_body + 30 cm, is 5 cm ahead of its barrel).
 muzzle_bones       = muzzle
+
+; ---------------------------------------------------------------------------
+; Real loads for the recoil (not a weapon): an ammo section prefix = the
+; bullet's (or shot charge's) mass in grams, the powder's in grams, and the
+; muzzle velocity in m/s; or recoilless. The longest prefix an ammo section
+; starts with applies (ammo_9x19 covers ammo_9x19_fmj_bad). The shot's
+; impulse is the bullet's momentum plus the powder gas's (leaving at about
+; 1.75 times the bullet's speed), against 5.45x39 from an AK74 (5.2 N s).
+; An ammo this does not name keeps the game's data: its cartridge's weight
+; times the weapon's bullet_speed (both gameplay values in some packs).
+; Service loads, typical barrels.
+
+[vr_ballistics]
+ammo_5.45x39       = 3.4, 1.45, 880    ; 7N6
+ammo_5.56x45       = 4.0, 1.65, 900    ; M855 / SS109
+ammo_5.7x28        = 2.0, 0.4, 715     ; SS190, P90
+ammo_4.6x30        = 1.6, 0.4, 735     ; DM11, MP7
+ammo_7.62x39       = 7.9, 1.6, 715     ; 57-N-231
+ammo_7.62x51       = 9.5, 2.9, 840     ; M80
+ammo_7.62x54       = 9.6, 3.1, 830     ; LPS / 7N1
+ammo_pkm_100       = 9.6, 3.1, 825     ; 7.62x54R belt
+ammo_7.92x33       = 8.1, 1.6, 685     ; Kurz, StG 44
+ammo_9x18          = 6.1, 0.25, 315    ; 57-N-181S, PM
+ammo_9x18_pmm      = 5.6, 0.35, 420    ; 57-N-181SM
+ammo_9x19          = 8.0, 0.4, 380     ; pistol to SMG barrels
+ammo_9x21          = 6.7, 0.5, 410     ; SP-10 Gyurza
+ammo_9x39          = 16.2, 0.7, 290    ; SP-5 / SP-6, subsonic
+ammo_11.43x23      = 14.9, 0.35, 270   ; .45 ACP 230 gr
+ammo_7.62x25       = 5.5, 0.5, 450     ; Tokarev, pistol to PPSh
+ammo_357           = 10.2, 1.0, 440    ; .357 Magnum 158 gr
+ammo_338_federal   = 13.0, 3.1, 790    ; .338 Federal 200 gr
+ammo_magnum_300    = 11.7, 4.5, 900    ; .300 Win Mag 180 gr
+ammo_50_bmg        = 42.0, 15.0, 890   ; M33 ball
+ammo_12.7x55       = 33.0, 1.5, 290    ; subsonic; an estimate, the least certain entry
+ammo_12x70         = 32.0, 2.0, 400    ; 12 gauge 2 3/4" 00 buck
+ammo_12x76         = 35.0, 2.4, 420    ; 12 gauge 3" magnum
+ammo_20x70         = 25.0, 1.6, 380    ; 20 gauge
+ammo_23x75         = 45.0, 3.5, 270    ; KS-23; an estimate, no published load data found
+ammo_m209          = 230.0, 0.3, 76    ; 40x46 low-velocity grenade, M79
+ammo_vog-25        = 250.0, 0.5, 76    ; VOG-25, GP-25 / RG-6
+ammo_og-7b         = recoilless        ; RPG-7: its gas leaves rearward
 
 ; ---------------------------------------------------------------------------
 ; Firearm knowledge the vanilla models do not show (their animations have no
@@ -267,6 +310,8 @@ has_bolt_catch = false
 [wpn_m82]
 supports_last_round_hold_open = true
 has_bolt_catch = false
+; Its double-chamber muzzle brake takes about 60% of the recoil off.
+muzzle_brake = 0.6
 
 [wpn_sks]
 supports_last_round_hold_open = true

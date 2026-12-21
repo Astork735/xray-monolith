@@ -1,5 +1,8 @@
 #pragma once
 #include "vr_scope_optics.h"
+// Starts loading a texture (a sight's reticle) on the renderer's background
+// loader, ahead of its first draw; a missing file is skipped. Main thread.
+extern ENGINE_API void vr_texture_prefetch(const char* texture);
 
 struct SPPInfo;
 // Engine/game bridge: no OpenXR or renderer dependency in desktop game builds.

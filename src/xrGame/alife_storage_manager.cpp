@@ -211,7 +211,7 @@ bool CALifeStorageManager::save(LPCSTR save_name_no_check, bool update_name)
 
 bool CALifeStorageManager::save_game(LPCSTR save_name_no_check, bool update_name, bool prepare_objects)
 {
-	PROF_EVENT();
+	PROF_EVENT(PROF_CAT(IO));
 	m_last_save_ok = false;
 	LPCSTR game_saves_path = FS.get_path("$game_saves$")->m_Path;
 
@@ -364,6 +364,7 @@ void CALifeStorageManager::load(void* buffer, const u32& buffer_size, LPCSTR fil
 
 bool CALifeStorageManager::load(LPCSTR save_name_no_check)
 {
+	PROF_EVENT("CALifeStorageManager::load", PROF_CAT(IO));
 	LPCSTR game_saves_path = FS.get_path("$game_saves$")->m_Path;
 
 	string_path save_name;
@@ -429,7 +430,8 @@ bool CALifeStorageManager::load(LPCSTR save_name_no_check)
 
 void CALifeStorageManager::save(NET_Packet& net_packet)
 {
-	PROF_EVENT();
+	// Preparing happens in save_game, once the file is open (VR weapons).
+	PROF_EVENT(PROF_CAT(IO));
 	shared_str game_name;
 	net_packet.r_stringZ(game_name);
 	const bool update_name = !!net_packet.r_u8();
@@ -438,7 +440,7 @@ void CALifeStorageManager::save(NET_Packet& net_packet)
 
 void CALifeStorageManager::prepare_objects_for_save()
 {
-	PROF_EVENT();
+	PROF_EVENT(PROF_CAT(IO));
 	if (auto* actor=smart_cast<CActor*>(Level().CurrentControlEntity()))
 		PrepareVrWeaponSave(*actor);
 	Level().ClientSend();
