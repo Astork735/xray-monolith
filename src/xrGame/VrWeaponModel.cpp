@@ -19,6 +19,18 @@ bool Descends(IKinematics& model, u16 id, u16 root)
     }
     return false;
 }
+bool HudAnchor(const shared_str& hands, const shared_str& section, shared_str& anchor)
+{
+    xr_vector<shared_str> anchors;
+    for (const auto& item:pSettings->r_section(hands).Data)
+        if (strstr(item.first.c_str(),"ancor_")==item.first.c_str()) anchors.push_back(item.second);
+    const bool lead=READ_IF_EXISTS(pSettings,r_bool,section,"lh_lead_gun",false);
+    const u16 place=READ_IF_EXISTS(pSettings,r_u16,section,"attach_place_idx",0);
+    const size_t index=lead ? 0 : place;
+    if (index>=anchors.size()) return false;
+    anchor=anchors[index];
+    return true;
+}
 void EnumSubtreeVertices(IKinematics& model, u16 root, SEnumVerticesCallback& out)
 {
     ForSubtree(model,root,[&](u16 id) { model.EnumBoneVertices(out,id); });
@@ -115,8 +127,10 @@ bool MeasureBone(IKinematics& model, u16 bone, Fbox& box, bool subtree,
     if (rest_local && !bind) { model.LL_GetBindTransform(own); bind=&own; }
     const u16 root=rest_root!=BI_NONE ? rest_root : bone;
     BoneBounds bounds;
-    for (u16 id=0;id<model.LL_BoneCount();++id)
-        if (id==bone || (subtree && Descends(model,id,bone)))
+    vr::SubtreeMarks<IKinematics> under(model);
+    under.Add(bone);
+    for (u16 id=0,count=model.LL_BoneCount();id<count;++id)
+        if (id==bone || (subtree && under[id]))
             EnumRestVertices(model,bounds,id,root,rest_local,bind ? *bind : own);
     if (!bounds.count) return false;
     box=bounds.box;
@@ -182,7 +196,7 @@ Fvector GrabPoint(IKinematics& model, u16 part, bool pistol, float centre_x)
     sum.div(float(used));
     return sum;
 }
-std::optional<KnobPair> SideKnobs(IKinematics& model, u16 part, float centre_x)
+std::optional<KnobPair> SideKnobs(IKinematics& model, u16 part, float centre_x, bool joined)
 {
     if (part==BI_NONE || part>=model.LL_BoneCount()) return std::nullopt;
     xr_vector<Fvector> points;
@@ -204,7 +218,8 @@ std::optional<KnobPair> SideKnobs(IKinematics& model, u16 part, float centre_x)
     }
     const unsigned total=unsigned(points.size());
     // Each knob a quarter of the mesh or more; nothing to speak of between.
-    if (!total || between*20>total || sides[0]*4<total || sides[1]*4<total) return std::nullopt;
+    if (!total || (!joined && between*20>total) || sides[0]*4<total || sides[1]*4<total) return std::nullopt;
+    if (joined && std::min(widest[0],widest[1])<0.025f) return std::nullopt;
     // Level with each other: their spans along the bore and up overlap by
     // half the shorter one.
     for (int axis:{1,2})

@@ -111,9 +111,6 @@ public:
     bool RealFloorInBody(float& y) const;
     const char* StateName() const;
 private:
-#ifdef XR_VR_TEST
-    friend struct VrTestAccess;
-#endif
     CVrSystem();
     bool CreateInstance();
     bool CreateSpaces();

@@ -49,6 +49,43 @@ inline bool ShellName(const char* name)
     return NameHas(name, "cartridge") || NameHas(name, "patron") || NameHas(name, "shell") ||
         NameHas(name, "gilza") || NameHas(name, "casing") || NameHas(name, "bullet");
 }
+// A magazine's rounds as a model may name them, one part or several; not
+// the parts named after them (a chamber, a follower, an ammunition box).
+inline bool MagazineRoundName(const char* name)
+{
+    for (const char* other : {"patronnik", "cover", "shield", "box", "manag", "mamag", "follow", "spring", "podav",
+            "catch", "release", "stop", "holder", "clip", "count"})
+        if (NameHas(name, other)) return false;
+    for (const char* round : {"bullet", "patron", "round", "cartr", "ammo", "shell"})
+        if (NameHas(name, round)) return true;
+    return false;
+}
+// Whether the round at `index` of the `listed` a magazine models (from the
+// bottom up) shows with `rounds` left: the spring holds the last ones at the
+// top.
+inline bool MagazineRoundShown(size_t index, size_t listed, size_t rounds)
+{
+    return index + rounds >= listed;
+}
+// A charging handle named only "slide" (GAMMA's Grot, M4 Tac, CAR-15), not a
+// slide's stop or lock.
+inline bool SlideHandleName(const char* name)
+{
+    return NameHas(name, "slide") && !NameHas(name, "stop") && !NameHas(name, "lock") &&
+        !NameHas(name, "catch") && !NameHas(name, "release");
+}
+// A bolt catch or slide stop: the part that holds the action open. Never a
+// magazine's or a launcher's own release.
+inline bool CatchName(const char* name)
+{
+    for (const char* other : {"mag", "m203", "launcher", "handle"})
+        if (NameHas(name, other)) return false;
+    for (const char* part : {"bolt_catch", "boltcatch", "bolt_release", "boltrelease", "bolt_stop", "boltstop",
+            "bolt_holder", "slide_lock", "slidelock", "slide_stop", "slidestop", "slide_release", "sliderelease",
+            "slidederel", "zaderj", "zaderzh"})
+        if (NameHas(name, part)) return true;
+    return false;
+}
 // An optional attachment's part: never the gun itself.
 inline bool AttachmentName(const char* name)
 {

@@ -96,13 +96,28 @@ template<class Rounds> struct MagazineMechanism
     unsigned spent_pending = 0;
     bool manual_ejection_done = false;
     bool manual_unlock_ready = false;
+    // Locked by hand while still pulled past the stop: that same pull never
+    // unlocks it. Cleared once the hand is back at the stop, or lets go.
+    bool unlock_blocked = false;
+    // A pistol's slide pulled off its stop goes home over an empty magazine
+    // too, as its release lets it; otherwise the follower keeps it back.
+    bool pull_frees_empty = false;
     float fixed_time = 0;
     static constexpr float travel = 0.035f;
     float travel_limit = travel;
     bool locks_on_empty = true;
     // Seconds for a full automatic cycle (back and home); 0 keeps the
-    // fixed 1.4 m/s back, 0.7 m/s home.
+    // fixed 1.4 m/s back and the time 0.7 m/s would take home.
     float cycle_time = 0;
+    // Home again it speeds up from rest under its spring.
+    float return_speed = 0;
+    // The spring's acceleration: a full stroke home takes two thirds of the
+    // cycle, so the fire rate does not depend on how the slide moves.
+    float ReturnAcceleration() const
+    {
+        const float home=cycle_time>0 ? cycle_time/1.5f : travel_limit/0.7f;
+        return 2.f*travel_limit/(home*home);
+    }
 
     void Initialize(const Rounds& live)
     {
@@ -184,7 +199,7 @@ template<class Rounds> struct MagazineMechanism
         // the mechanism has completed its return, never inferred at shot time.
         chamber=false; locked=false; cycling=true; returning=false;
         feed_on_return=false;
-        eject_pending=true; ++spent_pending; fixed_time=0; slide=0;
+        eject_pending=true; ++spent_pending; fixed_time=0; slide=0; return_speed=0;
     }
     // A manually worked action: the fired case stays in the chamber and the
     // bolt stays home until the hand's stroke extracts it.
@@ -221,7 +236,11 @@ template<class Rounds> struct MagazineMechanism
             }
             else
             {
-                slide=std::max(0.f,slide-step*(cycle_time>0 ? travel_limit*1.5f/cycle_time : 0.7f));
+                const float gain=ReturnAcceleration()*step;
+                slide-=(return_speed+0.5f*gain)*step;
+                return_speed+=gain;
+                // The last hundredth of a millimetre is rounding, not travel.
+                if (slide<1e-5f) slide=0;
                 if (slide==0)
                 {
                     // A short pull (press-check) keeps the chambered round
@@ -239,7 +258,7 @@ template<class Rounds> struct MagazineMechanism
         if (!locked || cycling) return false;
         locked=false; chamber=false; cycling=true; returning=true;
         feed_on_return=inserted>=0 && !live.empty();
-        eject_pending=false; spent_pending=0; manual_unlock_ready=false; fixed_time=0; return true;
+        eject_pending=false; spent_pending=0; manual_unlock_ready=false; fixed_time=0; return_speed=0; return true;
     }
     // Caller ejects the back cartridge before this transition when chambered.
     void Rack(const Rounds& live)
@@ -264,7 +283,8 @@ template<class Rounds> struct MagazineMechanism
             // The stop holds the slide at full travel. Pulling it a few mm
             // farther disengages the stop; release then feeds from a loaded
             // magazine without extracting a nonexistent chamber cartridge.
-            if (position>=travel_limit+0.004f) manual_unlock_ready=true;
+            if (position<=travel_limit+0.001f) unlock_blocked=false;
+            if (!unlock_blocked && position>=travel_limit+0.004f) manual_unlock_ready=true;
             return;
         }
         const float previous=slide;
@@ -279,7 +299,8 @@ template<class Rounds> struct MagazineMechanism
         }
         if (locks_on_empty && slide>=travel_limit && inserted>=0 && live.empty())
         {
-            locked=true;
+            // The pull that locked it does not take it off again.
+            locked=unlock_blocked=true;
             cycling=false;
         }
         // Back home after a full stroke feeds the next round. A stroke that
@@ -297,14 +318,27 @@ template<class Rounds> struct MagazineMechanism
     bool LockOpen()
     {
         if (!initialized || cycling || slide < travel_limit*0.9f) return false;
-        locked = true; slide = travel_limit; manual_unlock_ready = false;
+        locked = true; slide = travel_limit; manual_unlock_ready = false; unlock_blocked = true;
+        return true;
+    }
+    bool PullFrees(const Rounds& live) const { return pull_frees_empty || inserted<0 || !live.empty(); }
+    // The hand still on a slide it pulled off the stop brings it forward:
+    // the slide rides home in the hand, feeding as it closes. True on the
+    // frame it leaves the stop.
+    bool FollowOffStop(float position, const Rounds& live)
+    {
+        if (!locked || cycling || !manual_unlock_ready || !PullFrees(live) || position>=travel_limit) return false;
+        locked=manual_unlock_ready=chamber=false;
+        manual_ejection_done=true;
+        slide=std::max(0.f,position);
         return true;
     }
     void ReleaseManualSlide(const Rounds& live)
     {
+        unlock_blocked=false;
         if (locked)
         {
-            if (manual_unlock_ready && (inserted<0 || !live.empty())) ReleaseSlide(live);
+            if (manual_unlock_ready && PullFrees(live)) ReleaseSlide(live);
             manual_unlock_ready=false;
             return;
         }
@@ -312,7 +346,7 @@ template<class Rounds> struct MagazineMechanism
         // Released after a full stroke the slide feeds; after a short one it
         // returns without touching the chamber.
         feed_on_return=manual_ejection_done ? inserted>=0 && !live.empty() : chamber;
-        cycling=true; returning=true; eject_pending=false; spent_pending=0; fixed_time=0;
+        cycling=true; returning=true; eject_pending=false; spent_pending=0; fixed_time=0; return_speed=0;
     }
     void Suspend() { Stow(); if (!cycling) slide = locked ? travel_limit : 0; }
     unsigned Total(const Rounds& live) const

@@ -34,6 +34,9 @@ STAGES = (
     # Version 7: parts of simulation (events, object updates, scheduler,
     # level scripts, Lua GC) and frame_callback, which only labels slow items.
     "sim_events", "sim_objects", "sim_scheduler", "sim_scripts", "sim_lua_gc", "frame_callback",
+    # Version 8: the sun's lighting per cascade (near with the stencil mask,
+    # far with the sun shafts) and the shafts alone.
+    "sun_light_near", "sun_light_middle", "sun_light_far", "sun_shafts",
 )
 # Version 6: these stages are also recorded for the right eye and the scope
 # alone ("right_cpu_geometry_ms", "scope_gpu_post_ms", ...; -1 when not run).
@@ -67,7 +70,7 @@ TOP_LEVEL = (
     "left_eye", "right_eye", "scope", "eye_wait", "ui_mirror", "end_frame", "present", "tail",
 )
 CORE_STAGES = {"wait_frame", "simulation", "left_eye", "right_eye", "scope"}
-VERSIONS = (1, 2, 3, 4, 5, 6, 7)
+VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8)
 GPU_STATES = ("unavailable", "pending", "ready", "busy", "disjoint", "error", "overflow", "device_lost")
 GPU_USABLE = (2, 6)  # ready, overflow (partial: the events recorded before it are valid)
 PREFIX = "[VR perf] "

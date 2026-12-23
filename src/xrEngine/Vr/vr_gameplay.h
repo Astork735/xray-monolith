@@ -88,6 +88,14 @@ ENGINE_API bool JumpButton(); // right stick click
 ENGINE_API void HandHaptic(int hand, float amplitude);
 // Quick save, as the quick save key, from the next PollVrEvents.
 ENGINE_API void RequestQuickSave();
+// The held weapon's support hand is on a magazine whose release that hand
+// works (VrInteractionCompat.h): its lower button pressed now is the release,
+// not the inventory. Renewed every frame it holds; it lapses two frames after.
+ENGINE_API void ClaimInventoryButton();
+// The hand holding a weapon (-1: none), each frame: its lower button works
+// the weapon, the other's opens the inventory (vr::InventoryHand).
+ENGINE_API void SetWeaponHand(int hand);
+ENGINE_API int InventoryButtonHand(); // whose press last opened or closed it
 ENGINE_API bool HandsVisible();
 // Weapons held as their first-person animation holds them (vr_animated_grip).
 ENGINE_API bool AnimatedGrip();

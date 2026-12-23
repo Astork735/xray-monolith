@@ -148,7 +148,7 @@ struct Cylinder
             rounds[c] = -1;
         }
     }
-    // B: swung open at once. False when it already is (or has no chambers).
+    // A: swung open at once. False when it already is (or has no chambers).
     bool Open()
     {
         if (open || count <= 0) return false;
@@ -227,20 +227,18 @@ inline bool ShakeEmpties(float muzzle_up, float speed, float spin)
 // a chamber takes its round out only below it.
 constexpr float eject_muzzle_up = 0.766f;
 
-// The chamber a round is in: `round` (its middle) and each chamber's round
-// middle (`mouths`) in one frame. The chambers' axes run along the ring's
-// normal; the round is in the hole whose axis it is nearest across, if that
-// is within 0.6 of the chambers' spacing across and `reach` along it. -1 when
-// it is in none. The caller loads it only if that chamber is empty, never into
-// a neighbour.
-inline int ChamberAt(const float (*mouths)[3], int count, const float* round, float reach = 0.02f)
+// The chambers' common axis (the ring's normal, unit, either way) and their
+// least spacing. False for fewer than three, or a ring with no area.
+inline bool RingAxis(const float (*mouths)[3], int count, float normal[3], float& spacing)
 {
-    if (count < 3) return -1;
+    if (count < 3) return false;
     float mid[3] = {0.f, 0.f, 0.f};
     for (int c = 0; c < count; ++c)
         for (int a = 0; a < 3; ++a) mid[a] += mouths[c][a] / float(count);
     // The ring's normal: the widest cross product of two chambers' offsets.
-    float normal[3] = {0.f, 0.f, 0.f}, best = 0.f, spacing = 1e9f;
+    float best = 0.f;
+    spacing = 1e9f;
+    for (int a = 0; a < 3; ++a) normal[a] = 0.f;
     for (int i = 0; i < count; ++i)
         for (int j = i + 1; j < count; ++j)
         {
@@ -256,9 +254,22 @@ inline int ChamberAt(const float (*mouths)[3], int count, const float* round, fl
             const float m = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
             if (m > best) { best = m; for (int a = 0; a < 3; ++a) normal[a] = n[a]; }
         }
-    if (best <= 0.f || !(spacing > 0.f)) return -1;
+    if (best <= 0.f || !(spacing > 0.f)) return false;
     const float length = std::sqrt(best);
-    for (float& a : normal) a /= length;
+    for (int a = 0; a < 3; ++a) normal[a] /= length;
+    return true;
+}
+
+// The chamber a round is in: `round` (its middle) and each chamber's round
+// middle (`mouths`) in one frame. The chambers' axes run along the ring's
+// normal; the round is in the hole whose axis it is nearest across, if that
+// is within 0.6 of the chambers' spacing across and `reach` along it. -1 when
+// it is in none. The caller loads it only if that chamber is empty, never into
+// a neighbour.
+inline int ChamberAt(const float (*mouths)[3], int count, const float* round, float reach = 0.02f)
+{
+    float normal[3], spacing;
+    if (!RingAxis(mouths, count, normal, spacing)) return -1;
     int nearest = -1;
     float nearest_across = 0.6f * spacing;
     for (int c = 0; c < count; ++c)

@@ -62,7 +62,16 @@ namespace
     float torso_yaw = 0.f;
     bool torso_valid = false;
     u32 torso_frame = u32(-1);
-    vr::UiToggleState inventory_toggle;
+    // Each hand's lower button; vr::InventoryHand says whose counts.
+    vr::UiToggleState inventory_toggle[2];
+    int held_weapon_hand = -1;   // vr::SetWeaponHand
+    int inventory_hand = 0;      // whose press last toggled it
+    // The right A that opened the inventory is still down: no click in it.
+    bool inventory_press_held = false;
+    // The frame a held weapon last claimed the button as its magazine
+    // release (vr::ClaimInventoryButton): a press then is the weapon's.
+    u32 inventory_claim_frame = u32(-16);
+    bool InventoryButtonClaimed() { return Device.dwFrame - inventory_claim_frame <= 2; }
     vr::HeightRecalibration height_recalibration;
     unsigned height_aligned_seen = 0; // CVrSystem::AlignCount last settled after
     // Comfort vignette: the latest stick motion (0..1), a snap turn, and the
@@ -145,9 +154,20 @@ namespace
         // look like a new press on the following frame.
         if (system.HasInputFocus() && input.HasRecentState())
         {
-            const bool x_down=input.Button(0) && !loading_consumed.Blocked(4u);
-            if (inventory_toggle.Step(true,x_down) && !LevelUiBlocked())
-                inventory_toggle_pending=true;
+            const int opener=vr::InventoryHand(held_weapon_hand,vr::DominantHand(),
+                g_pGameLevel && g_pGameLevel->VrUiPointerActive());
+            if (!input.Button(1)) inventory_press_held=false;
+            for (int hand=0;hand<2;++hand)
+            {
+                const bool down=input.Button(hand) && !loading_consumed.Blocked(4u<<(unsigned(hand)*3));
+                if (inventory_toggle[hand].Step(true,down) && hand==opener && !LevelUiBlocked() &&
+                    !InventoryButtonClaimed())
+                {
+                    inventory_toggle_pending=true;
+                    inventory_hand=hand;
+                    inventory_press_held=hand==1;
+                }
+            }
         }
         UiPointerSample sample;
         sample.valid=true;
@@ -213,7 +233,7 @@ namespace
         // player's and a body's, box's or trader's items, or using an item.
         // On the PDA it is the right button too (the map's marker menu).
         const bool pointer_button=sample.active && sample.hand>=0 &&
-            (sample.hand==1 ? input.Button(1) : input.SecondaryButton(0));
+            (sample.hand==1 ? input.Button(1) && !inventory_press_held : input.SecondaryButton(0));
         const bool pda=sample.level_ui_active && g_pGameLevel->VrPdaOpen();
         sample.right_down=sample.active && (input.SecondaryButton(1) || (pda && pointer_button));
         sample.transfer_down=pointer_button && !pda;
@@ -261,7 +281,8 @@ namespace
             if (!LevelUiBlocked())
             {
                 g_pGameLevel->VrToggleInventory();
-                if (vr_debug) Msg("* [VR] left X: inventory open=%d",g_pGameLevel->VrInventoryOpen());
+                if (vr_debug) Msg("* [VR] %s: inventory open=%d",inventory_hand ? "right A" : "left X",
+                    g_pGameLevel->VrInventoryOpen());
             }
         }
         if (!pointer_sample.valid) return;
@@ -742,7 +763,8 @@ namespace vr
         menu_click = {}; loading_confirm={}; loading_consumed={}; menu_hand = -1;
         pointer_level_ui=false; pointer_receiver=0;
         menu_toggle = {}; quick_save_pending = false;
-        inventory_toggle={};
+        inventory_toggle[0]=inventory_toggle[1]={};
+        held_weapon_hand=-1; inventory_press_held=false;
         torso_valid = false; g_vr_ui_pass = false; g_vr_eye_index = -1;
         height_recalibration.Reset();
         pointer_sample={}; inventory_toggle_pending=false;
@@ -1507,10 +1529,11 @@ namespace vr
                 ScopeFieldTan(half_width, half_height, o.screen, o.eye_relief);
             geometry[7] = o.screen ? 1.f : 0.f;
         }
-        const float optics[12] = {float(int(o.source)), o.reticle_crop, float(o.reticle_type), float(int(o.image)),
+        const float optics[13] = {float(int(o.source)), o.reticle_crop, float(o.reticle_type), float(int(o.image)),
             o.lens_color[0], o.lens_color[1], o.lens_color[2], fmodf(Device.fTimeGlobal, 100.f),
             o.lens_shape[0], o.lens_shape[1], rect ? 1.f : 0.f,
-            o.source == ReticleSource::Reflex && o.atlas ? 1.f : 0.f};
+            o.source == ReticleSource::Reflex && o.atlas ? 1.f : 0.f,
+            o.source == ReticleSource::Flat ? o.reticle_shape : 0.f};
         vr_scope_reticle(scope_reticle.size() ? scope_reticle.c_str() : nullptr,
             o.source == ReticleSource::Flat && o.part ? o.rect : nullptr, optics);
         DrawLensQuad(at, right, up, params, geometry);
@@ -1575,6 +1598,9 @@ namespace vr
     void Recenter() { ++gameplay_input_epoch; torso_valid = false; CVrSystem::Get().Recenter(); }
     void CalibrateHeight() { CVrSystem::Get().RecalibrateHeight(); Msg("* [VR] eye height taken from the head now"); }
     void RequestQuickSave() { if (GameplayActive()) quick_save_pending = true; }
+    void ClaimInventoryButton() { inventory_claim_frame = Device.dwFrame; }
+    void SetWeaponHand(int hand) { held_weapon_hand = hand; }
+    int InventoryButtonHand() { return inventory_hand; }
     void ForgetGameplayBody(const void* owner) { CVrSystem::Get().ForgetBody(owner); torso_valid = false; debug_lines.Clear(); }
 
 }
@@ -1651,5 +1677,8 @@ namespace vr
     float LabelRange() { return 0.f; }
     float NpcLabelRange() { return 0.f; }
     void RequestQuickSave() {}
+    void ClaimInventoryButton() {}
+    void SetWeaponHand(int) {}
+    int InventoryButtonHand() { return 0; }
 }
 #endif

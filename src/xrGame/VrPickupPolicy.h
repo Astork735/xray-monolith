@@ -116,7 +116,6 @@ inline bool ClaimHolds(bool active, bool in_queued_slot, bool wield_pending)
 
 // --- Choosing what a hand takes ---------------------------------------------
 
-constexpr float grab_touch = 0.12f;        // on an item: within this of its box
 // The use pointer's range (F on doors, characters, stashes).
 constexpr float pointer_range = 2.f;
 constexpr float pointer_min = 0.05f;

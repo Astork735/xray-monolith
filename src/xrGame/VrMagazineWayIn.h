@@ -39,6 +39,7 @@ struct WayInResult
     InsertPath path;
     WayInKind kind=WayInRaw;
     bool centred=false;
+    bool handgun=false;
     float enclosed=0.f;       // how deep the receiver covers the seated magazine (m)
     float pitch_deg=0.f;      // the animation's turn about the cross axis inside the well
     float deviation=0.f;      // the animation's lead off a straight line inside the well (m)
@@ -209,6 +210,7 @@ inline bool ExtendPast(InsertPath& p, float extra)
 inline WayInResult ChooseWayIn(const WayInInput& in, const ContactField& receiver, const std::vector<V3>& samples)
 {
     WayInResult r;
+    r.handgun=in.handgun;
     r.path=in.raw;
     if (!in.raw.Valid() || samples.empty()) return r;
     // Samples, lead and poses are in the magazine's own space (the seat's
@@ -286,6 +288,20 @@ inline WayInResult ChooseWayIn(const WayInInput& in, const ContactField& receive
     r.kind=WayInMagazine;
     return r;
 }
+// Whether a magazine rocks into this well, and which way it leans (about the
+// weapon's cross axis): as its animation turns it, else its front in first,
+// for a long gun's shallow well (up to 5 cm covered). A deep well or a grip
+// takes it straight.
+inline float RockWay(const WayInResult& r)
+{
+    if (!r.centred || !r.path.Valid() || r.handgun || r.enclosed>=0.05f) return 0.f;
+    if (r.kind==WayInRock)
+    {
+        const float turn=RotationBetween(r.path.At(0.f),r.path.At(r.path.mouth)).x;
+        if (std::abs(turn)>0.02f) return turn<0.f ? -1.f : 1.f;
+    }
+    return -1.f;  // the front (+z) up
+}
 // After InsertPath::MeasureMouth on the chosen path: a mouth at the very end
 // (the path never cleared the receiver) is put where the receiver stops
 // covering the seated magazine, and the path is carried past it.
@@ -300,5 +316,6 @@ inline void FinishWayIn(WayInResult& r, float extra)
         r.mouth_from_depth=true;
     }
     r.extended=ExtendPast(p,extra);
+    p.rock=RockWay(r);
 }
 }

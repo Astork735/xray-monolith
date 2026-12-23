@@ -44,7 +44,27 @@ protected:
 	virtual BOOL _PickBone(IKinematics::pick_result& r, float range, const Fvector& S, const Fvector& D, Fvisual* V,
 	                       u16 bone_id, u32 iBase, u32 iCount);
 
+	// VR: pieces of this mesh drawn turned from where the model has them
+	// (vr_move_mesh_part). Only an instance with one gets a vertex buffer
+	// of its own; every other shares its model's.
+	struct VrMeshPart
+	{
+		const Fvector* points = nullptr;
+		u32 count = 0;
+		Fvector first = {0.f, 0.f, 0.f};
+		Fmatrix move;
+		xr_vector<u32> vertices;
+	};
+	xr_vector<VrMeshPart> m_vr_parts;
+	// dirty: the buffer is not as the parts are; all: not only within them.
+	bool m_vr_dirty = false, m_vr_all = false, m_vr_own_vertices = false;
+	void _VrUploadParts(Fvisual& V);
+
 public:
+	// The vertices moved: those of `bone` at one of `points`, which are
+	// sorted by x, y, z and stay the caller's.
+	u32 VrMovePart(u32 part, const Fvector* points, u32 count, const Fmatrix& move);
+	void VrResetParts();
 };
 
 class CSkeletonX_ST : public Fvisual, public CSkeletonX_ext

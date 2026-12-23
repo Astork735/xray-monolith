@@ -24,7 +24,8 @@ on:
         required: true
         type: string
 
-permissions: write-all
+permissions:
+  contents: read
 
 concurrency:
   group: msbuild-${{ github.event.pull_request.number || inputs.pr_number || github.run_id }}-${{ github.event.pull_request.head.sha || inputs.pr_head_sha || github.sha }}-${{ github.base_ref || github.ref_name }}
@@ -376,9 +377,13 @@ jobs:
         retention-days: 1
 
   release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/all-in-one-vs2022-wpo'
     needs: [pack_gamedata, build, build_mt]
     name: Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
     steps:
     - uses: actions/checkout@v4
       # with:

@@ -1484,6 +1484,7 @@ void CRender::render_sun_cascade(u32 cascade_ind)
 
 void CRender::accumulate_sun_cascade(u32 cascade_ind)
 {
+	vr::PerfScope timing(vr::PerfStage(unsigned(vr::PerfStage::SunLightNear) + _min(cascade_ind, 2u)), true);
 	// Accumulate
 	Target->phase_accumulator();
 

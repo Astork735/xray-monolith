@@ -673,12 +673,13 @@ extern ENGINE_API void vr_scope_lens(const float* clip, const float* params, con
 // The reticle texture the next scope lens draws over its view (a game
 // texture file; null for the plain duplex crosshair) and the part of it to
 // use (texels x1, y1, x2, y2; null for all of it).
-// optics (12 floats, null for none): the reticle's source (vr::ReticleSource),
+// optics (13 floats, null for none): the reticle's source (vr::ReticleSource),
 // the part of its height the lens shows (vr::ReticleCrop), its 3D-scope type,
 // the image (vr::ScopeImage), the lens colour (r, g, b), a time in seconds
 // (night vision grain), the lens' width and height as parts of the larger,
 // 1 for a rectangular lens, 1 for a red dot's reticle (source 3) that is an
-// atlas of marks (the mark switch's cell is shown).
+// atlas of marks (the mark switch's cell is shown), and the reticle's height
+// for its width (vr::FlatReticleShape; 0: its texels are square).
 extern ENGINE_API void vr_scope_reticle(const char* texture, const float* rect = nullptr,
     const float* optics = nullptr);
 // The texture the next red dot (vr_scope_lens mode 1) draws, filling its

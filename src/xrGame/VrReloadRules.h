@@ -1,6 +1,5 @@
 #pragma once
 #include "VrMechanismParts.h"
-#include <cstring>
 
 namespace vr
 {
@@ -48,41 +47,6 @@ struct ReloadFacts
     bool open[max_parts]{}, closed[max_parts]{};
     bool belt_seated=true, magazine_in=true;
 };
-
-// Parses "cover:open, belt:seated, magazine:in" (part names from names[]).
-// Unknown words are skipped and reported through *bad (may be null).
-inline GateList ParseGates(const char* text, const char* const* names, int name_count, const char** bad=nullptr)
-{
-    GateList list;
-    if (!text) return list;
-    char word[64];
-    const char* at=text;
-    while (*at)
-    {
-        while (*at==' ' || *at==',' || *at=='\t') ++at;
-        int length=0;
-        while (at[length] && at[length]!=',' && length<63) ++length;
-        if (!length) break;
-        std::memcpy(word,at,size_t(length)); word[length]=0;
-        while (length && (word[length-1]==' ' || word[length-1]=='\t')) word[--length]=0;
-        at+=length; while (*at && *at!=',') ++at;
-        char* colon=std::strchr(word,':');
-        const char* state=colon ? colon+1 : "";
-        if (colon) *colon=0;
-        bool known=false;
-        if (!std::strcmp(word,"belt") && !std::strcmp(state,"seated")) known=list.Add(GateBeltSeated);
-        else if (!std::strcmp(word,"magazine") && !std::strcmp(state,"in")) known=list.Add(GateMagazineIn);
-        else
-            for (int i=0;i<name_count && !known;++i)
-                if (names[i] && !std::strcmp(word,names[i]))
-                {
-                    if (!std::strcmp(state,"open")) known=list.Add(GatePartOpen,i);
-                    else if (!std::strcmp(state,"closed")) known=list.Add(GatePartClosed,i);
-                }
-        if (!known && bad) *bad=text;
-    }
-    return list;
-}
 
 // True when every condition holds; otherwise *blocked names the first that
 // does not (a gate index into the list).

@@ -32,6 +32,9 @@ struct ScopeOptics
     // when it is a part of a larger sheet.
     bool part = false;
     float rect[4] = {0.f, 0.f, 0.f, 0.f};
+    // Flat only: its height for its width (FlatReticleShape), 0 when its
+    // texels are square.
+    float reticle_shape = 0.f;
     // Mesh only: 3DSS s3ds_reticle_size (logged) and s3ds_reticle_type.
     float reticle_size = 1.f;
     int reticle_type = 0;
@@ -99,6 +102,16 @@ inline bool ScopeViewLive(bool rendered, const ScopeImageIdentity& rendered_for,
 inline float ReticleCrop(float view_fov, float reticle_fov)
 {
     return view_fov > 0.f && reticle_fov > 0.f ? view_fov / reticle_fov : 1.f;
+}
+
+// A flat-screen reticle's height for its width as the flat screen shows it:
+// a picture width x height units large on the 1024 x 768 the interface
+// stretches over a screen of this aspect. A round reticle on a square texture
+// is an ellipse there (four to three). 0: not given, its texels are square.
+inline float FlatReticleShape(float width, float height, float screen_aspect)
+{
+    if (width <= 0.f || height <= 0.f || screen_aspect <= 0.f) return 0.f;
+    return height / 768.f / (width / 1024.f * screen_aspect);
 }
 
 // The lens' shape from its glass (half width, half height): the parts of

@@ -2,6 +2,7 @@
 #pragma hdrstop
 
 #include "ModelPool.h"
+#include "../../Include/xrRender/VrMeshPart.h"
 
 #ifndef _EDITOR
 #include "../../xrEngine/IGame_Persistent.h"
@@ -323,6 +324,8 @@ void CModelPool::DeleteInternal(dxRender_Visual* & V, BOOL bDiscard)
 			// Registry entry found - move it to pool and reset changed shader/texture if necessary
 			xr_vector<IRenderVisual*>* children = V->get_children();
 			V->SetHudShaders(V->hud_def);
+			// The next user of this copy gets its parts as modelled.
+			vr_reset_mesh_parts(V);
 			if (children)
 				for (auto* child : *children)
                 {

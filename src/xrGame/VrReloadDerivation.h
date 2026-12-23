@@ -25,24 +25,6 @@ inline bool TopMagazine(bool named_near_seat, bool rests_above, float length)
 {
     return named_near_seat && rests_above && length>=0.12f;
 }
-// A launcher takes a held round (its middle at `held`) pushed nose first
-// into its mouth: the seated round's middle at `seat`, going in along the
-// unit `axis`, its middle `entry` short of the seat as its nose meets the
-// mouth. Taken anywhere within `radius` of the bore line from `out` beyond
-// the mouth to the seat.
-inline bool LauncherTakesRound(const float held[3], const float seat[3], const float axis[3], float entry,
-    float out = 0.05f, float radius = 0.04f)
-{
-    const float length = entry + out;
-    if (!(length > 0.f)) return false;
-    float from[3], offset[3];
-    for (int i = 0; i < 3; ++i) { from[i] = seat[i] - axis[i]*length; offset[i] = held[i] - from[i]; }
-    float along = offset[0]*axis[0] + offset[1]*axis[1] + offset[2]*axis[2];
-    along = along < 0.f ? 0.f : along > length ? length : along;
-    float gap = 0.f;
-    for (int i = 0; i < 3; ++i) { const float d = offset[i] - axis[i]*along; gap += d*d; }
-    return gap <= radius*radius;
-}
 // A round going into a launcher rides its bore with the hand: taken onto
 // the line with its middle at the mouth (within `radius` of the line, from
 // 2 cm short of `out` beyond the mouth to 3 cm in), it then slides along it
@@ -77,6 +59,88 @@ inline LauncherSlideEvent StepLauncherSlide(bool& guided, float& along, const fl
 inline bool LauncherSlideSeatsOnRelease(bool guided, float along, float out = 0.05f)
 {
     return guided && along >= out;
+}
+
+// The same for any loose round pushed in by hand: a launcher's grenade, a
+// shell into a barrel, a cartridge into a revolver's chamber. Taken at the
+// mouth, it comes out of the hand onto the line as its nose goes in and rides
+// the bore; let go past the mouth it slides on home, short of it the hand's
+// round is let go as anywhere else. The weapon takes it from the inventory
+// only when it is seated.
+struct RoundSlide
+{
+    bool guided = false;
+    float along = 0.f; // from `out` beyond the mouth (0) to the seat
+    float in = 0.f;    // eased: 1 on the line's account, 0 the hand's
+    bool GoesHome(float out) const { return LauncherSlideSeatsOnRelease(guided, along, out); }
+    void LetGo(float dt) { guided = false; in = in - dt/0.1f > 0.f ? in - dt/0.1f : 0.f; }
+    // How far onto the line it is drawn (0 as the hand holds it, 1 on it).
+    float OnLine(float out) const
+    {
+        float t = out > 1e-5f ? along/out : 1.f;
+        t = t < 0.f ? 0.f : t > 1.f ? 1.f : t;
+        return in*t*t*(3.f-2.f*t);
+    }
+};
+enum RoundSlideEvent { RoundSlideNone, RoundSlideTaken, RoundSlideLeft, RoundSlideSeated, RoundSlideDropped };
+inline RoundSlideEvent StepRoundSlide(RoundSlide& r, const float held[3], const float seat[3], const float axis[3],
+    float entry, float out, float radius, float leave, bool holding, float dt)
+{
+    if (!holding)
+    {
+        if (!r.GoesHome(out)) { r.LetGo(dt); return RoundSlideDropped; }
+        r.along += 0.6f*dt;
+        if (r.along < entry + out - 0.002f) return RoundSlideNone;
+        r.guided = false;
+        return RoundSlideSeated;
+    }
+    switch (StepLauncherSlide(r.guided, r.along, held, seat, axis, entry, out, radius, leave))
+    {
+    case LauncherSlideTaken: r.in = r.in + dt/0.08f < 1.f ? r.in + dt/0.08f : 1.f; return RoundSlideTaken;
+    case LauncherSlideLeft: r.LetGo(dt); return RoundSlideLeft;
+    case LauncherSlideSeated: return RoundSlideSeated;
+    default: break;
+    }
+    if (r.guided) r.in = r.in + dt/0.08f < 1.f ? r.in + dt/0.08f : 1.f;
+    else r.LetGo(dt);
+    return RoundSlideNone;
+}
+
+// The open action of a gun loaded a round at a time from above (a
+// bolt-action's internal magazine, an SKS): along the bore from the closed
+// bolt's face (`face`, z) back by its travel. A point of the model's outside
+// it stretches it (a chambered round, an ejection port); a bolt mesh ending
+// far from that point (a carrier with its piston) does not place the face.
+struct LoadOpening { float rear = 0.f, front = 0.f; };
+inline LoadOpening OpenAction(float port, float face, float travel)
+{
+    if (!(travel > 0.f)) travel = 0.f;
+    if (travel > 0.2f) travel = 0.2f;
+    if (!std::isfinite(face) || std::fabs(face - port) > 0.15f) face = port;
+    LoadOpening o;
+    o.rear = face - travel < port ? face - travel : port;
+    o.front = face > port ? face : port;
+    return o;
+}
+inline float NearestIn(const LoadOpening& o, float z)
+{
+    return z < o.rear ? o.rear : z > o.front ? o.front : z;
+}
+// A held round goes in: at `loads` from the port while held, or let go
+// within reach of it, where it is already drawn onto the port.
+inline bool RoundGoesIn(float gap, float loads, float reach, bool held)
+{
+    return gap <= (held ? loads : reach);
+}
+// A part this size (m) is one cartridge or shell, not a group of them (a
+// clip and the chambered round on one parent) or a scrap of one.
+inline bool OneRound(float x, float y, float z)
+{
+    const float a = x < 0.f ? 0.f : x, b = y < 0.f ? 0.f : y, c = z < 0.f ? 0.f : z;
+    const float longest = a > b ? (a > c ? a : c) : (b > c ? b : c);
+    const float shortest = a < b ? (a < c ? a : c) : (b < c ? b : c);
+    const float middle = a + b + c - longest - shortest;
+    return longest >= 0.025f && longest <= 0.12f && middle <= 0.03f && longest > 1.5f*middle;
 }
 
 // Belt links and rounds carried by an accepted detachable magazine cannot

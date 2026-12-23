@@ -15,6 +15,7 @@
 #include "SkeletonX.h"
 
 #include "../xrRenderDX10/dx10BufferUtils.h"
+#include "../../Include/xrRender/VrMeshPart.h"
 
 #include "../../xrEngine/EnnumerateVertices.h"
 //////////////////////////////////////////////////////////////////////
@@ -410,11 +411,13 @@ void CSkeletonX_PM::Render(float LOD)
 	}
 	VERIFY(lod_id>=0 && lod_id<int(nSWI.count));
 	FSlideWindow& SW = nSWI.sw[lod_id];
+	if (m_vr_dirty) _VrUploadParts(*this);
 	_Render(rm_geom, SW.num_verts, SW.offset, SW.num_tris);
 }
 
 void CSkeletonX_ST::Render(float LOD)
 {
+	if (m_vr_dirty) _VrUploadParts(*this);
 	_Render(rm_geom, vCount, 0, dwPrimitives);
 }
 
@@ -1575,6 +1578,184 @@ IC void TEnumWeightedBoneVertices(vertex_buffer_type vertices, u16* indices, CBo
 			C(P);
 		}
 	}
+}
+
+// VR: small controls that have no bone (a bolt catch, a fire selector) are
+// turned by moving their own vertices, in the model's bind space, before
+// skinning. The CPU copy the hands and wallmarks read stays as modelled.
+#if defined(USE_DX10) || defined(USE_DX11)
+namespace
+{
+bool VrPointLess(const Fvector& a, const Fvector& b)
+{
+	return a.x != b.x ? a.x < b.x : a.y != b.y ? a.y < b.y : a.z < b.z;
+}
+
+template <typename Vertex>
+void VrFindVertices(const Vertex* source, u32 total, const Fvector* points, u32 count, xr_vector<u32>& out)
+{
+	for (u32 i = 0; i < total; ++i)
+		if (std::binary_search(points, points + count, source[i].P, VrPointLess))
+			out.push_back(i);
+}
+
+void VrPack(vertHW_1W& to, const vertBoned1W& v, Fvector P, const Fvector& N, const Fvector& T, const Fvector& B)
+{
+	Fvector2 uv;
+	uv.set(v.u, v.v);
+	to.set(P, N, T, B, uv, v.matrix * 3);
+}
+
+void VrPack(vertHW_2W& to, const vertBoned2W& v, Fvector P, const Fvector& N, const Fvector& T, const Fvector& B)
+{
+	Fvector2 uv;
+	uv.set(v.u, v.v);
+	to.set(P, N, T, B, uv, int(v.matrix0) * 3, int(v.matrix1) * 3, v.w);
+}
+
+// The vertices [from, to) as the buffer holds them, the parts where they are.
+template <typename Packed, typename Vertex, typename Parts>
+xr_vector<Packed> VrBuildVertices(const Vertex* source, const Parts& parts, u32 from, u32 to)
+{
+	xr_vector<Packed> out(to - from);
+	for (u32 i = from; i < to; ++i)
+	{
+		const Vertex& v = source[i];
+		VrPack(out[i - from], v, v.P, v.N, v.T, v.B);
+	}
+	for (const auto& part : parts)
+		for (u32 i : part.vertices)
+		{
+			if (i < from || i >= to) continue;
+			const Vertex& v = source[i];
+			Fvector P, N, T, B;
+			part.move.transform_tiny(P, v.P);
+			part.move.transform_dir(N, v.N);
+			part.move.transform_dir(T, v.T);
+			part.move.transform_dir(B, v.B);
+			VrPack(out[i - from], v, P, N, T, B);
+		}
+	return out;
+}
+}
+
+u32 CSkeletonX_ext::VrMovePart(u32 part, const Fvector* points, u32 count, const Fmatrix& move)
+{
+	const bool one = !!*Vertices1W;
+	if (part >= 8 || !points || !count || (!one && !*Vertices2W) || RenderMode == RM_SKINNING_SOFT) return 0;
+	if (part >= m_vr_parts.size()) m_vr_parts.resize(part + 1);
+	VrMeshPart& p = m_vr_parts[part];
+	if (p.points != points || p.count != count || !p.first.similar(points[0], 0.f))
+	{
+		// Another part in its place: what the last one moved goes back.
+		if (m_vr_own_vertices && !p.vertices.empty()) m_vr_dirty = m_vr_all = true;
+		p.points = points;
+		p.count = count;
+		p.first = points[0];
+		p.move.identity();
+		p.vertices.clear();
+		if (one) VrFindVertices(*Vertices1W, Vertices1W.size(), points, count, p.vertices);
+		else VrFindVertices(*Vertices2W, Vertices2W.size(), points, count, p.vertices);
+	}
+	if (p.vertices.empty()) return 0;
+	if (memcmp(&p.move, &move, sizeof(Fmatrix)) != 0)
+	{
+		p.move = move;
+		m_vr_dirty = true;
+	}
+	return u32(p.vertices.size());
+}
+
+void CSkeletonX_ext::VrResetParts()
+{
+	if (m_vr_parts.empty()) return;
+	m_vr_parts.clear();
+	m_vr_dirty = m_vr_all = m_vr_own_vertices;
+}
+
+void CSkeletonX_ext::_VrUploadParts(Fvisual& V)
+{
+	m_vr_dirty = false;
+	const bool one = !!*Vertices1W;
+	const u32 total = one ? Vertices1W.size() : *Vertices2W ? Vertices2W.size() : 0;
+	const u32 stride = one ? sizeof(vertHW_1W) : sizeof(vertHW_2W);
+	if (!total || total != V.vCount || !V.p_rm_Vertices) return;
+	// Only the stretch of the buffer the parts lie in.
+	u32 from = total, to = 0;
+	for (const VrMeshPart& part : m_vr_parts)
+		for (u32 i : part.vertices)
+		{
+			from = std::min(from, i);
+			to = std::max(to, i + 1);
+		}
+	if (!m_vr_own_vertices || m_vr_all || from >= to)
+	{
+		from = 0;
+		to = total;
+	}
+	m_vr_all = false;
+	xr_vector<vertHW_1W> packed1;
+	xr_vector<vertHW_2W> packed2;
+	const void* data;
+	if (one)
+	{
+		packed1 = VrBuildVertices<vertHW_1W>(*Vertices1W, m_vr_parts, from, to);
+		data = &packed1[0];
+	}
+	else
+	{
+		packed2 = VrBuildVertices<vertHW_2W>(*Vertices2W, m_vr_parts, from, to);
+		data = &packed2[0];
+	}
+	if (m_vr_own_vertices)
+	{
+		D3D_BOX box = {from * stride, 0, 0, to * stride, 1, 1};
+		HW.pContext->UpdateSubresource(V.p_rm_Vertices, 0, &box, data, 0, 0);
+		return;
+	}
+	// The model's own buffer is shared with its other instances.
+	ID3DVertexBuffer* own = nullptr;
+	if (FAILED(dx10BufferUtils::CreateVertexBuffer(&own, data, total * stride, false))) return;
+	HW.stats_manager.increment_stats_vb(own);
+	V.rm_geom.create(one ? dwDecl_01W : dwDecl_2W, own, V.p_rm_Indices);
+	HW.stats_manager.decrement_stats_vb(V.p_rm_Vertices);
+	_RELEASE(V.p_rm_Vertices);
+	V.p_rm_Vertices = own;
+	m_vr_own_vertices = true;
+}
+#else
+u32 CSkeletonX_ext::VrMovePart(u32, const Fvector*, u32, const Fmatrix&) { return 0; }
+void CSkeletonX_ext::VrResetParts() {}
+void CSkeletonX_ext::_VrUploadParts(Fvisual&) { m_vr_dirty = false; }
+#endif
+
+template <typename F>
+static void VrForMeshes(IRenderVisual* visual, F f)
+{
+	if (!visual) return;
+	for (xr_vector<IRenderVisual*>* list : {visual->get_children(), visual->get_children_invisible()})
+	{
+		if (!list) continue;
+		for (IRenderVisual* child : *list)
+		{
+			dxRender_Visual* mesh = static_cast<dxRender_Visual*>(child);
+			if (!mesh) continue;
+			if (mesh->Type == MT_SKELETON_GEOMDEF_ST) f(*static_cast<CSkeletonX_ST*>(mesh));
+			else if (mesh->Type == MT_SKELETON_GEOMDEF_PM) f(*static_cast<CSkeletonX_PM*>(mesh));
+		}
+	}
+}
+
+u32 vr_move_mesh_part(IRenderVisual* visual, u32 part, const Fvector* points, u32 count, const Fmatrix& move)
+{
+	u32 moved = 0;
+	VrForMeshes(visual, [&](CSkeletonX_ext& mesh) { moved += mesh.VrMovePart(part, points, count, move); });
+	return moved;
+}
+
+void vr_reset_mesh_parts(IRenderVisual* visual)
+{
+	VrForMeshes(visual, [](CSkeletonX_ext& mesh) { mesh.VrResetParts(); });
 }
 
 void CSkeletonX_ext::_EnumBoneVertices(SEnumVerticesCallback& C, Fvisual* V, u16 bone_id, u32 iBase, u32 iCount) const

@@ -120,7 +120,6 @@ inline float BodySizeFactor(float measured, float average)
     return std::min(std::max(measured/average,0.85f),1.20f);
 }
 constexpr float average_shoulder_width=0.36f; // between the shoulder joints
-constexpr float average_arm_length=0.60f;     // shoulder joint to wrist
 
 // Seated reach. Sitting, the real floor is nearer the eyes than the game's
 // floor is below the actor's eyes. A hand going down past `start` toward

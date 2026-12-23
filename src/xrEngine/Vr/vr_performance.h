@@ -47,7 +47,11 @@ enum class PerfStage : unsigned
     // the Lua GC step; and FrameCallback, every per-frame callback of the
     // simulation (physics, sound, level, game persistent) one by one, so a
     // slow one is named.
-    SimEvents, SimObjects, SimScheduler, SimScripts, SimLuaGC, FrameCallback, Count
+    SimEvents, SimObjects, SimScheduler, SimScripts, SimLuaGC, FrameCallback,
+    // Version 8: the sun's lighting per cascade (the first one includes the
+    // stencil mask, the far one the sun shafts) and the shafts alone. Sun less
+    // SunShadow and the three cascades is time in front of the shadow maps.
+    SunLightNear, SunLightMiddle, SunLightFar, SunShafts, Count
 };
 constexpr unsigned PerfStageCount = static_cast<unsigned>(PerfStage::Count);
 constexpr std::size_t PerfMaxFrames = 4096;

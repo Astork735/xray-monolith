@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "../../xrEngine/Vr/vr_performance.h"
 #include "../../xrEngine/igame_persistent.h"
 #include "../../xrEngine/environment.h"
 
@@ -1209,6 +1210,8 @@ void CRenderTarget::accum_direct_volumetric(u32 sub_phase, const u32 Offset, con
 	//	if (sub_phase!=SE_SUN_FAR) return;
 
 	if ((sub_phase != SE_SUN_NEAR) && (sub_phase != SE_SUN_FAR)) return;
+
+	vr::PerfScope timing(vr::PerfStage::SunShafts, true);
 
 // SSS : Deprecated
 /*	float w = float(Device.dwWidth);

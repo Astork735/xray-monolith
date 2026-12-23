@@ -4434,6 +4434,16 @@
     </ProjectReference>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <!-- xrGame.lib must stay under lib.exe's 4 GB limit (LNK1248). Whole program optimization makes each object
+       about four times larger, and these files only register functions for Lua. -->
+  <Target Name="ScriptExportsWithoutWpo" BeforeTargets="ClCompile">
+    <ItemGroup>
+      <ClCompile Condition="$([System.String]::Copy('%(Filename)').EndsWith('_script')) And '%(PrecompiledHeader)' != 'Create'">
+        <WholeProgramOptimization>false</WholeProgramOptimization>
+        <DisableSpecificWarnings>4652;%(ClCompile.DisableSpecificWarnings)</DisableSpecificWarnings>
+      </ClCompile>
+    </ItemGroup>
+  </Target>
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
   <ProjectExtensions>

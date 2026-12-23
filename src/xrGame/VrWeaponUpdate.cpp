@@ -581,6 +581,7 @@ void UpdateVrWeapons(CActor& actor)
     PIItem active_item=actor.inventory().ActiveItem();
     auto* held_weapon=VrHandsOnlyItem(active_item) ? nullptr : smart_cast<CWeapon*>(active_item);
     const int weapon_hand=held_weapon ? held_weapon->VrWeaponHand() : -1;
+    vr::SetWeaponHand(weapon_hand);
     // The support hand's secondary button, or the weapon hand's when the
     // weapon has no physical magazine release, invokes native reload,
     // including tri-state and double-barrel shotguns.

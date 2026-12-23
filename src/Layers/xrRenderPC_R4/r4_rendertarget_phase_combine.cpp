@@ -39,6 +39,25 @@ static bool vr_water_screen_bounds(Fvector4& bounds)
 	return true;
 }
 
+// Whether a final combine shader samples one of these textures. All of them are
+// bound; the compiler leaves the unread ones out of a shader's table.
+static bool vr_combine_samples(const ref_shader& combine, std::initializer_list<LPCSTR> textures)
+{
+	for (int element = 1; element <= 4; ++element)
+	{
+		ShaderElement* E = combine->E[element]._get();
+		if (!E) continue;
+		for (const ref_pass& pass : E->passes)
+		{
+			if (!pass._get() || !pass->ps._get()) return true;
+			R_constant_table& constants = pass->ps->constants;
+			for (LPCSTR texture : textures)
+				if (constants.get(texture)) return true;
+		}
+	}
+	return false;
+}
+
 bool CRenderTarget::vr_blur_small_needed()
 {
 	if (!g_vr_rendering_eye) return true;
@@ -47,20 +66,16 @@ bool CRenderTarget::vr_blur_small_needed()
 	if (ps_r2_nightvision > 0 || ps_r2_heatvision > 0 || !RImplementation.o.ssfx_bloom ||
 		ps_r2_ls_flags.test(R2FLAG_DOF) || RImplementation.o.dx10_msaa)
 		return true;
-	// The final combine has them bound, but needs them only if its shader
-	// samples them: the compiler leaves unread textures out of its table.
-	for (int element = 1; element <= 4; ++element)
-	{
-		ShaderElement* E = s_combine->E[element]._get();
-		if (!E) continue;
-		for (const ref_pass& pass : E->passes)
-		{
-			if (!pass._get() || !pass->ps._get()) return true;
-			R_constant_table& constants = pass->ps->constants;
-			if (constants.get("s_blur_4") || constants.get("s_blur_8")) return true;
-		}
-	}
-	return false;
+	return vr_combine_samples(s_combine, {"s_blur_4", "s_blur_8"});
+}
+
+bool CRenderTarget::vr_upscaled_pos_needed()
+{
+	if (!g_vr_rendering_eye || vr::PerfLegacy()) return true;
+	// Their readers: night and heat vision, and 3DSS reticles, which the eyes
+	// never draw. The final combine has the position bound as s_debug4.
+	return ps_r2_nightvision > 0 || ps_r2_heatvision > 0 || RImplementation.o.dx10_msaa ||
+		vr_combine_samples(s_combine, {"s_debug4"});
 }
 
 void CRenderTarget::DoAsyncScreenshot()
@@ -853,6 +868,11 @@ void CRenderTarget::phase_combine()
 
             // SceneAA is the upscaled/TAA result --->
 
+            // An eye has no upscaler: it needs the position and heat at the
+            // target's size only for the passes that read them there, and the
+            // weapon's depth also for what is drawn after upscaling.
+            const bool upscaled_pos = vr_upscaled_pos_needed();
+            if (upscaled_pos || RImplementation.afterUpscaling.size() > 0)
             {
                 // Full res stencil
                 PIX_EVENT(SSFX_FULLRES_STENCIL);
@@ -866,8 +886,17 @@ void CRenderTarget::phase_combine()
             }
 
             // Upscale position buffer & heat buffer ( Compatibility for 3DSS, NV and HV )
+            if (upscaled_pos)
             {
                 PIX_EVENT(SSFX_POS_UPSCALE);
+                // An eye has no history of its own: the other eye drew it, or
+                // it is as old as the last night vision. A hud mask of 1 makes
+                // the shader take the position as it is now.
+                if (g_vr_rendering_eye && !vr::PerfLegacy())
+                {
+                    const FLOAT no_history[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                    HW.pContext->ClearRenderTargetView(rt_upscaled_pos_pv->pRT, no_history);
+                }
                 phase_ssfx_upscale_pos();
             }
 

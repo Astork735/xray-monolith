@@ -15,7 +15,6 @@ namespace vr
 	struct GraphicsConfig
 	{
 		XrGraphicsRequirementsD3D11KHR requirements{ XR_TYPE_GRAPHICS_REQUIREMENTS_D3D11_KHR };
-		int64_t swapchain_format = 0;
 	};
 
 	bool QueryGraphicsRequirements(XrInstance instance, XrSystemId system, GraphicsConfig& out);

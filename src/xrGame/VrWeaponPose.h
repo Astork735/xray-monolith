@@ -16,6 +16,11 @@ inline bool MagazineBoneName(const char* name)
             if (!*at || std::tolower(static_cast<unsigned char>(*at)) != *term) return false;
         return true;
     };
+    // The release beside it is no magazine: GAMMA's RPK-16 drum and Mk47 have
+    // a "mag_release" paddle nearer the trigger, and the hand took that.
+    for (const char* at=name; *at; ++at)
+        for (const char* control:{"release","catch","button","latch","lever"})
+            if (starts(at,control)) return false;
     // "mag", "mag_1", and a capacity after it: GAMMA's SIG 550 "mag30".
     if (starts(name,"mag") && (name[3] == 0 || name[3] == '_' || (name[3] >= '0' && name[3] <= '9'))) return true;
     for (const char* at=name; *at; ++at)
@@ -55,6 +60,40 @@ float TurnAbout(const Matrix& first, const Matrix& now, const Matrix& parent, in
 
 inline const char* PoseBoneName(const char* name) { return name; }
 template<class Name> const char* PoseBoneName(const Name& name) { return name.c_str(); }
+
+// Which bones are one of the roots or hang below it, asked bone by bone. Each
+// climbs only to the first ancestor already answered, so all of a skeleton
+// costs one step a bone, not a climb to the root each.
+template<class Model>
+class SubtreeMarks
+{
+public:
+    explicit SubtreeMarks(Model& model) : m_model(model)
+    {
+        // The renderer's own limit is 64 bones (its visibility mask).
+        const unsigned count=model.LL_BoneCount();
+        m_count=static_cast<unsigned short>(count<kMost ? count : kMost);
+        std::fill(m_mark,m_mark+m_count,Unknown);
+    }
+    // Every root before the first question; one the model lacks adds nothing.
+    void Add(unsigned short root) { if (root<m_count) m_mark[root]=Below; }
+    bool operator[](unsigned short id)
+    {
+        if (id>=m_count) return false;
+        unsigned char answer=Apart;
+        unsigned short at=id;
+        for (unsigned short step=0;at<m_count && step<m_count;++step,at=m_model.LL_GetData(at).GetParentID())
+            if (m_mark[at]!=Unknown) { answer=m_mark[at]; break; }
+        for (at=id;at<m_count && m_mark[at]==Unknown;at=m_model.LL_GetData(at).GetParentID()) m_mark[at]=answer;
+        return answer==Below;
+    }
+private:
+    static constexpr unsigned kMost=256;
+    enum : unsigned char { Unknown, Apart, Below };
+    Model& m_model;
+    unsigned short m_count=0;
+    unsigned char m_mark[kMost];
+};
 
 // The overwrite pose callbacks restore full hierarchy poses, so the renderer
 // would still skin a hidden bone that shares a mesh chunk with visible ones
@@ -220,27 +259,5 @@ bool ApplyWeaponPose(Model& model, Poses& poses, Callback callback, unsigned cal
         CollapseHiddenSkinning(model);
     }
     return true;
-}
-// A collimator's reticle is seen only when the line from the eye to it
-// passes through the sight's window (a disc of radius around window,
-// facing along axis).
-template<class Vector>
-bool SightWindowHit(const Vector& eye, const Vector& reticle, const Vector& window,
-    const Vector& axis, float radius)
-{
-    const float vx=reticle.x-eye.x, vy=reticle.y-eye.y, vz=reticle.z-eye.z;
-    const float facing=vx*axis.x+vy*axis.y+vz*axis.z;
-    if (facing<=1e-4f) return false;
-    const float t=((window.x-eye.x)*axis.x+(window.y-eye.y)*axis.y+(window.z-eye.z)*axis.z)/facing;
-    const float dx=eye.x+vx*t-window.x, dy=eye.y+vy*t-window.y, dz=eye.z+vz*t-window.z;
-    return dx*dx+dy*dy+dz*dz<=radius*radius;
-}
-// A scope's image brightness for an eye `behind` metres behind the eyepiece
-// and `lateral` metres off its axis: full 3-10 cm behind and within 1 cm of
-// the axis, gone under 2 or past 15 cm behind, or 2.5 cm off axis.
-inline float ExitPupilFade(float behind, float lateral)
-{
-    const auto unit=[](float v) { return v<0.f ? 0.f : (v>1.f ? 1.f : v); };
-    return unit((0.15f-behind)/0.05f)*unit((behind-0.02f)/0.01f)*unit(1.f-(lateral-0.01f)/0.015f);
 }
 }

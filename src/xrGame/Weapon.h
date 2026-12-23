@@ -128,8 +128,9 @@ public:
     // VR: the texture of the current scope's flat-screen reticle (its window
     // in scopes.xml), or empty.
     // The scope's reticle texture file, and its part of that file (texels;
-    // all zero for the whole file).
-    shared_str VrScopeReticle(Frect* part = nullptr) const;
+    // all zero for the whole file). shape: its height for its width as the
+    // flat screen shows it (vr::FlatReticleShape).
+    shared_str VrScopeReticle(Frect* part = nullptr, float* shape = nullptr) const;
     bool VrHandFrame(Fmatrix& frame) const;
     bool VrTriggerPoint(Fvector& world) const;
     bool VrAuthoredHand(int side, struct VrHandPose& pose) const;

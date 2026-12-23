@@ -962,8 +962,8 @@ namespace
     float vr_reticle_rect[4] = {};
     bool vr_reticle_part = false;
     // vr_scope_reticle's optics: source, 3D-scope size and type, image, lens
-    // colour (r, g, b), time.
-    float vr_reticle_optics[12] = {0.f, 1.f, 0.f, 0.f, 1.f, 1.f, 1.f, 0.f, 1.f, 1.f, 0.f, 0.f};
+    // colour (r, g, b), time, the lens' shape, atlas, the reticle's shape.
+    float vr_reticle_optics[13] = {0.f, 1.f, 0.f, 0.f, 1.f, 1.f, 1.f, 0.f, 1.f, 1.f, 0.f, 0.f, 0.f};
     // A reflex sight's own reticle (vr_reflex_reticle) for the red-dot mode.
     shared_str vr_reflex_name, vr_reflex_loaded;
     ref_texture vr_reflex;
@@ -1035,12 +1035,24 @@ static const char vr_lens_shader[] =
     // mark's cell) as the dot draws it, nothing past its edge.
     "float4 dotmark(float2 t){float inside=(any(t<0)||any(t>1))?0:1;"
     " return reticle.Sample(linearSampler,part.xy+saturate(t)*part.zw)*inside;}"
+    // A flat-screen scope texture is a picture of the whole sight: its
+    // marks lie on painted glass (tint, grain, scratches, a soft dark
+    // edge) and its housing. Stretched over a whole screen the glass is
+    // faint; filling a lens it veils the view (the stock FN2000's green
+    // grain). A mark is clear of ink on both sides in some direction; what
+    // covers a point in every direction, the least of four opposite pairs'
+    // greater, is that glass or housing (its edge too), not a mark:
+    // only what rises above it is drawn. The housing is not: the
+    // lens has its own edge, and shows its view up to it.
+    "float4 marks(float2 t,float4 m){"
+    " float2 r=0.05*float2(extra.w,1); float2 d=r*0.7071; float g=2;"
+    " float2 o[4]={float2(r.x,0),float2(0,r.y),d,float2(d.x,-d.y)};"
+    " [unroll] for(int i=0;i<4;++i) g=min(g,max(probe(saturate(t+o[i]),0).a,probe(saturate(t-o[i]),0).a));"
+    " float a=saturate((m.a-g-0.06)/max(0.94-g,0.05))*(1-smoothstep(0.5,0.9,g));"
+    " return float4(m.rgb,a);}"
     "float4 mark(float2 t){"
     " bool mesh=optics.x>1.5;"
-    // Past a flat-screen texture's edge, its field stop (an opaque
-    // ground there) goes on; anything else is clear.
-    " float4 e=mesh?float4(0,0,0,0):probe(float2(0.5,0.005),0);"
-    " if(any(t<0)||any(t>1)) return float4(e.rgb,1)*step(0.99,e.a);"
+    " if(any(t<0)||any(t>1)) return float4(0,0,0,0);"
     " float4 m=reticle.Sample(linearSampler,part.xy+t*part.zw);"
     // An opaque texture (no alpha), which would cover the view, is
     // drawn by its lines alone: bright lines on a dark ground (a 3D
@@ -1048,15 +1060,18 @@ static const char vr_lens_shader[] =
     // on a light ground as black. Probed where the ground is: for 3D
     // scopes as 3DSS does (two points at the smallest mip); a
     // flat-screen texture may have no mips and is opaque round its
-    // circle, so two points inside the circle, off the crosshair.
+    // window, which can be small (the PSO-1's, the FN2000's), so two
+    // points further out and two near the middle, off the crosshair.
     " float level=mesh?24:0;"
     " float4 a=probe(mesh?float2(0.233,0.1):float2(0.5+0.3*extra.w,0.3),level);"
     " float4 b=probe(mesh?float2(0.1,0.233):float2(0.5-0.3*extra.w,0.7),level);"
-    " if(a.a>0.99&&b.a>0.99){"
+    " float mid=mesh?1:min(probe(float2(0.5+0.06*extra.w,0.43),0).a,probe(float2(0.5-0.06*extra.w,0.6),0).a);"
+    " if(min(a.a,b.a)>0.99&&mid>0.99){"
     "  float ground=dot(a.rgb+b.rgb,1.0/6);"
     "  float lum=dot(m.rgb,1.0/3);"
-    "  m=ground>0.5?float4(0,0,0,saturate((ground-lum)/ground)):float4(m.rgb,saturate(length(m.rgb)));}"
-    " if(!mesh) return m;"
+    "  m=ground>0.5?float4(0,0,0,saturate((ground-lum)/ground)):float4(m.rgb,saturate(length(m.rgb)));"
+    "  if(!mesh) return m;}"
+    " if(!mesh) return marks(t,m);"
     " int type=(int)(optics.z+0.5);"
     " float3 lit=dot(illum.rgb,1)>0.01?illum.rgb:float3(1,0.1,0.05);"
     " if(type==1) return float4(lit,m.a);"
@@ -1614,7 +1629,10 @@ void vr_scope_lens(const float* clip, const float* params, const float* geometry
         {
             reticle = vr_texture_view(vr_reticle);
             constants[22] = reticle ? 1.f : 0.f;
-            constants[23] = (part[3] - part[1]) / (part[2] - part[0]);
+            // Its height for its width: as the flat screen shows it, else
+            // its texels square.
+            constants[23] = vr_reticle_optics[12] > 0.f ? vr_reticle_optics[12] :
+                (part[3] - part[1]) / (part[2] - part[0]);
             constants[24] = part[0] / w; constants[25] = part[1] / h;
             constants[26] = (part[2] - part[0]) / w; constants[27] = (part[3] - part[1]) / h;
             // A red dot's atlas of marks through a magnifier: the mark
@@ -1656,8 +1674,8 @@ void vr_scope_reticle(const char* texture, const float* rect, const float* optic
     vr_reticle_name = texture && texture[0] ? texture : nullptr;
     vr_reticle_part = rect != nullptr;
     for (int i = 0; i < 4; ++i) vr_reticle_rect[i] = rect ? rect[i] : 0.f;
-    static const float plain[12] = {0.f, 1.f, 0.f, 0.f, 1.f, 1.f, 1.f, 0.f, 1.f, 1.f, 0.f, 0.f};
-    for (int i = 0; i < 12; ++i) vr_reticle_optics[i] = optics ? optics[i] : plain[i];
+    static const float plain[13] = {0.f, 1.f, 0.f, 0.f, 1.f, 1.f, 1.f, 0.f, 1.f, 1.f, 0.f, 0.f, 0.f};
+    for (int i = 0; i < 13; ++i) vr_reticle_optics[i] = optics ? optics[i] : plain[i];
     // A flat-screen reticle without a source given (an older caller).
     if (vr_reticle_name.size() && vr_reticle_optics[0] < 0.5f) vr_reticle_optics[0] = 1.f;
     if (vr_reticle_optics[1] <= 0.f) vr_reticle_optics[1] = 1.f;

@@ -12,6 +12,7 @@
 
 # exclude binaries and temporary files
 _build/
+/build/
 /src/*.tss
 /**/x64/
 # Keep the Streamline import library while ignoring other x64 build outputs.
@@ -21,6 +22,7 @@ _build/
 **/.vs/
 *.pdb
 *.obj
+*.pch
 *.ilk
 *.user
 *.VC.db

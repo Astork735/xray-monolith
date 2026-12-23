@@ -717,9 +717,14 @@ IRenderVisual* BeltVisual(PIItem item)
 {
     auto* hud_item=smart_cast<CHudItem*>(item);
     const shared_str section=hud_item ? hud_item->HudSection() : shared_str();
-    if (!section.size() || !pSettings->section_exist(section) || !pSettings->line_exist(section,"item_visual"))
-        return item->object().Visual();
-    BeltCopy& copy=g_belt_copies[section];
+    auto found=g_belt_copies.find(section);
+    if (found==g_belt_copies.end())
+    {
+        if (!section.size() || !pSettings->section_exist(section) || !pSettings->line_exist(section,"item_visual"))
+            return item->object().Visual();
+        found=g_belt_copies.emplace(section,BeltCopy()).first;
+    }
+    BeltCopy& copy=found->second;
     if (!copy.tried)
     {
         copy.tried=true;
@@ -1380,17 +1385,12 @@ const AuthoredGrip* SampleAuthoredGrip(const shared_str& section, bool left=fals
     player_hud_motion_container* motions=g_player_hud->get_hand_motions(section.c_str());
     player_hud_motion* idle=motions ? motions->find_motion("anm_idle") : nullptr;
     if (!idle || idle->m_animations.empty()) return nullptr;
-    xr_vector<shared_str> anchors;
-    for (const auto& item:pSettings->r_section(hands).Data)
-        if (strstr(item.first.c_str(),"ancor_")==item.first.c_str()) anchors.push_back(item.second);
-    const bool lead=READ_IF_EXISTS(pSettings,r_bool,section,"lh_lead_gun",false);
-    const u16 place=READ_IF_EXISTS(pSettings,r_u16,section,"attach_place_idx",0);
-    const size_t anchor_index=lead ? 0 : place;
-    if (anchor_index>=anchors.size()) return nullptr;
+    shared_str anchor_name;
+    if (!vrwi::HudAnchor(hands,section,anchor_name)) return nullptr;
     IRenderVisual* visual=::Render->model_Create(pSettings->r_string(hands,"visual"));
     auto* animated=visual ? visual->dcast_PKinematicsAnimated() : nullptr;
     auto* model=visual ? visual->dcast_PKinematics() : nullptr;
-    const u16 anchor=model ? model->LL_BoneID(anchors[anchor_index]) : BI_NONE;
+    const u16 anchor=model ? model->LL_BoneID(anchor_name) : BI_NONE;
     if (animated && anchor!=BI_NONE)
     {
         vrwi::PlayHandsMotion(*animated,idle->m_animations[0].mid);
@@ -1564,7 +1564,7 @@ namespace
 // Taken when the hand has kept still on the item for two frames (the
 // idle's blend in is over), at 0.4 s whatever it shows; once per hands and
 // item section for the session.
-struct GripCapture { shared_str key; Fmatrix last=Fidentity; int still=0; u32 since=0; };
+struct GripCapture { shared_str hands, section, key; Fmatrix last=Fidentity; int still=0; u32 since=0; };
 GripCapture g_grip_capture[2];
 
 void CaptureItemGrip(CHudItem& item, bool left)
@@ -1573,8 +1573,14 @@ void CaptureItemGrip(CHudItem& item, bool left)
     attachable_hud_item* hud=item.HudItemData();
     if (!g_player_hud || !hud || !hud->m_model || !g_player_hud->m_model || !g_player_hud->m_model_2)
     { capture=GripCapture{}; return; }
-    const shared_str key=GripKey(g_player_hud->section_name(),item.HudSection(),left);
-    if (capture.key!=key) { capture=GripCapture{}; capture.key=key; }
+    const shared_str hands_section=g_player_hud->section_name(), section=item.HudSection();
+    if (!capture.key.size() || capture.hands!=hands_section || capture.section!=section)
+    {
+        capture=GripCapture{};
+        capture.hands=hands_section; capture.section=section;
+        capture.key=GripKey(hands_section,section,left);
+    }
+    const shared_str key=capture.key;
     // Sampled first: the capture replaces that sample.
     if (!SampleAuthoredGrip(item.HudSection(),left)) return;
     AuthoredGrip& grip=g_authored_grips[key];
@@ -1871,8 +1877,8 @@ void VrBinocularsUpdate(CActor& actor)
     const float magnification=std::max(g_fov/zoom*vr::ScopeZoomScale(),1.f);
     // Its own reticle: the flat-screen binocular texture (scopes.xml).
     Frect part;
-    const shared_str reticle=binoculars->VrScopeReticle(&part);
     vr::ScopeOptics optics;
+    const shared_str reticle=binoculars->VrScopeReticle(&part,&optics.reticle_shape);
     if (reticle.size())
     {
         optics.reticle=reticle.c_str();

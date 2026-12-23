@@ -49,12 +49,7 @@ void AddBoxTriangles(std::vector<vr::Tri>& tris, const Fmatrix& form, const Fvec
     Fvector p[8];
     for (int n=0;n<8;++n)
         form.transform_tiny(p[n],Fvector().set(n&1 ? half.x : -half.x,n&2 ? half.y : -half.y,n&4 ? half.z : -half.z));
-    static const int faces[6][4]={{0,1,3,2},{4,6,7,5},{0,4,5,1},{2,3,7,6},{0,2,6,4},{1,5,7,3}};
-    for (const auto& f:faces)
-    {
-        tris.push_back({V(p[f[0]]),V(p[f[1]]),V(p[f[2]])});
-        tris.push_back({V(p[f[0]]),V(p[f[2]]),V(p[f[3]])});
-    }
+    AddBoxFaces(tris,p);
 }
 // Tessellate fallback physics primitives when preparing contact geometry.
 // Curved primitives are conservatively tessellated only at geometry build.
@@ -298,6 +293,9 @@ std::shared_ptr<const VrItemContact> ItemContact(CPhysicsShellHolder& object)
         const CObject* object=nullptr; const IRenderVisual* visual=nullptr;
         const void* bones=nullptr; const CPhysicsShell* shell=nullptr;
         uint64_t shape=0; u16 elements=0;
+        // When its shape was last read, with what was drawn and simulated
+        // then: the same again in that frame is the same shape.
+        u32 frame=0; u64 shown=0; bool active=false;
         std::shared_ptr<VrItemJob> job;
     };
     static Lookup recent[2]; static unsigned next=0;
@@ -324,11 +322,26 @@ std::shared_ptr<const VrItemContact> ItemContact(CPhysicsShellHolder& object)
     const void* bone_data=bones ? &model->LL_GetData(0) : nullptr;
     CPhysicsShell* shell=object.PPhysicsShell();
     const u16 elements=shell ? shell->get_ElementsNumber() : 0;
-    const uint64_t shape=ShapeVersion(model,shell);
+    const u64 shown=model ? model->LL_GetBonesVisible() : 0;
+    const bool active=shell && shell->isActive();
     std::shared_ptr<VrItemJob> job;
+    const auto same=[&](const Lookup& cached)
+    {
+        return cached.job && cached.object==&object && cached.visual==visual && cached.bones==bone_data &&
+            cached.shell==shell && cached.elements==elements;
+    };
     for (const Lookup& cached:recent)
-        if (cached.object==&object && cached.visual==visual && cached.bones==bone_data && cached.shell==shell &&
-            cached.shape==shape && cached.elements==elements) { job=cached.job; break; }
+        if (same(cached) && cached.frame==Device.dwFrame && cached.shown==shown && cached.active==active)
+        { job=cached.job; break; }
+    const uint64_t shape=job ? 0 : ShapeVersion(model,shell);
+    if (!job)
+        for (Lookup& cached:recent)
+            if (same(cached) && cached.shape==shape)
+            {
+                cached.frame=Device.dwFrame; cached.shown=shown; cached.active=active;
+                job=cached.job;
+                break;
+            }
     if (!job)
     {
         const vr::ItemContactKey key{object.cNameVisual().c_str(),bone_data,bones,shape};
@@ -339,7 +352,7 @@ std::shared_ptr<const VrItemContact> ItemContact(CPhysicsShellHolder& object)
             entry=job=std::make_shared<VrItemJob>();
             StartContactBuild(visual,model,shell,key,job);
         }
-        recent[next++%2]={&object,visual,bone_data,shell,shape,elements,job};
+        recent[next++%2]={&object,visual,bone_data,shell,shape,elements,Device.dwFrame,shown,active,job};
     }
     job->used=Device.dwTimeGlobal;
     return job->ready.load(std::memory_order_acquire) ? job->result : nullptr;
@@ -491,7 +504,7 @@ bool VrHeldItemContactPose(CActor& actor,int side,CPhysicsShellHolder& item,Fmat
     }
     hold.last_frame=Device.dwFrame;
     const float t=clampr(float(Device.dwTimeGlobal-hold.started)/(vr::PlacementDefaults().settle_seconds*1000.f),0.f,1.f);
-    hold.offset.c.lerp(hold.from,hold.target,t*t*(3.f-2.f*t));
+    hold.offset.c.lerp(hold.from,hold.target,vr::SmoothStep(t));
     world.mul_43(hand,hold.offset);
     return true;
 }

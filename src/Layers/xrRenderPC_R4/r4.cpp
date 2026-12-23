@@ -17,7 +17,6 @@
 #include "../xrRender/ShaderResourceTraits.h"
 
 #include "../../xrCore/profiler.h"
-#include "../../xrCore/ShaderSourceCRC.h"
 
 #include "D3DX10Core.h"
 
@@ -1416,11 +1415,36 @@ static HRESULT create_shader(
 }
 
 //--------------------------------------------------------------------------------------------------------------
+// The headers read while shaders load: 250 shaders open the same 170 headers some
+// 8,000 times. shader_compile() drops them after a second without a shader, so an
+// edited header is read again by the next reload.
+static xr_map<xr_string, xr_string> shader_headers;
+
 class includer : public ID3DInclude
 {
 public:
 	HRESULT __stdcall Open(D3D10_INCLUDE_TYPE IncludeType, LPCSTR pFileName, LPCVOID pParentData, LPCVOID* ppData,
 	                       UINT* pBytes)
+	{
+		auto known = shader_headers.find(pFileName);
+		if (known == shader_headers.end())
+		{
+			xr_string text;
+			if (!Read(pFileName, text)) return E_FAIL;
+			known = shader_headers.emplace(pFileName, std::move(text)).first;
+		}
+		*ppData = known->second.c_str();
+		*pBytes = UINT(known->second.size());
+		return D3D_OK;
+	}
+
+	HRESULT __stdcall Close(LPCVOID pData)
+	{
+		return D3D_OK;
+	}
+
+private:
+	static bool Read(LPCSTR pFileName, xr_string& text)
 	{
 		string_path pname;
 		strconcat(sizeof(pname), pname, ::Render->getShaderPath(), pFileName);
@@ -1429,49 +1453,61 @@ public:
 		{
 			// possibly in shared directory or somewhere else - open directly
 			R = FS.r_open("$game_shaders$", pFileName);
-			if (0 == R) return E_FAIL;
+			if (0 == R) return false;
 		}
+		text.assign(static_cast<const char*>(R->pointer()), R->length());
+		FS.r_close(R);
 
 		// Blood on bodies: with the blood shader mod installed, whatever
 		// gbuffer_stage.h the shader set ships (stock or a shader pack) keeps
-		// its own pack_gbuffer, renamed, and blood_body.h wraps it.
-		static const char prefix[] = "#define pack_gbuffer pack_gbuffer_base\r\n";
-		static const char suffix[] = "\r\n#undef pack_gbuffer\r\n#include \"blood_body.h\"\r\n";
+		// its own pack_gbuffer, renamed, and blood_body.h wraps it. A header that
+		// already carries the blood code (an older blood mod's own copy) must not
+		// get it twice.
 		string_path blood_path, blood_name;
 		strconcat(sizeof(blood_name), blood_name, ::Render->getShaderPath(), "blood_body.h");
-		bool wrap = 0 == stricmp(pFileName, "gbuffer_stage.h") && FS.exist(blood_path, "$game_shaders$", blood_name);
-		// A header that already carries the blood code (an older blood mod's
-		// own copy) must not get it twice.
-		if (wrap)
+		if (0 == stricmp(pFileName, "gbuffer_stage.h") && FS.exist(blood_path, "$game_shaders$", blood_name) &&
+			text.find("L_blood_count") == xr_string::npos)
 		{
-			const xr_string text(static_cast<const char*>(R->pointer()), R->length());
-			wrap = text.find("L_blood_count") == xr_string::npos;
+			text.insert(0, "#define pack_gbuffer pack_gbuffer_base\r\n");
+			text += "\r\n#undef pack_gbuffer\r\n#include \"blood_body.h\"\r\n";
 		}
-
-		// duplicate and zero-terminate
-		u32 size = R->length();
-		const u32 extra = wrap ? u32(sizeof(prefix) - 1 + sizeof(suffix) - 1) : 0;
-		u8* data = xr_alloc<u8>(size + extra + 1);
-		u8* at = data;
-		if (wrap) { CopyMemory(at, prefix, sizeof(prefix) - 1); at += sizeof(prefix) - 1; }
-		CopyMemory(at, R->pointer(), size);
-		at += size;
-		if (wrap) { CopyMemory(at, suffix, sizeof(suffix) - 1); at += sizeof(suffix) - 1; }
-		*at = 0;
-		size += extra;
-		FS.r_close(R);
-
-		*ppData = data;
-		*pBytes = size;
-		return D3D_OK;
-	}
-
-	HRESULT __stdcall Close(LPCVOID pData)
-	{
-		xr_free(pData);
-		return D3D_OK;
+		return true;
 	}
 };
+
+// The name of a build in the shader cache: a hash of what the compiler gets, the
+// text after the preprocessor with the entry point, target and flags. A setting or
+// a mod that does not change this shader's text keeps its build, and installs that
+// share one appdata folder (Anomaly and GAMMA) keep theirs side by side.
+static bool shader_build_name(LPCVOID source, UINT source_size, D3D_SHADER_MACRO const* defines, includer& headers,
+                              LPCSTR entry, LPCSTR target, DWORD flags, string32& result)
+{
+	LPD3DBLOB text = NULL;
+	LPD3DBLOB errors = NULL;
+	HRESULT const hr = D3DPreprocess(source, source_size, "", defines, &headers, &text, &errors);
+	_RELEASE(errors);
+	if (FAILED(hr))
+	{
+		_RELEASE(text);
+		return false;
+	}
+
+	u64 hash = 0xcbf29ce484222325ull; // FNV-1a
+	auto const add = [&hash](LPCVOID data, size_t size)
+	{
+		u8 const* const bytes = static_cast<u8 const*>(data);
+		for (size_t i = 0; i < size; ++i)
+			hash = (hash ^ bytes[i]) * 0x100000001b3ull;
+	};
+	add(text->GetBufferPointer(), text->GetBufferSize());
+	add(entry, xr_strlen(entry) + 1);
+	add(target, xr_strlen(target) + 1);
+	add(&flags, sizeof(flags));
+	_RELEASE(text);
+
+	xr_sprintf(result, "%016llx", hash);
+	return true;
+}
 
 static inline bool match_shader_id(LPCSTR const debug_shader_id, LPCSTR const full_shader_id,
                                    FS_FileSet const& file_set, string_path& result);
@@ -2207,6 +2243,10 @@ HRESULT CRender::shader_compile(
 
 	HRESULT _result = E_FAIL;
 
+	static ULONGLONG last_shader = 0;
+	if (GetTickCount64() - last_shader > 1000) shader_headers.clear();
+	includer Includer;
+
 	string_path folder_name, folder;
 	xr_strcpy(folder, "r3\\objects\\r4\\");
 	xr_strcat(folder, name);
@@ -2233,7 +2273,11 @@ HRESULT CRender::shader_compile(
 		xr_strcat(file, ".");
 		xr_strcat(file, extension);
 		xr_strcat(file, "\\");
-		xr_strcat(file, sh_name);
+		// Without a name (a header is missing) the compiler says why below.
+		string32 build_name;
+		bool const named = shader_build_name(pSrcData, SrcDataLen, defines, Includer, pFunctionName, pTarget, Flags,
+		                                     build_name);
+		xr_strcat(file, named ? build_name : sh_name);
 		FS.update_path(file_name, "$app_data_root$", file);
 	}
 	else
@@ -2242,36 +2286,10 @@ HRESULT CRender::shader_compile(
 		xr_strcat(file_name, temp_file_name);
 	}
 
-	u32 source_crc = 0;
-	if (useGeneratedShaderCache)
-		source_crc = getShaderSourceCrc32(pSrcData, SrcDataLen, ::Render->getShaderPath());
-
 	if (FS.exist(file_name))
 	{
 		IReader* file = FS.r_open(file_name);
-		if (useGeneratedShaderCache)
-		{
-			if (file->length() > 8)
-			{
-				u32 const saved_source_crc = file->r_u32();
-				if (saved_source_crc == source_crc)
-				{
-					u32 const crc = file->r_u32();
-					u32 const real_crc = crc32(file->pointer(), file->elapsed());
-
-					if (real_crc == crc)
-					{
-						_result = create_shader(pTarget, (DWORD*)file->pointer(), file->elapsed(), file_name, result, o.disasm);
-					}
-				}
-				else
-				{
-					Msg("~Shader cache source CRC mismatch for '%s': cached=0x%08x current=0x%08x, recompiling",
-						name, saved_source_crc, source_crc);
-				}
-			}
-		}
-		else if (file->length() > 4)
+		if (file->length() > 4)
 		{
 			u32 const crc = file->r_u32();
 
@@ -2287,7 +2305,7 @@ HRESULT CRender::shader_compile(
 
 	if (FAILED(_result))
 	{
-		includer Includer;
+		ULONGLONG const started = GetTickCount64();
 		LPD3DBLOB pShaderBuf = NULL;
 		LPD3DBLOB pErrorBuf = NULL;
 		_result =
@@ -2304,12 +2322,11 @@ HRESULT CRender::shader_compile(
 
 		if (SUCCEEDED(_result))
 		{
+			Msg("* shader %s.%s compiled in %u ms", name, extension, u32(GetTickCount64() - started));
+
 			IWriter* file = FS.w_open(file_name);
 
 			u32 const crc = crc32(pShaderBuf->GetBufferPointer(), pShaderBuf->GetBufferSize());
-
-			if (useGeneratedShaderCache)
-				file->w_u32(source_crc);
 
 			file->w_u32(crc);
 			file->w(pShaderBuf->GetBufferPointer(), (u32)pShaderBuf->GetBufferSize());
@@ -2329,6 +2346,7 @@ HRESULT CRender::shader_compile(
 		}
 	}
 
+	last_shader = GetTickCount64();
 	return _result;
 }
 

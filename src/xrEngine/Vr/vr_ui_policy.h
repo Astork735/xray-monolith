@@ -89,6 +89,14 @@ struct UiToggleState
         return click;
     }
 };
+// Whose lower button opens the inventory: the hand not holding the weapon
+// (none held: the off hand). With a menu open always the left X: the right
+// A clicks there.
+inline int InventoryHand(int weapon_hand, int dominant, bool menu_open)
+{
+    if (menu_open) return 0;
+    return 1-(weapon_hand>=0 ? weapon_hand : dominant);
+}
 // Steadies the menu cursor against hand jitter (vr_cursor_smoothing). At
 // rest the cursor trails with a time constant of `strength` hundredths of a
 // second; the further it trails the real ray, the shorter that gets, so a

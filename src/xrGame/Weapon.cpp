@@ -348,7 +348,7 @@ bool CWeapon::VrAimTransform(Fmatrix& world) const
 {
     return m_vr_interaction && m_vr_interaction->AimTransform(world);
 }
-shared_str CWeapon::VrScopeReticle(Frect* part) const
+shared_str CWeapon::VrScopeReticle(Frect* part, float* shape) const
 {
     // The scope window (scopes.xml) is a full-screen static with the reticle
     // texture; its name changes with the scope, so the lookup is cached.
@@ -359,19 +359,27 @@ shared_str CWeapon::VrScopeReticle(Frect* part) const
     static shared_str window, texture;
     static Frect rect;
     static bool whole = true;
+    static float high = 0.f;
+    if (shape) *shape = 0.f;
     if (!m_scope_tex_name.size() || !pWpnScopeXml) return nullptr;
     if (window != m_scope_tex_name)
     {
         window = m_scope_tex_name;
         texture = nullptr;
         whole = true;
+        high = 0.f;
         LPCSTR id = nullptr;
         for (LPCSTR child : {"auto_static", "static"})
         {
             string256 path;
             xr_sprintf(path, "%s:%s:texture", m_scope_tex_name.c_str(), child);
             LPCSTR name = pWpnScopeXml->Read(path, 0, nullptr);
-            if (name && name[0]) { id = name; break; }
+            if (!name || !name[0]) continue;
+            id = name;
+            xr_sprintf(path, "%s:%s", m_scope_tex_name.c_str(), child);
+            high = vr::FlatReticleShape(pWpnScopeXml->ReadAttribFlt(path, 0, "width"),
+                pWpnScopeXml->ReadAttribFlt(path, 0, "height"), ui_core::screen_aspect());
+            break;
         }
         if (id)
         {
@@ -395,6 +403,7 @@ shared_str CWeapon::VrScopeReticle(Frect* part) const
         if (texture.size() && !whole) *part = rect;
         else part->set(0.f, 0.f, 0.f, 0.f);
     }
+    if (shape) *shape = high;
     return texture;
 }
 

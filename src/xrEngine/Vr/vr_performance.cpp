@@ -33,7 +33,8 @@ const char* const names[] = {"wait_frame", "begin_frame", "tracking", "input", "
     "light_shadow", "light_accum", "light_volumetric", "light_indirect", "volumetric_blur", "rain_wet",
     "post_pp", "hom_dry_run", "geo_hud", "geo_level", "geo_lods", "geo_grass", "wallmarks", "ssfx_sss",
     "emissive", "sun_cull", "sun_shadow", "sun_grass", "sim_events", "sim_objects", "sim_scheduler",
-    "sim_scripts", "sim_lua_gc", "frame_callback"};
+    "sim_scripts", "sim_lua_gc", "frame_callback", "sun_light_near", "sun_light_middle", "sun_light_far",
+    "sun_shafts"};
 static_assert(sizeof(names) / sizeof(*names) == PerfStageCount, "Update performance column names");
 const char* const view_names[] = {"right", "scope"};
 // The per-view slot (view_*_ms[view - 1][index]) of a stage recorded in the
@@ -307,7 +308,7 @@ void Dump()
     // Msg holds 2048 characters including the prefix.
     char line[2030];
     std::size_t used = 0;
-    Append(line, sizeof(line), used, "capture,%llu,frames,%u,version,7,slow_dropped,%u",
+    Append(line, sizeof(line), used, "capture,%llu,frames,%u,version,8,slow_dropped,%u",
         static_cast<unsigned long long>(capture.generation), static_cast<unsigned>(capture.count),
         capture.slow_dropped);
     Emit(file, line);

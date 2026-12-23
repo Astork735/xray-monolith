@@ -4,8 +4,10 @@
 #include "VrWeaponInteraction.h"
 #include "VrWeaponNames.h"
 #include "VrContactField.h"
+#include "VrWeaponPose.h"
 #include "../Include/xrRender/Kinematics.h"
 #include "../Include/xrRender/KinematicsAnimated.h"
+#include "../Include/xrRender/VrMeshPart.h"
 #include "../xrEngine/bone.h"
 #include "../xrEngine/EnnumerateVertices.h"
 
@@ -30,9 +32,29 @@ inline bool OnOneChain(IKinematics& model, u16 a, u16 b) { return Descends(model
 template<class F> void ForSubtree(IKinematics& model, u16 root, F f)
 {
     if (root==BI_NONE) return;
-    for (u16 id=0;id<model.LL_BoneCount();++id)
-        if (Descends(model,id,root)) f(id);
+    vr::SubtreeMarks<IKinematics> under(model);
+    under.Add(root);
+    for (u16 id=0,count=model.LL_BoneCount();id<count;++id)
+        if (under[id]) f(id);
 }
+// Moves root and every bone below it, in model space.
+inline void MoveSubtree(IKinematics& model, xr_vector<Fmatrix>& poses, u16 root, const Fmatrix& motion)
+{
+    ForSubtree(model,root,[&](u16 id) { if (id<poses.size()) poses[id]=Fmatrix().mul_43(motion,poses[id]); });
+}
+// Puts root at `pose`, what hangs from it carried along.
+inline void PutBone(IKinematics& model, xr_vector<Fmatrix>& poses, u16 root, const Fmatrix& pose)
+{
+    MoveSubtree(model,poses,root,Fmatrix().mul_43(pose,Fmatrix().invert(poses[root])));
+}
+// The bone a profile names; BI_NONE without a name or such a bone.
+inline u16 BoneNamed(IKinematics& model, const shared_str& name)
+{
+    return name.size() ? model.LL_BoneID(name.c_str()) : u16(BI_NONE);
+}
+// The hands model's bone (its "ancor_" lines) the game hangs a HUD section's
+// item from; false when the hands list none for it.
+bool HudAnchor(const shared_str& hands, const shared_str& section, shared_str& anchor);
 // The bind-space vertices of root and every bone below it.
 void EnumSubtreeVertices(IKinematics& model, u16 root, SEnumVerticesCallback& out);
 // Model-space pose of a bone below a part VR draws at its bind place (a
@@ -134,11 +156,32 @@ inline vr::V3 V(const Fvector& v)
 { return vr::V3(v.x,v.y,v.z); }
 inline Fvector F(const vr::V3& v)
 { Fvector r; r.set(v.x,v.y,v.z); return r; }
+// A box's faces from its corners: bit 0 of a corner's number is its x end,
+// bit 1 its y end, bit 2 its z end.
+inline void AddBoxFaces(std::vector<vr::Tri>& tris, const Fvector (&corner)[8])
+{
+    static const int faces[6][4]={{0,1,3,2},{4,6,7,5},{0,4,5,1},{2,3,7,6},{0,2,6,4},{1,5,7,3}};
+    for (const auto& f:faces)
+    {
+        tris.push_back({V(corner[f[0]]),V(corner[f[1]]),V(corner[f[2]])});
+        tris.push_back({V(corner[f[0]]),V(corner[f[2]]),V(corner[f[3]])});
+    }
+}
 inline vr::Frame ToFrame(const Fmatrix& m)
 {
     vr::Frame f;
     f.i=V(m.i); f.j=V(m.j); f.k=V(m.k); f.c=V(m.c);
     return f;
+}
+// Part way (0..1) from one pose to another: turned and moved straight there.
+inline Fmatrix BlendPose(const Fmatrix& from, const Fmatrix& to, float t)
+{
+    Fquaternion a, b, q;
+    a.set(from); b.set(to);
+    q.slerp(a,b,t);
+    Fmatrix pose; pose.rotation(q);
+    pose.c.lerp(from.c,to.c,t);
+    return pose;
 }
 inline Fmatrix ToMatrix(const vr::Frame& f)
 {
@@ -181,7 +224,9 @@ Fvector GrabPoint(IKinematics& model, u16 part, bool pistol, float centre_x);
 // each knob's outer face. False for a part with a body across the bore (an
 // AR-15's T, an MP7's) or on one side only.
 struct KnobPair { Fvector left, right; };
-std::optional<KnobPair> SideKnobs(IKinematics& model, u16 part, float centre_x);
+// joined: a handle passing through the receiver with an end on each side
+// counts too, its ends 2.5 cm or more out.
+std::optional<KnobPair> SideKnobs(IKinematics& model, u16 part, float centre_x, bool joined=false);
 // A private copy of a hud model, for sampling its animations.
 IRenderVisual* HudCopy(LPCSTR visual);
 // Plays a motion on every partition of a model, from its first frame.

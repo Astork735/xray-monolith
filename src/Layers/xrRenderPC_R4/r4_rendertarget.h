@@ -85,6 +85,9 @@ public:
 	// Whether this view's quarter and eighth blurs (rt_blur_4, rt_blur_8)
 	// have a reader: phase_blur skips them when not. Always true on desktop.
 	bool vr_blur_small_needed();
+	// Whether this view's upscaled position and heat (rt_upscaled_pos,
+	// rt_upscaled_heat) have a reader. Always true on desktop.
+	bool vr_upscaled_pos_needed();
 private:
 	struct VrScreenTarget
 	{

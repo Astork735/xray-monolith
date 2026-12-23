@@ -3,6 +3,7 @@
 #include "VrHand.h"
 #include "VrPistolState.h"
 #include "VrReloadRules.h"
+#include "VrReloadDerivation.h"
 #include "VrCylinder.h"
 #include "VrOpenBolt.h"
 #include "VrHandFit.h"
@@ -11,6 +12,8 @@
 #include "VrActionPath.h"
 #include "VrPickupPolicy.h"
 #include "VrSupportAction.h"
+#include "VrInteractionCompat.h"
+#include "VrSmallParts.h"
 #include "VrWeaponPose.h"
 #include "VrFireModeFeedback.h"
 #include "../xrEngine/Vr/vr_scope_optics.h"
@@ -208,6 +211,9 @@ public:
     // The own fore-end hold (m_support_free) in weapon space, as far as it has
     // settled from where the hand closed (m_support_closed) onto m_support_hand.
     Fmatrix SupportHoldLocal() const;
+    // The support hand closes on the seated magazine (m_mag_grip): drawn on
+    // its surface, fixed to the weapon, until it lets go or draws it out.
+    void GripSeatedMagazine(const Fmatrix& world, const Fmatrix& hand);
     // Hands are symmetric: the weapon is held by whichever hand drew it and
     // the other hand supports. The side is 0 (left) or 1 (right), as vr:: takes it.
     int WeaponHand() const { return vr::Index(m_hand); }
@@ -265,7 +271,7 @@ public:
     // m_grip, ...): written once by CommitEdges when the update leaves by
     // any path. A path that passes the weapon between hands changes `next`
     // before it leaves.
-    struct Edges { bool trigger, grip[2], button, secondary, mag_trigger; };
+    struct Edges { bool trigger, grip[2], action_button, feed_button, mag_trigger, support_button; };
     struct CommitEdges
     {
         CVrWeaponInteraction& self;
@@ -295,7 +301,14 @@ public:
         bool support_valid=false, held_valid=false;
         bool on_part=false;  // the support hand works a part or the belt (UpdateParts)
         bool has_release=false;  // a bolt catch, slide stop or release
-        bool grip[2]{}, mag_trigger=false, mag_hold=false, button=false, secondary=false;
+        bool grip[2]{}, mag_trigger=false, mag_hold=false;
+        // B (the weapon hand's upper button): a locked action's release, the
+        // fire mode, a slide held back by hand. A (its lower
+        // button): the magazine, a break-action's lever, a cylinder.
+        bool action_button=false, feed_button=false;
+        // The support hand's lower button (X; A when the right hand supports):
+        // a release the support hand works (support_mag_release).
+        bool support_button=false;
         vr::SupportAction support_action=vr::SupportAction::None;
     };
     // What a pull of the support trigger works this frame (vr::ChooseSupportAction).
@@ -310,9 +323,13 @@ public:
     void UpdateSupport(CActor& actor, const Handling& h);
     // A taken slide or handle follows the hand; let go, it returns or stays.
     void MoveRack(const Handling& h);
-    // The magazine release (B) and the support hand taking a magazine out.
+    // The hand-worked action at `position` of its travel: what it throws out
+    // on the way back (a live round, a fired case) leaves at the port.
+    void StrokeAction(const Fmatrix& world, float position);
+    // The magazine release (A, or the support hand's X on a weapon whose
+    // release that hand works) and the support hand taking a magazine out.
     void WorkMagazine(Handling& h);
-    // Bolt catch, handle slap, dust cover, launcher, and the A button.
+    // Bolt catch (and its slap), handle slap, dust cover, launcher, and B.
     void WorkActionControls(CActor& actor, const Handling& h);
     // A variable scope's power ring: taken by a pull of the support trigger
     // at it (ZoomScope), turned while the trigger is held.
@@ -393,6 +410,9 @@ private:
         // VR renders only its canonical magazine; IDs are cached solely for
         // derivation on this skeleton, names for posing other private copies.
         xr_vector<shared_str> reload_magazines;
+        // The rounds the model shows apart (MeasureRounds): in the magazine
+        // from the bottom up, in the chamber, and any others on the gun.
+        xr_vector<shared_str> round_bones, chamber_rounds, loose_rounds;
         xr_vector<u8> reload_magazine_mask;
         // A bone of an alternate reload magazine on a skeleton of `count` bones.
         bool ReloadMagazineBone(u16 id, size_t count) const
@@ -442,6 +462,10 @@ private:
         // Loaded a round at a time through the open action (a bolt-action's
         // internal magazine), at loading_port, only with the action open.
         bool internal_rounds=false;
+        // Its opening, the bolt drawn back: anywhere between the two takes a
+        // round (vr::OpenAction). Chosen with internal_rounds, not in the
+        // disk cache.
+        Fvector loading_rear{}, loading_front{};
         // The manual action's path from its own shot animation (a bolt's
         // lift and pull, a lever's swing), and every moving bone's
         // model-space pose per path key (key-major).
@@ -455,6 +479,11 @@ private:
         Fvector dust_cover_grab{};
         // Where the bolt catch or slide stop is pressed (model space).
         Fvector release_point{};
+        // The bolt catch or slide stop, where the model has it apart
+        // (MeasureCatch): its pose on its parent at rest, holding the action
+        // open and pressed in.
+        shared_str catch_bone;
+        Fmatrix catch_rest=Fidentity, catch_held=Fidentity, catch_pressed=Fidentity;
         // What derivation measured, for the mechanics classification.
         vr::MechanicsEvidence evidence;
         shared_str mag_extra_bones[2];
@@ -699,10 +728,10 @@ private:
     vr::OpenBolt m_open;
     // vr_contact_debug: when a shot's motion, and a rack, were last logged.
     u32 m_shot_noted=0, m_rack_noted=0;
-    bool m_trigger=false, m_grip[2]{}, m_button=false, m_secondary=false;
+    bool m_trigger=false, m_grip[2]{}, m_action_button=false, m_feed_button=false, m_support_button=false;
     bool m_mag_trigger=false;
     bool m_racking=false, m_racked=false, m_inserting=false;
-    // A lever gun worked by the weapon hand alone: with its grip and B held,
+    // A lever gun worked by the weapon hand alone: with its grip and A held,
     // a swing of the gun down throws the lever open, a swing up shuts it
     // (WorkLeverByHand). Where the lever is heading (0 shut, 1 open), -1 idle.
     float m_lever_target=-1.f;
@@ -732,7 +761,46 @@ private:
     // separate handle travels with the hand even while the bolt is locked
     // back (an AR-15's handle is pulled back to meet a held-open carrier).
     float m_rack_hand_z=0.f, m_handle_pull=0.f;
+    // The part is against its back stop, or runs home by its spring after
+    // the hand let go: each end is felt once.
+    bool m_rack_at_stop=false, m_rack_homing=false;
     bool m_handle_hooked=false;  // an HK's handle in its notch
+    // The interaction this weapon's own checked entry gives it
+    // (vr_weapon_interactions.ltx, VrInteractionCompat.h), or none.
+    vr::InteractionSet m_interaction;
+    // support_mag_release: the support trigger holds the seated magazine,
+    // the support hand's lower button presses its release, and pulling draws
+    // it out. In weapon space: the hand where it closed, the same drawn on
+    // the magazine's surface, and its place when the release was pressed.
+    vr::MagazineGrip m_mag_grip;
+    Fmatrix m_mag_grip_closed=Fidentity, m_mag_grip_hand=Fidentity;
+    Fvector m_mag_press{};
+    u32 m_mag_grip_time=0, m_mag_drawn_time=0;
+    // bolt_catch_slap: one release per contact with the catch.
+    vr::CatchContact m_catch_contact;
+    // The support hand's grip centre and palm at the last frame, from the
+    // catch in weapon space: a slap is followed between frames.
+    Fvector m_catch_hand[2]{};
+    bool m_catch_hand_known=false;
+    // The drawn catch or slide stop (PoseCatch), and how far the hand on it
+    // has it pushed in.
+    vr::CatchMotion m_catch_motion;
+    float m_catch_pushed=0.f, m_catch_at=0.f;
+    // Small controls the model draws without a bone, or an AR selector's bone
+    // (MeasureSmallParts): one per model, shared by its weapons.
+    struct SmallParts
+    {
+        xr_vector<Fvector> catch_points;       // sorted corners, for vr_move_mesh_part
+        vr::V3 catch_pin;
+        Fvector catch_press{};
+        vr::SelectorPart selector;             // without its pieces
+        xr_vector<Fvector> selector_points;
+        shared_str selector_bone;
+        Fmatrix selector_bind=Fidentity, selector_parent=Fidentity;  // its bind pose, its parent's inverted
+    };
+    std::shared_ptr<const SmallParts> m_small_parts;
+    float m_selector_at=0.f;       // where the selector is drawn (vr::SelectorMove)
+    bool m_selector_known=false;
     bool m_launcher_toggle=false;  // switched at the start of the next Interact
     // What the weapon is (classification and overrides), and where its
     // manual action is along its path (0 closed and turned down, 1 open).
@@ -1142,7 +1210,7 @@ private:
     // Short handling sounds (see PlayHandling).
     enum { SoundMagOut, SoundMagIn, SoundSlideBack, SoundSlideForward, SoundPumpBack,
         SoundPumpForward, SoundBreakOpen, SoundBreakClose, SoundShellIn,
-        SoundCoverOpen, SoundCoverClose, SoundBeltIn, SoundFireMode, SoundCylinderEject, SoundRoundOut,
+        SoundCoverOpen, SoundCoverClose, SoundBeltIn, SoundFireMode, SoundCylinderEject, SoundRoundOut, SoundCatch,
         SoundCount };
     ref_sound m_handling[SoundCount];
     bool m_handling_loaded[SoundCount]{};
@@ -1154,6 +1222,13 @@ private:
     // rockets, grenades, rounds taken by a reload); true if anything changed.
     bool CopyNativeVisibility(IKinematics& model, std::vector<unsigned char>& counted) const;
     void MeasureParts(IKinematics& model);
+    void MeasureCatch(IKinematics& model);
+    void PoseCatch(IKinematics& model, xr_vector<Fmatrix>& poses) const;
+    void MeasureSmallParts(IKinematics& model);
+    void PoseSmallParts(IKinematics& model, xr_vector<Fmatrix>& poses) const;
+    void MoveSelector();
+    // The catch or slide stop worked: its click, and pressed in if released.
+    void WorkCatch(const Fmatrix& world, bool released);
     float m_trigger_value=0.f;   // weapon hand's trigger travel, 0..1
     unsigned m_break_state=2;    // loaded barrels the gun shows (anm_idle_N)
     bool m_break_state_set=false;
@@ -1211,7 +1286,11 @@ private:
 
     bool LoadProfile();
     void AutoProfile(IKinematics& model);
+    // The belt's links in order, and the link each bone moves with.
+    void SetBeltChain(IKinematics& model, const xr_vector<u16>& chain);
     void CacheReloadMagazines(IKinematics& model);
+    // The rounds the model shows apart (round_bones and the two beside it).
+    void MeasureRounds(IKinematics& model);
     // What the weapon's own reload animation shows (no profile needed, so
     // modded weapons work): the magazine is the part it takes out and puts
     // back, leaving the well along its insertion path; a part it turns in
@@ -1234,6 +1313,8 @@ private:
     void HingeWorld(const Fmatrix& world, Fmatrix& moved) const;
     // Angle of a point about the hinge axis, + below the bore.
     float HingeAngle(const Fmatrix& world, const Fvector& point) const;
+    // The barrels come off or onto their catch; felt in the hand that did it.
+    void SetBreakOpen(bool open, const Fmatrix& world, Role by);
     Fvector ChamberWorld(const Fmatrix& world, int chamber) const;
     // A round (shell or cartridge) in the support hand: its middle in the
     // closed fist, nose where the hand points; false without a tracked hand.
@@ -1250,7 +1331,7 @@ private:
     Fvector RoundCentre() const;
     void SyncChambers();
     void InteractShells(CActor& actor, const Fmatrix& world, bool support_valid,
-        const Fmatrix& support_hand, bool mag_hold, bool support_grip, bool support_trigger, bool secondary);
+        const Fmatrix& support_hand, bool mag_hold, bool support_grip, bool support_trigger, bool feed_button);
     void EjectShell(int chamber, const Fmatrix& world);
     void DropCase(const Fmatrix& world, const Fvector& velocity);
     int SupportNear(const Fvector& grip, const Fvector& muzzle, const Fvector& forward,
@@ -1382,9 +1463,20 @@ private:
     // How far the launcher's sight is raised (0 folded, 1 up), following
     // the hold.
     float m_launcher_raise=0.f;
-    // A round riding the launcher's bore with the hand (vr::StepLauncherSlide).
-    bool m_round_guided=false;
-    float m_round_along=0.f;
+    // A round going into a bore with the hand (vr::StepRoundSlide): a
+    // launcher's, a barrel's or a revolver chamber's, or drawn into a loading
+    // port as it nears it. The line it rides, in weapon space.
+    vr::RoundSlide m_round_slide;
+    struct RoundLine
+    {
+        Fvector seat{}, axis{};   // its middle seated; the way in
+        float length=0.f, out=0.f; // from first taken to seated; of it before the mouth
+        int chamber=-1;
+        bool launcher=false;
+    } m_round_line;
+    float RoundLength() const;
+    // One frame of it, with its haptics.
+    vr::RoundSlideEvent SlideRound(const Fmatrix& world, bool holding, const Fvector& held, float radius, float leave);
     // The round held for a launcher is its own round in the weapon's model
     // (launcher_round_bone), not the ammunition's inventory model.
     bool HeldRoundFromModel() const { const LPCSTR bone=HeldRoundBone(); return bone && *bone; }
@@ -1462,12 +1554,18 @@ private:
     // magazine taken from it: that hand keeps it, as a loose magazine.
     void KeepHeldMagazine();
     void DropInserted(const Fmatrix& world);
+    // The magazine starts sliding out of the well from `s` along its path; it
+    // falls at `end`. fresh: from the pouch, not yet filled.
+    void StartEject(int index, const Fmatrix& world, float s, float end, const vr::Frame& lean, float speed, bool fresh);
     // The released magazine first slides out along the well (index into
     // m_mechanism.magazines, -1 none), drawn on the weapon; clear of it, it
     // becomes a falling prop. Physics never moves it inside the grip, where
     // the weapon's collision box shoved it sideways and it caught.
     int m_ejecting=-1;
     float m_eject_s=0.f, m_eject_speed=0.f;
+    float m_eject_end=0.f;    // where on the path it falls clear
+    vr::Frame m_eject_lean;   // how it sat in the well, off the path's pose
+    bool m_eject_fresh=false; // one from the pouch, not yet filled: shown as it was in the hand
     Fmatrix m_eject_world=Fidentity;
     IRenderVisual* m_eject_visual=nullptr;
     xr_vector<Fmatrix> m_eject_poses;
@@ -1476,6 +1574,10 @@ private:
     // A released magazine still sliding out of the well falls now, from
     // `along` its way out (0 seated, 1 clear).
     void DropEjecting(float along);
+    Fmatrix EjectPose(const Fmatrix& world, float along) const;
+    // A magazine let go part-way in slides back out of the well. False when
+    // the well does not have it.
+    bool SlideOut(const Fmatrix& world);
     // A magazine out of the well, as a prop at `pose` moving at `velocity`;
     // its rounds leave the inventory.
     void DropFromWell(int index, const Fmatrix& pose, const Fvector& velocity);

@@ -261,59 +261,6 @@ private:
     std::vector<uint8_t> m_data;
 };
 
-// A field placed in a shared space (weapon model space) through the current
-// pose of its part. Moving parts (slide, bolt, cover) are rigid in their own
-// bone space, so only the pose changes per frame, never the field.
-struct PlacedField
-{
-    const ContactField* field=nullptr;
-    Frame to_part;  // shared space -> part space
-};
-// The surfaces one body can touch, as a set of placed fields.
-struct ContactScene
-{
-    static constexpr int kMax=6;
-    PlacedField parts[kMax];
-    int count=0;
-    float band=0.012f;
-    void Clear() { count=0; }
-    void Add(const ContactField* field, const Frame& part_to_shared)
-    {
-        if (!field || field->Empty() || count>=kMax) return;
-        parts[count].field=field;
-        parts[count].to_part=part_to_shared.Inverse();
-        band=count ? std::min(band,field->Band()) : field->Band();
-        ++count;
-    }
-    float Distance(const V3& p) const
-    {
-        float d=band;
-        for (int n=0;n<count;++n)
-            d=std::min(d,parts[n].field->Distance(parts[n].to_part.Apply(p)));
-        return d;
-    }
-    // Clearance and the push-out direction (shared space) of the nearest part.
-    float Contact(const V3& p, V3& normal) const
-    {
-        float d=band; int nearest=-1;
-        V3 local;
-        for (int n=0;n<count;++n)
-        {
-            const V3 q=parts[n].to_part.Apply(p);
-            const float e=parts[n].field->Distance(q);
-            if (e<d) { d=e; nearest=n; local=q; }
-        }
-        normal=V3(0,0,0);
-        if (nearest>=0)
-        {
-            const V3 g=parts[nearest].field->Gradient(local);
-            // to_part is the inverse of part->shared, so its rows map back.
-            normal=parts[nearest].to_part.InverseRotate(g);
-        }
-        return d;
-    }
-};
-
 // Surface points of a mesh, one per `voxel` cell, at most `cap` of them.
 inline std::vector<V3> SurfaceSamples(const std::vector<Tri>& tris, float voxel, size_t cap)
 {

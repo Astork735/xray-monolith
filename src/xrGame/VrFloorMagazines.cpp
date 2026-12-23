@@ -98,6 +98,14 @@ void UpdateVrFloorMagazines(CActor& actor, bool controls_valid, const bool track
         it=g_floor_magazines.erase(it);
     }
     const int support=held_weapon ? 1-held_weapon->VrWeaponHand() : -1;
+    // Its rounds into the backpack, the hand free again.
+    const auto put_away=[&](int h, decltype(g_floor_magazines.begin()) magazine)
+    {
+        ReturnRoundsToActor(actor,magazine->cartridges);
+        VrHandsLetGo(actor,h,vr::Holding::FloorMagazine);
+        RetireFloorMagazine(*magazine);
+        g_floor_magazines.erase(magazine);
+    };
     for (int h=0;h<2;++h)
     {
         const bool valid=controls_valid && tracked[h];
@@ -123,10 +131,7 @@ void UpdateVrFloorMagazines(CActor& actor, bool controls_valid, const bool track
                 }
                 Msg("* [VR weapon] floor magazine put away from a hand out of tracking (%u rounds)",
                     unsigned(magazine.cartridges.size()));
-                ReturnRoundsToActor(actor,magazine.cartridges);
-                VrHandsLetGo(actor,h,vr::Holding::FloorMagazine);
-                RetireFloorMagazine(magazine);
-                g_floor_magazines.erase(carried);
+                put_away(h,carried);
                 held_at_valid[h]=false;
                 continue;
             }
@@ -153,10 +158,7 @@ void UpdateVrFloorMagazines(CActor& actor, bool controls_valid, const bool track
             if (VrStoreTarget(actor,hands[h].c,true)!=VrStoreNone)
             {
                 Msg("* [VR weapon] floor magazine put away (%u rounds)",unsigned(magazine.cartridges.size()));
-                ReturnRoundsToActor(actor,magazine.cartridges);
-                VrHandsLetGo(actor,h,vr::Holding::FloorMagazine);
-                RetireFloorMagazine(magazine);
-                g_floor_magazines.erase(carried);
+                put_away(h,carried);
                 vr::HandHaptic(h,0.22f);
             }
             else LetGoFloorMagazine(magazine,pickup.hand_velocity[h],pickup.hand_angular[h]);

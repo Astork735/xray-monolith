@@ -15,7 +15,7 @@ namespace vr
 {
 // What a hand closes on. It selects the shape joints keep where they meet
 // nothing; the contact search does the rest.
-enum class GripKind { Free, PistolGrip, ForeEnd, Magazine, ChargingHandle, Item };
+enum class GripKind { Free, ForeEnd, Magazine, ChargingHandle, Item };
 enum class GripStrategy { Palm, Fist, Pinch, Precision };
 
 struct PlacementDefaults

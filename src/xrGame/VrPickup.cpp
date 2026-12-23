@@ -154,6 +154,27 @@ Fvector CarryVelocity(const CActor::VrPickupState& state, int side)
     if (velocity.square_magnitude()>16.f) velocity.normalize_safe().mul(4.f);
     return velocity;
 }
+// Let go in the air: the item leaves with the hand's spin, and with the
+// speed its own centre had, which a turning wrist gives as much as the arm
+// (a knife or a bottle flicked over). Woken, since a body moved by hand may
+// have gone to sleep.
+void LetFly(const CActor::VrPickupState& state, int side, CPhysicsShellHolder& item)
+{
+    CPhysicsShell* shell=item.PPhysicsShell();
+    Fvector velocity=CarryVelocity(state,side), spin=state.hand_angular[side];
+    if (spin.square_magnitude()>400.f) spin.normalize_safe().mul(20.f);
+    Fmatrix hand;
+    if (vr::HandTransform(side,false,hand))
+    {
+        Fvector centre,arm,turned; item.Center(centre);
+        arm.sub(centre,hand.c);
+        velocity.add(turned.crossproduct(spin,arm));
+        if (velocity.square_magnitude()>36.f) velocity.normalize_safe().mul(6.f);
+    }
+    shell->Enable();
+    shell->set_LinearVel(velocity);
+    shell->set_AngularVel(spin);
+}
 // Puts the filter on what the hands hold now. An item let go keeps it for
 // 1.5 s, so one released at the body falls through the player's collision
 // cylinder instead of resting on it in mid-air.
@@ -195,13 +216,7 @@ void StepRegrip(CActor::VrPickupState& state, int side)
 {
     const Regrip& r=g_regrip[side];
     const float t=clampr(float(Device.dwTimeGlobal-r.start)/(RegripSeconds()*1000.f),0.f,1.f);
-    const float s=t*t*(3.f-2.f*t);
-    Fquaternion a,b,q;
-    a.set(r.from); b.set(r.grip);
-    q.slerp(a,b,s);
-    Fmatrix& offset=state.grab_offset[side];
-    offset.rotation(q);
-    offset.c.lerp(r.from.c,r.grip.c,s);
+    state.grab_offset[side]=BlendPose(r.from,r.grip,vr::SmoothStep(t));
 }
 
 bool HeldPose(CActor& actor, int side, Fmatrix& target)
@@ -229,9 +244,7 @@ void ReleaseVrPickup(CActor& actor)
         if (state.grabbed_id[side]==u16(-1) || Secondary(state,side)) continue;
         auto* object=CarriedWorldItem(state.grabbed_id[side]);
         if (!object) continue;
-        CPhysicsShell* shell=object->PPhysicsShell();
-        const Fvector velocity=CarryVelocity(state,side);
-        shell->Enable(); shell->set_LinearVel(velocity);
+        LetFly(state,side,*object);
     }
     state.held_collisions.Clear(ResolveHeldShell,
         [](CPhysicsShell* shell) { LetCharactersCollide(shell); });
@@ -265,11 +278,7 @@ void VrDropGrabbed(CActor& actor, int side)
     auto& state=actor.m_vr_pickup;
     auto* grabbed=CarriedWorldItem(state.grabbed_id[side]);
     // Unless the other hand holds it too, woken it falls with the hand's motion.
-    if (grabbed && state.grabbed_id[1-side]!=state.grabbed_id[side])
-    {
-        grabbed->PPhysicsShell()->Enable();
-        grabbed->PPhysicsShell()->set_LinearVel(CarryVelocity(state,side));
-    }
+    if (grabbed && state.grabbed_id[1-side]!=state.grabbed_id[side]) LetFly(state,side,*grabbed);
     state.grabbed_id[side]=u16(-1);
     state.pickup_armed[side]=false;
     VrHandsLetGo(actor,side,vr::Holding::Item);
@@ -526,7 +535,7 @@ void SettleCarry(CActor& actor, int side, CPhysicsShellHolder& item)
     PlaceCarriedItem(actor,side,item);
     const float seconds=vr::PlacementDefaults().settle_seconds;
     const float t=clampr(float(Device.dwTimeGlobal-state.grab_settle_start[side])/(seconds*1000.f),0.f,1.f);
-    state.grab_offset[side].c.lerp(state.grab_from[side],state.grab_target[side].c,t*t*(3.f-2.f*t));
+    state.grab_offset[side].c.lerp(state.grab_from[side],state.grab_target[side].c,vr::SmoothStep(t));
 }
 
 // A hand at the handle of a weapon that is not in the inventory (lying or
@@ -742,11 +751,9 @@ void UpdateVrPickup(CActor& actor, int side, bool available, bool grip, bool tri
             {
                 grabbed_id=u16(-1);
                 VrHandsLetGo(actor,side,vr::Holding::Item);
-                // Moved by hand, its body may have gone to sleep: woken, it
-                // falls (or flies) at once instead of hanging in the air.
-                grabbed->PPhysicsShell()->Enable();
-                // A bolt flies as one thrown from the pouch does; anything
-                // else keeps the hand's own motion.
+                // Woken, it falls or flies at once with the hand's motion; a
+                // bolt flies as one thrown from the pouch does.
+                LetFly(state,side,*grabbed);
                 Fvector thrown;
                 auto* bolt=smart_cast<CBolt*>(grabbed);
                 if (bolt && VrLooseBoltThrow(actor,side,*bolt,thrown))
@@ -754,7 +761,6 @@ void UpdateVrPickup(CActor& actor, int side, bool available, bool grip, bool tri
                     grabbed->PPhysicsShell()->set_LinearVel(thrown);
                     grabbed->PPhysicsShell()->set_AngularVel(state.hand_angular[side]);
                 }
-                else grabbed->PPhysicsShell()->set_LinearVel(CarryVelocity(state,side));
             }
             return;
         }

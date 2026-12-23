@@ -1359,8 +1359,8 @@ void CLevel::VrToggleInventory()
     CActor* actor=smart_cast<CActor*>(CurrentControlEntity());
     if (!actor || CurrentViewEntity()!=actor || !actor->g_Alive() ||
         actor->Remote() || actor->inventory_disabled()) return;
-    // X with the free left hand at the helmet is the quick save gesture.
-    if (VrHeadGesture(0)) return;
+    // That button with the free hand at the helmet is the quick save gesture.
+    if (VrHeadGesture(vr::InventoryButtonHand())) return;
     CurrentGameUI()->ShowActorMenu();
 }
 
