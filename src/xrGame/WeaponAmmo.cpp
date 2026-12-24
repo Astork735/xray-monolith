@@ -143,6 +143,9 @@ void CWeaponAmmo::Load(LPCSTR section)
 	m_boxCurr = m_boxSize;
 }
 
+// VrWeaponInteraction.cpp: a round worked out of a VR weapon's chamber leaves its port.
+void VrRoundSpawned(CPhysicsShellHolder& round, const Fvector& at);
+
 BOOL CWeaponAmmo::net_Spawn(CSE_Abstract* DC)
 {
 	BOOL bResult = inherited::net_Spawn(DC);
@@ -152,6 +155,9 @@ BOOL CWeaponAmmo::net_Spawn(CSE_Abstract* DC)
 
 	if (m_boxCurr > m_boxSize)
 		l_pW->a_elapsed = m_boxCurr = m_boxSize;
+
+	if (bResult && 0xffff == e->ID_Parent)
+		VrRoundSpawned(*this, e->o_Position);
 
 	return bResult;
 }

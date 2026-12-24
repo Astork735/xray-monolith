@@ -7,6 +7,7 @@
 #include "VrWeaponNames.h"
 #include "VrBodySlots.h"
 #include "VrSaveLedger.h"
+#include "VrThrownRound.h"
 #include "Bolt.h"
 #include "WeaponAmmo.h"
 #include "ai_object_location.h"
@@ -297,8 +298,10 @@ void VrUpdateHandClaims(CActor& actor)
         unsigned(at));
     expected.hand=-1;
 }
+static void ServiceThrownRounds();
 void VrUpdateWeaponProps()
 {
+    ServiceThrownRounds();
     // Only weapons with VR state have props; a weapon without it has none.
     // The whole inventory (hundreds of items in GAMMA) was walked for them
     // every frame, and a dropped weapon's cases were never retired.
@@ -3944,6 +3947,7 @@ void CVrWeaponInteraction::SyncChambers()
     for (int c=1;c>=0 && live>rounds;--c) if (m_chambers[c]==1) { m_chambers[c]=2; --live; }
 }
 void VrIgnorePlayerContacts(CPhysicsShell* shell); // VrHandBodies.cpp
+void VrPassPlayerBodies(CPhysicsShell* shell); // VrHandBodies.cpp
 namespace vrwi
 {
 // A small loose box (a case, a magazine) thrown into the world from `pose`.
@@ -3965,6 +3969,70 @@ CPhysicsShell* CreateBoxShell(const Fvector& center, const Fvector& half, float 
     VrIgnorePlayerContacts(shell);
     return shell;
 }
+}
+namespace
+{
+// How a live round leaves the port, once the server has made its item.
+struct RoundThrow { Fmatrix pose; Fvector velocity, angular; };
+vr::ThrownRounds<RoundThrow> g_thrown_rounds;
+}
+static void ServiceThrownRounds()
+{
+    if (const unsigned lost=g_thrown_rounds.Expire(Device.dwTimeGlobal,2000))
+        Msg("! [VR weapon] %u live rounds thrown out of a port never appeared",lost);
+}
+// Ammunition appeared in the world (CWeaponAmmo::net_Spawn). A round worked
+// out of a chamber leaves the port with the weapon's motion. Left where it
+// appeared, it was born inside the hands' own bodies and shoved away, or put
+// down on the AI map's floor, which can be under the ground.
+void VrRoundSpawned(CPhysicsShellHolder& round, const Fvector& at)
+{
+    RoundThrow thrown;
+    if (!g_thrown_rounds.Take(round.cNameSect()._get(),at.x,at.y,at.z,thrown)) return;
+    CPhysicsShell* shell=round.PPhysicsShell();
+    if (!shell || !shell->isActive())
+    {
+        Msg("! [VR weapon] a live round thrown out of the port has no physics (%s)",round.cNameSect().c_str());
+        return;
+    }
+    // Its middle at the port, whatever its model's origin is.
+    if (IRenderVisual* visual=round.Visual())
+    {
+        Fvector middle;
+        thrown.pose.transform_dir(middle,visual->getVisData().sphere.P);
+        thrown.pose.c.sub(middle);
+    }
+    VrPassPlayerBodies(shell);
+    shell->SetGlTransformDynamic(thrown.pose);
+    round.XFORM().set(thrown.pose);
+    round.spatial_move();
+    if (!shell->isEnabled()) shell->Enable();
+    shell->set_LinearVel(thrown.velocity);
+    shell->set_AngularVel(thrown.angular);
+}
+bool CVrWeaponInteraction::ThrowRound(const Fmatrix& world)
+{
+    if (m_weapon.m_magazine.empty()) return false;
+    // The ejection port; without one on the model the loading port (both open
+    // onto the chamber), or where the slide or handle is held.
+    const Fvector* const ports[]={&m_profile.shell_point,&m_profile.loading_port,&m_profile.cycle_grab};
+    const Fvector* const port=vr::UsablePort(ports,std::size(ports));
+    const Fvector at=port ? Point(world,*port) : world.c;
+    // The weapon's last round (back()): the one in the chamber.
+    const shared_str section=m_weapon.m_magazine.back().m_ammoSect;
+    RoundThrow thrown;
+    thrown.pose=world;
+    thrown.pose.c=at;
+    // Up and out of the right-hand port, as a case is.
+    thrown.velocity=m_hand_velocity[1];
+    thrown.velocity.mad(world.j,0.6f).mad(world.i,0.5f);
+    thrown.angular=m_hand_angular[1];
+    g_thrown_rounds.Add(section._get(),at.x,at.y,at.z,Device.dwTimeGlobal,thrown);
+    m_weapon.SpawnAmmo(1,section.c_str(),0xffff,&at);
+    m_weapon.m_magazine.pop_back();
+    m_weapon.iAmmoElapsed=int(m_weapon.m_magazine.size());
+    Note("live round thrown out of the port (%u left)",unsigned(m_weapon.m_magazine.size()));
+    return true;
 }
 void CVrWeaponInteraction::PushProp(DropProp prop)
 {
@@ -7648,7 +7716,7 @@ void CVrWeaponInteraction::SeatMagazine(const Fvector& sound_at)
     // seats. One taken out of the weapon (empty or not), caught dropping or
     // picked up holds what it holds: an emptied one taken out and pushed
     // back in was refilled, a free reload with no pouch.
-    if (m_guide.armed && m_mag_from_pouch && !m_mag_from_world) FillMagazine(m_mechanism.held);
+    if (m_guide.armed && FreshFromPouch()) FillMagazine(m_mechanism.held);
     m_mag_from_world=false;
     m_mag_from_pouch=false;
     if (!m_mechanism.magazines[m_mechanism.held].empty())
@@ -7873,7 +7941,7 @@ void CVrWeaponInteraction::DropInserted(const Fmatrix& world)
     // No measured way out: it falls from its seat.
     Fvector out; out.invert(m_profile.well_axis);
     world.transform_dir(out);
-    DropFromWell(index,world,Fvector().mad(m_hand_velocity[1],out.normalize_safe(),1.5f));
+    DropFromWell(index,world,Fvector().mad(m_hand_velocity[1],out.normalize_safe(),1.5f),false);
 }
 
 void CVrWeaponInteraction::StartEject(int index, const Fmatrix& world, float s, float end, const vr::Frame& lean,
@@ -7920,7 +7988,7 @@ void CVrWeaponInteraction::DropEjecting(float along)
     m_ejecting=-1;
     Fmatrix sliding=m_eject_world;
     if (m_contact && m_contact->path.Valid()) sliding=EjectPose(m_eject_world,along);
-    DropFromWell(earlier,sliding,m_hand_velocity[1]);
+    DropFromWell(earlier,sliding,m_hand_velocity[1],m_eject_fresh);
 }
 void CVrWeaponInteraction::StepEject()
 {
@@ -7933,7 +8001,7 @@ void CVrWeaponInteraction::StepEject()
         m_ejecting=-1;
         Fmatrix pose=m_eject_world;
         if (m_contact && m_contact->path.Valid()) pose=EjectPose(m_eject_world,m_eject_s);
-        DropFromWell(index,pose,Fvector().set(0.f,0.f,0.f));
+        DropFromWell(index,pose,Fvector().set(0.f,0.f,0.f),m_eject_fresh);
         return;
     }
     m_eject_world=world;
@@ -7950,14 +8018,16 @@ void CVrWeaponInteraction::StepEject()
     if (m_eject_s<m_eject_end) return;
     m_ejecting=-1;
     const Fmatrix pose=EjectPose(world,m_eject_end);
-    DropFromWell(index,pose,Fvector().mad(m_hand_velocity[1],out,m_eject_speed));
+    DropFromWell(index,pose,Fvector().mad(m_hand_velocity[1],out,m_eject_speed),m_eject_fresh);
 }
 
-void CVrWeaponInteraction::DropFromWell(int index, const Fmatrix& pose, const Fvector& velocity)
+void CVrWeaponInteraction::DropFromWell(int index, const Fmatrix& pose, const Fvector& velocity, bool fresh)
 {
     ReleaseModel(m_eject_visual);
     m_eject_pose_cache.Reset();
     if (index<0 || index>1) return;
+    // Out of the player's hands it is a magazine of its own (DropMagazine).
+    if (fresh) FillMagazine(index);
     // The weapon hand's side read as a role, as before 0.26.1: the shell's
     // starting velocities are overwritten just below, so it is not wrong.
     CPhysicsShell* shell=CreateShell(index,pose,vr::RoleFromIndex(HandOf(Role::Weapon)));
@@ -8093,6 +8163,11 @@ VrFloorMagazine* CVrWeaponInteraction::DropMagazine(Role source)
     if (!HeldMagazineKnown()) { m_mechanism.Stow(); return nullptr; }
     if (Transform(world)) root=SolvedMagazine(world);
     else if (!MagazineHandPose(HandOf(source),root)) { m_mechanism.Stow(); return nullptr; }
+    // One from the pouch only showed its rounds, which it is given as it
+    // seats: let go before that, it lay in the world empty. It takes them
+    // from the reserve now, and is a magazine of its own from here on. (An
+    // unprofiled pistol's stays a cosmetic box, see FinishDrop.)
+    if (FreshFromPouch() && !m_basic_magazine) FillMagazine(index);
     CPhysicsShell* shell=CreateShell(index,root,source);
     if (!shell) { m_mechanism.Stow(); return nullptr; }
     shell->SetTransform(root,mh_not_clear);
@@ -8108,8 +8183,9 @@ void CVrWeaponInteraction::KeepHeldMagazine()
     const int hand=HandOf(Role::Support);
     Fmatrix grip;
     if (!vr::HandTransform(hand,false,grip) || VrFloorMagazineHand(hand)) return;
-    if (!vr::TriggerPulled(vr::HandTrigger(hand)) && vr::HandSqueeze(hand)<0.5f) return;
-    const unsigned rounds=unsigned(m_mechanism.magazines[m_mechanism.held].size());
+    // Closed as the frame reads it: a relaxed squeeze still holds.
+    if (!vr::TriggerPulled(vr::HandTrigger(hand)) && vr::HandSqueeze(hand)<0.5f &&
+        !(g_actor && g_actor->m_vr_pickup.grip_held[hand])) return;
     // The magazine it became, by itself: with the pool full one is replaced
     // and the count stays (taken for a failure, the hand's was left lying).
     VrFloorMagazine* const dropped=DropMagazine(Role::Support);
@@ -8127,7 +8203,8 @@ void CVrWeaponInteraction::KeepHeldMagazine()
     magazine.shell->DisableCollision();
     magazine.shell->set_LinearVel(Fvector().set(0.f,0.f,0.f));
     magazine.shell->set_AngularVel(Fvector().set(0.f,0.f,0.f));
-    Note("the weapon left the hands; the support hand keeps its magazine (%u rounds)",rounds);
+    Note("the weapon left the hands; the support hand keeps its magazine (%u rounds)",
+        unsigned(magazine.cartridges.size()));
 }
 void CVrWeaponInteraction::RenderLooseMagazines()
 {
@@ -8365,6 +8442,26 @@ void CVrWeaponInteraction::StowHands()
     m_hand_epoch=0;
     ReleaseHands();
 }
+void CVrWeaponInteraction::SuspendHands(CActor& actor)
+{
+    // No weapon hand to work with: it is out of tracking, or a menu has the
+    // controls. A magazine in the other hand stays there; it went into the
+    // pouch by itself. Its last grip and trigger stand, so a hand found open
+    // again lets go of it (InsertMagazine's release). In a menu the trigger
+    // is the pointer's, also until it is next let go: only a magazine held
+    // by the grip is kept there.
+    const int support=HandOf(Role::Support);
+    // The catch was closing on it: it is home.
+    if (m_mechanism.held>=0 && m_guide.closing) SeatMagazine(m_weapon.Position());
+    const int magazine=actor.g_Alive() && (VrControlsFree(actor) || actor.m_vr_pickup.grip_held[support]) ?
+        m_mechanism.held : -1;
+    const bool trigger=m_mag_trigger, grip=m_grip[0];
+    StowHands();
+    if (!m_mechanism.TakeLoose(magazine)) return;
+    m_guide=vr::MagazineGuide();
+    m_mag_trigger=trigger;
+    m_grip[0]=grip;
+}
 void CVrWeaponInteraction::ReleaseInactiveHeld()
 {
     if (!Mode()) return;
@@ -8372,9 +8469,13 @@ void CVrWeaponInteraction::ReleaseInactiveHeld()
     if (!actor || actor->inventory().ActiveItem()==&m_weapon) return;
     if (m_holstered && m_mechanism.held<0 && !m_racking &&
         !m_inserting && !m_supporting && !m_shell_held && !m_break_open) return;
-    // Switching weapons ends every hand constraint. Keep detached cartridges
-    // in their pouch and return a pulled slide from its current position
-    // (a manual action stays where it is, as when let go).
+    // A magazine in the other hand stays in it, a magazine of its own: only
+    // a hand puts one in the pouch. (Put away with the weapon, it went there
+    // by itself.) The weapon drawn again takes it from the hand.
+    KeepHeldMagazine();
+    // Switching weapons ends every hand constraint: a pulled slide returns
+    // from its current position (a manual action stays where it is, as when
+    // let go).
     StowHands();
     m_holstered=true;
     m_pouch_preview=false;
@@ -8571,9 +8672,15 @@ void CVrWeaponInteraction::FillMagazine(int index)
     // Borrow native cartridge loading without treating this magazine fill as
     // the player's jam-clearing reload. Cycling the action clears that state.
     m_weapon.bMisfire=m_weapon.bClearJamOnly=false;
+    // A weapon being dropped has already left the inventory, but not its
+    // owner: the magazine the hand keeps is still filled from it.
+    CInventory* const inventory=m_weapon.m_pInventory;
+    if (!inventory)
+        if (auto* owner=smart_cast<CInventoryOwner*>(m_weapon.H_Parent())) m_weapon.m_pInventory=&owner->inventory();
     m_filling=true;
     weapon->ReloadMagazine();
     m_filling=false;
+    m_weapon.m_pInventory=inventory;
     m_mechanism.magazines[index].swap(m_weapon.m_magazine);
     live.swap(m_weapon.m_magazine);
     m_weapon.iAmmoElapsed=int(m_weapon.m_magazine.size());
@@ -8830,20 +8937,8 @@ void CVrWeaponInteraction::InteractShells(CActor& actor, const Fmatrix& world,
                 // bolt does; the stroke forward chambers the next from the
                 // tube. It is the weapon's last round (back(): the one that
                 // fires next). Kept, every stroke left the round in.
-                else if (m_pump_ready && !m_weapon.m_magazine.empty())
-                {
-                    // The ejection port; without one on the model, the
-                    // loading port (both open onto the chamber).
-                    const float port_reach=m_profile.shell_point.magnitude();
-                    const Fvector port=Point(world,port_reach>EPS_L && port_reach<=1.5f ?
-                        m_profile.shell_point : m_profile.loading_port);
-                    m_weapon.SpawnAmmo(1,m_weapon.m_magazine.back().m_ammoSect.c_str(),0xffff,&port);
-                    m_weapon.m_magazine.pop_back();
-                    m_weapon.iAmmoElapsed=int(m_weapon.m_magazine.size());
+                else if (m_pump_ready && ThrowRound(world))
                     m_shell_rounds=unsigned(m_weapon.m_magazine.size());
-                    if (vr::ContactDebug()>0)
-                        Note("live shell ejected by the pump (%u left)",unsigned(m_weapon.m_magazine.size()));
-                }
                 m_pump_ready=false;
                 vr::HandHaptic(HandOf(Role::Support),0.15f);
             }
@@ -9482,16 +9577,7 @@ void CVrWeaponInteraction::WorkLeverByHand(const Handling& h)
 }
 void CVrWeaponInteraction::StrokeAction(const Fmatrix& world, float position)
 {
-    m_mechanism.MoveManualSlide(position,m_weapon.m_magazine,[&]()
-    {
-        if (!m_weapon.m_magazine.empty())
-        {
-            const Fvector port=Point(world,m_profile.shell_point);
-            m_weapon.SpawnAmmo(1,m_weapon.m_magazine.back().m_ammoSect.c_str(),0xffff,&port);
-            m_weapon.m_magazine.pop_back();
-            m_weapon.iAmmoElapsed=int(m_weapon.m_magazine.size());
-        }
-    },[&]()
+    m_mechanism.MoveManualSlide(position,m_weapon.m_magazine,[&]() { ThrowRound(world); },[&]()
     {
         Fvector velocity; m_weapon.PHGetLinearVell(velocity);
         DropCase(world,velocity);
@@ -10115,7 +10201,7 @@ void CVrWeaponInteraction::Interact(CActor& actor)
     const bool valid=VrControlsFree(actor) && vr::HandTransform(HandOf(Role::Weapon),false,weapon_hand);
     if (!valid)
     {
-        StowHands();
+        SuspendHands(actor);
         m_fire_queued=0;
         return;
     }

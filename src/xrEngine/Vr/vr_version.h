@@ -18,7 +18,7 @@
 // differs and a log names the build it came from.
 #define VR_VERSION_MAJOR 0
 #define VR_VERSION_MINOR 45
-#define VR_VERSION_PATCH 0
+#define VR_VERSION_PATCH 1
 #define VR_VERSION_PRERELEASE "alpha"
 #define VR_PRODUCT_NAME "Anomaly XR"
 

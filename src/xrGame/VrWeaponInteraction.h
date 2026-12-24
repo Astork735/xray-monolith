@@ -691,6 +691,9 @@ private:
     // controls). Normalize and ReleaseInactiveHeld add their own state.
     void ReleaseHands();
     void StowHands();
+    // StowHands for a frame without the weapon hand (out of tracking, a
+    // menu): a magazine in the support hand stays in it.
+    void SuspendHands(CActor& actor);
     // From the weapon hand to where letting go puts the weapon back, with
     // that place's reach; false without a hand or a holster.
     bool HolsterDistance(CActor& actor, float& distance, float& range) const;
@@ -854,6 +857,9 @@ private:
     // one is filled from reserve as it seats. One taken out of the weapon,
     // caught dropping or picked up holds what it holds.
     bool m_mag_from_pouch=false;
+    // Held as drawn from the pouch: it shows the rounds the reserve gives it
+    // and takes them (FillMagazine) as it seats or is let go into the world.
+    bool FreshFromPouch() const { return m_mag_from_pouch && !m_mag_from_world; }
     // A magazine taken out by hand stays exactly where the hand closed on
     // it: its pose relative to the hand's grip at that moment.
     Fmatrix m_mag_in_hand=Fidentity;
@@ -1334,6 +1340,9 @@ private:
         const Fmatrix& support_hand, bool mag_hold, bool support_grip, bool support_trigger, bool feed_button);
     void EjectShell(int chamber, const Fmatrix& world);
     void DropCase(const Fmatrix& world, const Fvector& velocity);
+    // The chambered round, worked out by hand, leaves the ejection port as
+    // the game's ammunition item (picked up again like any). False: none.
+    bool ThrowRound(const Fmatrix& world);
     int SupportNear(const Fvector& grip, const Fvector& muzzle, const Fvector& forward,
         const Fvector& support) const;
     static float SupportAlong(const Fvector& grip, const Fvector& muzzle, const Fvector& support);
@@ -1550,8 +1559,9 @@ private:
     CPhysicsShell* CreateShell(int index, const Fmatrix& pose, Role source);
     // The magazine left in the world, or null (nothing was dropped there).
     vrwi::VrFloorMagazine* DropMagazine(Role source);
-    // The weapon leaving the hands while the support hand still closes on a
-    // magazine taken from it: that hand keeps it, as a loose magazine.
+    // The weapon leaving the hands (dropped, holstered, switched) while the
+    // support hand still closes on a magazine: that hand keeps it, as a loose
+    // magazine.
     void KeepHeldMagazine();
     void DropInserted(const Fmatrix& world);
     // The magazine starts sliding out of the well from `s` along its path; it
@@ -1579,8 +1589,8 @@ private:
     // the well does not have it.
     bool SlideOut(const Fmatrix& world);
     // A magazine out of the well, as a prop at `pose` moving at `velocity`;
-    // its rounds leave the inventory.
-    void DropFromWell(int index, const Fmatrix& pose, const Fvector& velocity);
+    // its rounds leave the inventory. fresh: from the pouch, filled now.
+    void DropFromWell(int index, const Fmatrix& pose, const Fvector& velocity, bool fresh);
     vrwi::VrFloorMagazine* FinishDrop(int index, CPhysicsShell* shell);
     // Leaves magazines[index] in the world on `shell` (a VrFloorMagazine,
     // its rounds with it), or returns them if it cannot be shown.

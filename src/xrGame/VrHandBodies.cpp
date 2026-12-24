@@ -11,6 +11,7 @@
 #include "ClimableObject.h"
 #include "../xrphysics/Extendedgeom.h"
 #include "../xrPhysics/PhysicsShell.h"
+#include "../xrPhysics/PHCollideValidator.h"
 using namespace vrwi;
 
 static void VrHandContact(bool& do_colide, bool bo1, dContact& c, SGameMtl*, SGameMtl*);
@@ -64,6 +65,24 @@ static void VrPropContact(bool& do_colide, bool bo1, dContact& c, SGameMtl*, SGa
 void VrIgnorePlayerContacts(CPhysicsShell* shell)
 {
     if (shell) shell->set_ObjectContactCallback(VrPropContact);
+}
+// A live round thrown out of the weapon's port (VrRoundSpawned) is born
+// between the hands: it also passes through their bodies and the held
+// weapon's, which shoved it out of sight. It is one of the game's items, so
+// this is added to its own contacts, and characters are held off before any
+// contact is made (a material can turn one back on). Gone with this physics
+// body when it is picked up.
+static void VrRoundContact(bool& do_colide, bool bo1, dContact& c, SGameMtl*, SGameMtl*)
+{
+    dxGeomUserData* data=retrieveGeomUserData(bo1 ? c.geom.g2 : c.geom.g1);
+    IPhysicsShellHolder* owner=data ? data->ph_ref_object : nullptr;
+    if (VrPlayerBodyGeom(data) || (owner && owner->IsActor())) do_colide=false;
+}
+void VrPassPlayerBodies(CPhysicsShell* shell)
+{
+    if (!shell) return;
+    shell->add_ObjectContactCallback(VrRoundContact);
+    shell->collide_class_bits().set(CPHCollideValidator::cbNCClassCharacter,TRUE);
 }
 
 bool VrHandBodyPosition(CActor& actor, int side, Fvector& position)
